@@ -1,4 +1,4 @@
-"""Command line: ``pde-agent curriculum | solve | ask | learn | bench | eval | stats | skills | app``."""
+"""Command line: ``pde-agent curriculum | explore | solve | ask | learn | bench | eval | stats | skills | app``."""
 
 from __future__ import annotations
 
@@ -86,6 +86,44 @@ def cmd_curriculum(args) -> int:
         mean = math.exp(sum(math.log(r) for r in regrets) / len(regrets))
         print(f"后悔度（最后一轮，{len(regrets)} 道有精确解的题）：几何平均 {mean:.2f}，最大 {max(regrets):.2f}"
               "；过关标准：几何平均 ≤ 1.5 且没有一道 > 4")
+    return 0
+
+
+def cmd_explore(args) -> int:
+    from .explore import explore, summary, topics
+
+    agent = _agent(args)
+    if args.only:
+        keys = {t.key for t in topics()}
+        unknown = sorted(set(args.only) - keys)
+        if unknown:
+            print(f"没有这个方向：{', '.join(unknown)}（可选：{', '.join(sorted(keys))}）", file=sys.stderr)
+            return 1
+    if not args.show:
+        can_learn = agent.brain is not None
+        print(f"自我探索 {args.steps} 步" + ("（允许大模型学新方法、出新题）" if can_learn else
+                                         "（没有接入大模型：只爬内置方法能解的阶梯；加 --learn 可以学新方程）"))
+        steps = 0
+        for step in explore(agent, args.steps, propose_new=args.propose, only=args.only, time_limit=args.time):
+            steps += 1
+            mark = {"verified": "✓", "candidate": "?", "failed": "✗"}[step.status]
+            extra = f"，误差 {_fmt(step.error)}，求解 {step.solver_runs} 次，{step.seconds:.1f} 秒" if step.status != "failed" or step.method else ""
+            print(f"{mark} {step.line()}{extra}" + ("  ↑ 新的一级" if step.climbed and step.level else ""))
+        if not steps:
+            print("没有能做的题了：所有方向都学完、卡住或需要大模型。用 --show 查看笔记。")
+        print()
+    data = summary(agent)
+    print(f"方法笔记：已掌握 {data['mastered']}/{data['total']} 级" + (f"（{data['file']}）" if data["file"] else ""))
+    status_text = {"open": "可以继续", "done": "全部学完", "stuck": "卡住（能力边界）", "needs_llm": "需要大模型"}
+    for row in data["topics"]:
+        best = next((lv for lv in reversed(row["levels_detail"]) if lv["method"]), None)
+        method = f"{best['label']}：{best['method']}，n = {best['n']}" if best else "-"
+        print(f"  {row['title']:<26} {row['mastered']:>2}/{row['levels']:<2} {status_text[row['status']]:<10} {method}")
+        if args.show and row["status"] == "stuck":
+            print(f"    └ {row['reason']}")
+    for entry in data["found"]:
+        result = f"{entry['method']}，n = {entry['n']}" if entry["method"] else entry["status"]
+        print(f"  新题：{entry['title']}（{entry['equation']}，精度 {entry['tol']:g}）→ {result}")
     return 0
 
 
@@ -446,6 +484,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--gate", action="store_true", help="出现假成功时返回非零退出码（给 CI 用）")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")
     p.set_defaults(func=cmd_eval)
+
+    p = sub.add_parser("explore", help="自我探索：自己找更难的题来练，并把解法记进方法笔记")
+    p.add_argument("--steps", type=int, default=5, help="这次做几道题（默认 5）")
+    p.add_argument("--learn", "--claude", action="store_true", help="允许大模型为没有方法的新方程写方法，并出新题")
+    p.add_argument("--propose", type=int, help="其中几道由大模型出新题（默认：加了 --learn 时 1 道）")
+    p.add_argument("--only", action="append", help="只探索这个方向（可重复），比如 heat-stiff")
+    p.add_argument("--time", type=float, help="最多用多少秒，到时不再开始新的一题")
+    p.add_argument("--show", action="store_true", help="只看方法笔记，不做题")
+    p.set_defaults(func=cmd_explore)
 
     sub.add_parser("stats", help="查看经验记忆").set_defaults(func=cmd_stats)
     sub.add_parser("skills", help="查看已知方程和方法").set_defaults(func=cmd_skills)

@@ -102,6 +102,23 @@ PROBLEM_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+# a problem the model proposes for the agent to learn from (``explore.py``): PDEs only, with an exact solution
+PDE_PROBLEM_SCHEMA: dict[str, Any] = {
+    **PROBLEM_SCHEMA,
+    "properties": {k: v for k, v in PROBLEM_SCHEMA["properties"].items() if k != "ode"},
+}
+PROPOSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "why": {"type": "string"},
+        "tol": {"type": "number"},
+        "problem": PDE_PROBLEM_SCHEMA,
+    },
+    "required": ["title", "why", "tol", "problem"],
+    "additionalProperties": False,
+}
+
 SKILL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -123,6 +140,25 @@ PROBLEM_EXAMPLE: dict[str, Any] = {
 SKILL_EXAMPLE: dict[str, Any] = {
     "code": "<the complete module source>", "test_solutions": ["sin(pi*x)*exp(-t)"], "summary": "<方法简介>",
 }
+
+PROPOSE_EXAMPLE: dict[str, Any] = {
+    "title": "Allen–Cahn 方程，ε = 0.05", "why": "新的非线性反应项，比已掌握的线性反应扩散难", "tol": 1e-3,
+    "problem": {
+        "kind": "allen_cahn", "equation": "u_t = eps**2*u_xx + u - u**3 + f", "domain": [{"lower": 0, "upper": 1}],
+        "t_final": 0.5, "coefficients": [{"name": "eps", "value": 0.05}], "source": "", "boundary": "dirichlet",
+        "boundary_value": "", "initial": "", "initial_velocity": "", "exact": "0.5*sin(pi*x)*exp(-t)", "notes": "",
+    },
+}
+
+PROPOSE_SYSTEM = """You are the curriculum designer of pde-agent, a PDE-solving agent that learns by itself. It explores ladders of harder and harder problems and keeps a notebook of what it mastered (below). Propose ONE new partial differential equation problem for it to learn from next: a step beyond what it has mastered, or a kind of equation it has not met yet (a new nonlinear term, a new combination of transport, diffusion and reaction, a stiffer coefficient, a second dimension), but still solvable with standard finite differences in seconds.
+
+The answer must be verifiable, so:
+- exact: a closed-form exact solution u(x, t) or u(x, y, t), smooth and bounded on the domain (no singularities, values of moderate size). The source term f is computed from it by pde-agent, so leave source as "".
+- equation: for a kind the agent does not know, the PDE as text with u the unknown and f the source, both without arguments, derivatives u_t, u_tt, u_x, u_xx, u_y, u_yy, u_xy, exactly one =, every product with *, only x, y, t, pi, sin, cos, exp, tanh, sqrt and the coefficient names; e.g. "u_t + a*u_x = D*u_xx + f". For a known kind use its name and its coefficient names.
+- kind: a short snake_case name. domain: one interval per spatial dimension (1 or 2). t_final between 0.1 and 2 (0 for a steady equation). boundary "dirichlet" (values from the exact solution) or "periodic" (then exact must be periodic in x on the domain).
+- tol: the relative error to reach, between 1e-5 and 1e-2.
+- title: a short Chinese title; why: one Chinese sentence on what makes it new or harder.
+- Fill boundary_value, initial, initial_velocity and notes with ""."""
 
 PARSE_SYSTEM = """You translate a PDE or ODE problem described in natural language (often Chinese) into the structured problem format of pde-agent.
 
@@ -278,6 +314,12 @@ class Brain:
                 messages.append({"role": "assistant", "content": content})
                 messages.append({"role": "user", "content": f"That problem is invalid: {exc}. Please correct it."})
         raise AssertionError("unreachable")
+
+    def propose_problem(self, context: str) -> dict:
+        """One new problem a step beyond what the agent has mastered (``PROPOSE_SCHEMA``); ``context`` is the notebook."""
+        data, _ = self.complete_json(PROPOSE_SYSTEM, [{"role": "user", "content": context}], PROPOSE_SCHEMA,
+                                     effort="medium", example=PROPOSE_EXAMPLE)
+        return data
 
     def answer(self, system: str, messages: list[dict]) -> str:
         """A free-text reply to a conversation (the web page's math Q&A)."""

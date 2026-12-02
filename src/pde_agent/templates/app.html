@@ -329,6 +329,20 @@ td.desc { white-space: normal; min-width: 220px; color: var(--muted); }
 th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 .origin { font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--track); color: var(--muted); }
 .origin.learned { background: var(--accent-soft); color: var(--accent-ink); }
+.explore-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
+.explore-controls label.steps { display: flex; align-items: center; gap: 8px; font-size: 13.5px; }
+.explore-controls select { width: auto; min-width: 72px; }
+.explore-controls .go { height: 44px; padding: 0 22px; }
+.ladder { display: inline-flex; gap: 3px; vertical-align: middle; }
+.ladder i { width: 10px; height: 10px; border-radius: 3px; background: var(--track); }
+.ladder i.ok { background: var(--accent); }
+.ladder i.bad { background: var(--bad); opacity: .7; }
+.ladder i.next { outline: 1.5px solid var(--accent); outline-offset: -1.5px; }
+.state { font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--track); color: var(--muted); }
+.state.done { background: var(--ok-soft); color: var(--ok); }
+.state.stuck { background: var(--warn-soft); color: var(--warn); }
+.explore-steps { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.explore-steps li.bad { color: var(--bad); }
 .section-head .skill-errors { color: var(--bad); text-decoration: underline dotted; cursor: help; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 1ms !important; } .spinner { animation: spin 1.6s linear infinite !important; } }
 </style>
@@ -345,6 +359,7 @@ th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
     <nav class="nav" aria-label="页面导航">
       <a href="#solve" class="current">求解</a>
       <a href="#chat">数学问答</a>
+      <a href="#explore">自我探索</a>
       <a href="#memory">经验记忆</a>
       <a href="#methods">方程和方法</a>
     </nav>
@@ -643,6 +658,29 @@ y2' = -y1</textarea>
         <button type="submit" class="go" id="chat-send">发送</button>
       </div>
     </form>
+  </section>
+
+  <section class="card panel" id="explore" aria-labelledby="explore-title">
+    <div class="section-head">
+      <h2 id="explore-title">自我探索</h2>
+      <span id="explore-note"></span>
+    </div>
+    <p class="hint">agent 自己找更难的题来练：沿 13 个方向一级级加难（更高的频率、更刚性、更严的精度、更长的时间、激波、新方程），每道题都有精确解，解出来并验证通过才升级。解得轻松就跳级，失败就退回，几步就能摸到能力边界。用了什么方法、多细的网格都记进方法笔记和经验记忆，下次遇到同类题直接用。</p>
+    <div class="explore-controls">
+      <label class="steps">这次做
+        <select id="explore-steps"><option>3</option><option selected>5</option><option>10</option><option>20</option></select>
+        道题</label>
+      <label class="check"><input type="checkbox" id="explore-learn"><span>允许大模型学新方法、出新题<small>新方程（反应扩散、对流扩散、Fisher–KPP、黏性 Burgers、二维热方程）要先学会方法；大模型还会按笔记出一道更难的新题</small></span></label>
+      <button type="button" class="go" id="explore-go">开始探索</button>
+    </div>
+    <div class="job hidden" id="explore-job" aria-live="polite">
+      <div class="job-head"><span id="explore-time"></span><button type="button" class="cancel" id="explore-cancel">取消</button></div>
+      <ol class="job-log" id="explore-log"></ol>
+    </div>
+    <ol class="explore-steps hidden" id="explore-result"></ol>
+    <p class="alert hidden" id="explore-error" role="alert"></p>
+    <div class="table-wrap"><table id="explore-table"></table></div>
+    <div class="stack" id="explore-found"></div>
   </section>
 
   <section class="card panel" id="memory" aria-labelledby="memory-title">
@@ -1256,6 +1294,88 @@ async function loadStats() {
   } catch (e) { $("memory-note").textContent = e.message; }
 }
 
+/* self-directed exploration: a job like a solve, with its own progress box */
+const EXPLORE_STATE = { open: "可以继续", done: "全部学完", stuck: "卡住（能力边界）", needs_llm: "需要大模型" };
+let exploreJob = null;
+
+function showExplore(data) {
+  const rows = data.topics.map((t) => {
+    const best = [...t.levels_detail].reverse().find((l) => l.method);
+    const ladder = el("span", { class: "ladder", title: t.levels_detail.map((l) => `第 ${l.level} 级 ${l.label}：${l.method ? `${l.method}，n = ${l.n}` : l.failures ? `失败 ${l.failures} 次` : "没做过"}`).join("\n") },
+      ...t.levels_detail.map((l) => el("i", { class: l.level <= t.mastered ? "ok" : l.failures ? "bad" : (t.next === l.level ? "next" : "") })));
+    return el("tr", {},
+      el("td", {}, t.title), el("td", {}, ladder, ` ${t.mastered}/${t.levels}`),
+      el("td", {}, el("span", { class: `state ${t.status}`, title: t.reason || "" }, EXPLORE_STATE[t.status] || t.status)),
+      el("td", { class: "mono" }, best ? `${best.method}，n = ${best.n}` : "-"),
+      el("td", { class: "desc" }, best ? `最难解到：${best.label}` + (best.learned.length ? `（学会了 ${best.learned.join(", ")}）` : "") : t.note));
+  });
+  $("explore-table").replaceChildren(
+    el("thead", {}, el("tr", {}, ...["方向", "进度", "状态", "记住的方法", "说明"].map((h) => el("th", {}, h)))),
+    el("tbody", {}, ...rows));
+  $("explore-found").replaceChildren(...(data.found.length ? [el("h3", {}, "大模型出的新题")] : []),
+    ...data.found.map((f) => el("p", { class: "hint" }, `${f.title}：`, el("code", {}, f.equation || ""), `，精度 ${fmt(f.tol)} → `,
+      f.method ? `${f.method}，n = ${f.n}` : ({ verified: "已解出", failed: "没解出来", candidate: "候选解", new: "还没做" }[f.status] || f.status),
+      f.why ? ` · ${f.why}` : "")));
+  $("explore-note").textContent = `方法笔记：已掌握 ${data.mastered}/${data.total} 级`;
+}
+
+async function loadExplore() {
+  try { showExplore(await api("/api/explore")); } catch (e) { $("explore-note").textContent = e.message; }
+}
+
+async function followExplore(job) {
+  exploreJob = job.id;
+  $("explore-go").disabled = true;
+  $("explore-error").classList.add("hidden");
+  $("explore-job").classList.remove("hidden");
+  try {
+    for (;;) {
+      $("explore-time").textContent = `已用 ${fmt(job.elapsed, 2)} 秒`;
+      $("explore-log").replaceChildren(...job.events.slice(-6).map((e) => el("li", {}, e.text)));
+      if (job.state !== "running") break;
+      await new Promise((r) => setTimeout(r, 700));
+      job = await api(`/api/jobs/${job.id}`);
+    }
+    if (job.state !== "done") throw new Error(job.error || "探索失败");
+    const steps = job.result.steps;
+    $("explore-result").replaceChildren(...(steps.length ? steps : [{ status: "none" }]).map((s) => s.status === "none"
+      ? el("li", {}, "没有能做的题了：所有方向都学完、卡住，或者需要大模型")
+      : el("li", { class: s.status === "verified" ? "" : "bad" }, (s.status === "verified" ? "✓ " : "✗ ") + stepText(s))));
+    $("explore-result").classList.remove("hidden");
+    showExplore(job.result.summary);
+    loadStats();
+    if (job.result.learned.length) loadInfo();
+  } catch (e) {
+    $("explore-error").textContent = e.message;
+    $("explore-error").classList.remove("hidden");
+    loadExplore();
+  } finally {
+    exploreJob = null;
+    $("explore-go").disabled = false;
+    $("explore-job").classList.add("hidden");
+  }
+}
+
+function stepText(s) {
+  const where = s.level ? `${s.title} 第 ${s.level}/${s.levels} 级（${s.label}）` : `新题：${s.title}`;
+  let text = s.status === "verified" ? `${where}：${s.method}，n = ${s.n}，误差 ${fmt(s.error)}，${fmt(s.seconds, 2)} 秒`
+    : s.status === "candidate" ? `${where}：得到候选解，但验证没完成` : `${where}：没解出来（${s.message}）`;
+  if (s.learned.length) text += `；学会了 ${s.learned.join(", ")}`;
+  if (s.climbed && s.level) text += " ↑";
+  return text;
+}
+
+async function startExplore() {
+  $("explore-error").classList.add("hidden");
+  try {
+    const { job } = await api("/api/explore", { steps: +$("explore-steps").value, learn: $("explore-learn").checked });
+    await followExplore(job);
+  } catch (e) {
+    $("explore-error").textContent = e.message;
+    $("explore-error").classList.remove("hidden");
+  }
+}
+
 function showMethods() {
   const rows = info.methods.map((m) => el("tr", {},
     el("td", { class: "mono" }, m.name), el("td", {}, m.kind), el("td", { class: "mono" }, `${m.order} 阶`),
@@ -1643,9 +1763,18 @@ async function init() {
   else updateEquation();
   setupChat();
   loadStats();
+  loadExplore();
+  $("explore-go").addEventListener("click", startExplore);
+  $("explore-cancel").addEventListener("click", async () => {
+    if (!exploreJob) return;
+    $("explore-cancel").disabled = true;
+    try { await api(`/api/jobs/${exploreJob}/cancel`, {}); } catch (e) { showError(e.message); }
+    $("explore-cancel").disabled = false;
+  });
   try {  // a solve still running from before a reload: follow it
     const { job } = await api("/api/jobs/current");
-    if (job) follow(job).then((r) => { showReport(r.report); loadStats(); loadInfo(); }).catch((e) => showError(e.message));
+    if (job && job.action === "explore") followExplore(job);
+    else if (job) follow(job).then((r) => { showReport(r.report); loadStats(); loadInfo(); }).catch((e) => showError(e.message));
   } catch { /* nothing to follow */ }
 }
 init();

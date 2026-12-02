@@ -440,6 +440,56 @@ class AppState:
         except Busy as exc:
             raise RequestError("正在求解另一道题：等它完成，或者先点“取消”", HTTPStatus.CONFLICT) from exc
 
+    # self-directed exploration ----------------------------------------------------
+    def explore_info(self) -> dict:
+        from .explore import summary
+
+        with self.lock:
+            return summary(self.agent, can_learn=bool(self.api_key()))
+
+    def explore(self, payload: dict) -> dict:
+        """Start an exploration session as a job: the agent picks harder problems itself, solves and remembers."""
+        try:
+            steps = int(payload.get("steps", 3))
+        except (TypeError, ValueError) as exc:
+            raise RequestError("题数必须是整数") from exc
+        if not 1 <= steps <= 20:
+            raise RequestError("一次探索做 1 到 20 道题")
+        learn = bool(payload.get("learn"))
+        if learn:
+            with self.lock:
+                self._brain_or_error()
+        options = {"steps": steps, "learn": learn}
+        timeout = self._timeout(payload) if payload.get("timeout") is not None else self.job_timeout * steps
+        agent = self.agent
+        try:
+            if not self.isolate:
+                def run(progress):
+                    agent.progress = progress
+                    try:
+                        from .explore import explore_job
+                        return explore_job(agent, options)
+                    finally:
+                        agent.progress = None
+                job = self.jobs.start_inline("explore", run, timeout, {"explore": True})
+            else:
+                spec = {"action": "explore", "home": str(agent.home), "explore": options,
+                        "agent": {"explore": agent.explore, "remember": agent.memory.update,
+                                  "time_budget": agent.time_budget, "max_runs_per_method": agent.max_runs_per_method,
+                                  "validation_timeout": agent.validation_timeout}}
+                if learn:
+                    spec["brain"] = {"provider": self.provider, "model": self.model, "api_key": self.api_key(),
+                                     "log_path": str(Path(agent.home) / "deepseek_requests.jsonl")}
+                job = self.jobs.start_process("explore", spec, timeout, {"explore": True})
+        except Busy as exc:
+            raise RequestError("正在求解另一道题：等它完成，或者先点“取消”", HTTPStatus.CONFLICT) from exc
+        if payload.get("async", True):
+            return {"job": job.to_dict()}
+        job.done_event.wait()
+        if job.state != "done":
+            raise RequestError(job.error or "探索失败", HTTPStatus.INTERNAL_SERVER_ERROR)
+        return job.result
+
     def _solve_here(self, problem, tol: float, learn: bool, progress) -> dict:
         self.agent.progress = progress
         try:
@@ -720,6 +770,8 @@ def make_handler(state: AppState):
                 self._json(HTTPStatus.OK, state.get_settings())
             elif self.path == "/api/cloud":
                 self._json(HTTPStatus.OK, state.get_cloud())
+            elif self.path == "/api/explore":
+                self._json(HTTPStatus.OK, state.explore_info())
             elif self.path == "/api/jobs/current":
                 self._json(HTTPStatus.OK, state.current_job())
             elif _JOB.fullmatch(self.path):
@@ -735,7 +787,8 @@ def make_handler(state: AppState):
                 return
             routes = {"/api/solve": state.solve, "/api/ask": state.ask, "/api/settings": state.save_settings,
                       "/api/preview": state.preview, "/api/chat": state.chat,
-                      "/api/cloud": state.save_cloud, "/api/cloud/sync": state.sync_cloud}
+                      "/api/cloud": state.save_cloud, "/api/cloud/sync": state.sync_cloud,
+                      "/api/explore": state.explore}
             route = routes.get(self.path)
             cancel = _CANCEL.fullmatch(self.path)
             if cancel:

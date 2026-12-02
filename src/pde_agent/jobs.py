@@ -240,7 +240,7 @@ def _kill(proc) -> None:
 
 
 def _job_main(conn, spec: dict) -> None:
-    """In the child: build the agent from ``spec``, solve, and send ``("progress"|"done"|"error", data)``."""
+    """In the child: build the agent from ``spec``, solve (or explore), and send ``("progress"|"done"|"error", data)``."""
     if os.name == "posix":
         try:
             os.setpgrp()  # a cancel kills this group: the agent and every process it started
@@ -267,6 +267,11 @@ def _job_main(conn, spec: dict) -> None:
 
             agent.brain = make_brain(brain["provider"], brain["model"], api_key=brain.get("api_key") or None,
                                      log_path=brain.get("log_path"))
+        if spec.get("action") == "explore":
+            from .explore import explore_job
+
+            send("done", explore_job(agent, spec["explore"]))
+            return
         problem = problem_from_dict(spec["problem"])
         report = agent.solve(problem, float(spec["tol"]), learn=bool(spec.get("learn")))
         send("done", {"report": report_json(report),

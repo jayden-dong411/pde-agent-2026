@@ -10,23 +10,23 @@
    problem on the unit square, drawn as isolines over three soft colour fields. Everything is inline:
    the page has to work offline, so no web fonts and no CDN. */
 :root {
-  --ground: #e3ebe9;
-  --field-a: rgba(14, 107, 107, .30); --field-b: rgba(76, 122, 186, .24); --field-c: rgba(214, 168, 84, .20);
-  --iso: #0e6b6b; --iso-opacity: .16;
-  --glass: rgba(255, 255, 255, .56); --glass-strong: rgba(250, 253, 252, .86);
-  --glass-rim: rgba(255, 255, 255, .78); --glass-edge: rgba(16, 40, 46, .10);
-  --glass-shadow: 0 1px 0 rgba(255, 255, 255, .7) inset, 0 18px 40px -22px rgba(16, 44, 50, .45), 0 2px 6px -2px rgba(16, 44, 50, .10);
+  --ground: #e5ebf4;
+  --field-a: rgba(29, 95, 168, .28); --field-b: rgba(74, 144, 226, .22); --field-c: rgba(196, 168, 120, .15);
+  --iso: #1d5fa8; --iso-opacity: .15;
+  --glass: rgba(255, 255, 255, .56); --glass-strong: rgba(250, 252, 255, .88);
+  --glass-rim: rgba(255, 255, 255, .78); --glass-edge: rgba(18, 36, 62, .10);
+  --glass-shadow: 0 1px 0 rgba(255, 255, 255, .7) inset, 0 18px 40px -22px rgba(18, 42, 74, .42), 0 2px 6px -2px rgba(18, 42, 74, .10);
   --blur: saturate(160%) blur(22px);
-  --surface: rgba(255, 255, 255, .72); --soft: rgba(255, 255, 255, .42); --soft-line: rgba(16, 40, 46, .09);
-  --track: rgba(16, 40, 46, .065); --line: rgba(16, 40, 46, .11); --field-line: rgba(16, 40, 46, .17);
-  --ink: #0f252b; --muted: #4c5f67; --faint: #74858c;
-  --accent: #0e6b6b; --accent-ink: #0a5555; --accent-soft: rgba(14, 107, 107, .12); --on-accent: #ffffff;
-  --accent-glow: 0 10px 24px -10px rgba(14, 107, 107, .65);
-  --s2: #6b4fb8; --s3: #b7791f; --s4: #2f6fb0; --s5: #b5446e; --s6: #4d7c2a;
+  --surface: rgba(255, 255, 255, .72); --soft: rgba(255, 255, 255, .42); --soft-line: rgba(18, 36, 62, .09);
+  --track: rgba(18, 36, 62, .065); --line: rgba(18, 36, 62, .11); --field-line: rgba(18, 36, 62, .17);
+  --ink: #102033; --muted: #4a5d73; --faint: #73859a;
+  --accent: #1d5fa8; --accent-ink: #164a85; --accent-soft: rgba(29, 95, 168, .12); --on-accent: #ffffff;
+  --accent-glow: 0 10px 24px -10px rgba(29, 95, 168, .62);
+  --s2: #6b4fb8; --s3: #b7791f; --s4: #0f7b6c; --s5: #b5446e; --s6: #4d7c2a;
   --exact: #c4511f; --ok: #17643f; --ok-soft: rgba(26, 106, 67, .13); --bad: #b42318; --bad-soft: rgba(180, 35, 24, .11);
   --warn: #835400; --warn-soft: rgba(176, 116, 0, .14);
   --bar-ink: var(--ink); --bar-muted: var(--muted); --bar-raised: rgba(255, 255, 255, .7); --bar-line: var(--field-line); --bar-accent: var(--accent);
-  --hero: linear-gradient(140deg, #0f7373 0%, #0b5560 62%, #123f55 100%); --hero-ink: #f2fbf9; --hero-muted: rgba(226, 245, 241, .74); --hero-accent: #9fe0d6;
+  --hero: linear-gradient(140deg, #2169b8 0%, #184e94 62%, #14366b 100%); --hero-ink: #f3f8ff; --hero-muted: rgba(225, 238, 255, .76); --hero-accent: #a7ceff;
   --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --math: "Source Serif 4", "STIX Two Text", "Cambria Math", Georgia, "Times New Roman", serif;
@@ -35,22 +35,22 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --ground: #071216;
-    --field-a: rgba(56, 170, 158, .26); --field-b: rgba(80, 118, 200, .22); --field-c: rgba(220, 160, 70, .10);
-    --iso: #7fd0c5; --iso-opacity: .10;
-    --glass: rgba(18, 34, 40, .52); --glass-strong: rgba(16, 30, 36, .90);
+    --ground: #08101c;
+    --field-a: rgba(58, 134, 224, .26); --field-b: rgba(42, 96, 186, .22); --field-c: rgba(110, 152, 220, .12);
+    --iso: #7ab6f7; --iso-opacity: .10;
+    --glass: rgba(18, 29, 46, .54); --glass-strong: rgba(16, 26, 42, .90);
     --glass-rim: rgba(255, 255, 255, .09); --glass-edge: rgba(0, 0, 0, .35);
     --glass-shadow: 0 1px 0 rgba(255, 255, 255, .06) inset, 0 24px 48px -24px rgba(0, 0, 0, .8), 0 2px 8px -2px rgba(0, 0, 0, .4);
-    --surface: rgba(6, 16, 20, .55); --soft: rgba(255, 255, 255, .04); --soft-line: rgba(255, 255, 255, .08);
+    --surface: rgba(8, 15, 28, .55); --soft: rgba(255, 255, 255, .04); --soft-line: rgba(255, 255, 255, .08);
     --track: rgba(255, 255, 255, .06); --line: rgba(255, 255, 255, .10); --field-line: rgba(255, 255, 255, .16);
-    --ink: #e6eff1; --muted: #9db0b7; --faint: #7b8e95;
-    --accent: #4fb8ac; --accent-ink: #93dcd2; --accent-soft: rgba(79, 184, 172, .16); --on-accent: #062020;
-    --accent-glow: 0 10px 28px -12px rgba(79, 184, 172, .7);
-    --s2: #b39ddb; --s3: #e6b450; --s4: #7fb2e5; --s5: #e889ad; --s6: #9ccc65;
+    --ink: #e8eff8; --muted: #9cb0c8; --faint: #788ea8;
+    --accent: #5ea5f5; --accent-ink: #9bc8ff; --accent-soft: rgba(94, 165, 245, .16); --on-accent: #061930;
+    --accent-glow: 0 10px 28px -12px rgba(94, 165, 245, .68);
+    --s2: #b39ddb; --s3: #e6b450; --s4: #58c7b8; --s5: #e889ad; --s6: #9ccc65;
     --exact: #f0915e; --ok: #6bd3a3; --ok-soft: rgba(99, 201, 154, .14); --bad: #f48b7f; --bad-soft: rgba(242, 134, 122, .14);
     --warn: #efc06a; --warn-soft: rgba(233, 183, 90, .14);
     --bar-raised: rgba(255, 255, 255, .08);
-    --hero: linear-gradient(140deg, #13605c 0%, #0d4549 60%, #12304a 100%); --hero-ink: #effaf8; --hero-muted: rgba(220, 240, 236, .7); --hero-accent: #8fe0d4;
+    --hero: linear-gradient(140deg, #1b58a0 0%, #15427d 60%, #122d5c 100%); --hero-ink: #f0f7ff; --hero-muted: rgba(220, 234, 252, .74); --hero-accent: #9cc8ff;
     color-scheme: dark;
   }
 }
@@ -105,8 +105,8 @@ a { color: var(--accent); }
 
 /* dialogs: denser glass so the form stays readable */
 dialog.settings { width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; border: 1px solid var(--glass-rim); border-radius: var(--r-panel); background: var(--glass-strong); color: var(--ink);
-  box-shadow: 0 30px 80px -20px rgba(6, 20, 26, .55); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); }
-dialog.settings::backdrop { background: rgba(8, 22, 28, .38); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+  box-shadow: 0 30px 80px -20px rgba(10, 24, 48, .55); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); }
+dialog.settings::backdrop { background: rgba(10, 22, 42, .38); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .settings form { display: flex; flex-direction: column; gap: 18px; padding: 24px 26px; }
 .settings .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
 .settings .head h2 { font-size: 19px; }
@@ -154,7 +154,7 @@ h3 { margin: 0; font-size: 15.5px; font-weight: 600; }
 .segmented { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 4px; background: var(--track); border-radius: 12px; }
 .segmented button { height: 38px; border: 0; border-radius: 9px; background: transparent; color: var(--muted); cursor: pointer; }
 .segmented button:hover { color: var(--ink); }
-.segmented button[aria-selected="true"] { background: var(--glass-strong); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(16, 40, 46, .16), 0 0 0 1px var(--glass-rim); }
+.segmented button[aria-selected="true"] { background: var(--glass-strong); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(18, 36, 62, .16), 0 0 0 1px var(--glass-rim); }
 .composer-body { padding: 16px 22px 22px; display: flex; flex-direction: column; gap: 14px; }
 .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .field > label, .label { font-size: 12.5px; font-weight: 500; color: var(--muted); }
@@ -213,7 +213,7 @@ details.more .inner { display: flex; flex-direction: column; gap: 12px; padding-
 .spinner { width: 16px; height: 16px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .status { font-size: 13px; color: var(--muted); margin: 0; text-align: center; }
-.job { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: var(--r-control); background: var(--accent-soft, rgba(14, 107, 107, .08)); font-size: 13px; }
+.job { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: var(--r-control); background: var(--accent-soft, rgba(29, 95, 168, .08)); font-size: 13px; }
 .job-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .job-head span { color: var(--muted); font-variant-numeric: tabular-nums; }
 .cancel { min-height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--bad); background: transparent; color: var(--bad); font-weight: 600; cursor: pointer; }
@@ -237,7 +237,7 @@ details.more .inner { display: flex; flex-direction: column; gap: 12px; padding-
 .stat .k { font-size: 12.5px; color: var(--muted); }
 .stat .v { font-family: var(--mono); font-size: 19px; font-weight: 500; overflow-wrap: anywhere; letter-spacing: -.01em; }
 .stat .sub { font-size: 12px; color: var(--muted); line-height: 1.5; }
-.stat.hero { background: var(--hero); border-color: rgba(255, 255, 255, .14); color: var(--hero-ink); padding: 18px 20px; box-shadow: 0 16px 34px -18px rgba(10, 70, 80, .75); }
+.stat.hero { background: var(--hero); border-color: rgba(255, 255, 255, .14); color: var(--hero-ink); padding: 18px 20px; box-shadow: 0 16px 34px -18px rgba(18, 56, 114, .75); }
 .stat.hero .k { color: var(--hero-muted); }
 .stat.hero .v { font-size: clamp(30px, 3vw, 40px); font-weight: 500; line-height: 1.15; margin: 4px 0; letter-spacing: -.02em; }
 .stat.hero .sub { color: var(--hero-accent); font-size: 13px; }

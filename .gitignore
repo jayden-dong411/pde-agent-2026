@@ -6,3 +6,4 @@ venv/
 build/
 dist/
 .pde_agent/
+*.whl

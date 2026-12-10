@@ -185,6 +185,10 @@ Each module is checked statically and then examined on manufactured solutions: a
 Module contract:
 - Imports: only numpy, scipy, sympy, math and pde_agent.skill_api. No file, network or process access; no eval, exec or getattr; no attributes starting with an underscore.
 - SOLVER = {{"name": "<kind>.<method>", "kind": ..., "dims": [...], "boundaries": ["dirichlet" and/or "periodic"], "order": <expected convergence order in n>, "description": ...}}
+- Optional SOLVER keys that tell the method selector what the skill costs and suits (without them the skill is priced as a slow explicit method and may be passed over):
+  - "traits": a list from "adaptive" (n sets a tolerance, not a grid), "dissipative", "nonoscillatory" (no new extrema at shocks), "neural".
+  - "cost": {{"steps": "h" | "h2" | "fixed" | "none", "cfl": c, "per_node": w}}: time steps t_final / (c * h) ("h"), t_final / (c * h^2) ("h2"), n ("fixed") or none (steady), and w units of work per node and step. It must match how solve() picks dt.
+  - "accepts": {{"t_final_max": T, "coefficients": {{"<name>": [low, high]}}}}: the problems the skill may be given; leave out what it does not restrict.
 - def solve(problem, n, options) -> SolveResult
 - For a new equation kind only: EQUATION = {{"kind": ..., "form": ..., "time_order": 0 (steady), 1 (u_t) or 2 (u_tt), "defaults": {{coefficient: value}}, "description": ...}} and def operator(u, x, y, t, c) returning the sympy expression L(u) such that the PDE reads L(u) = f (time derivatives included; c is the coefficient dict).
 
@@ -214,6 +218,11 @@ Each module is checked statically and then examined: the method runs with n = 32
 Module contract:
 - Imports: only numpy, scipy, sympy, math and pde_agent.skill_api. No file, network or process access; no eval, exec or getattr; no attributes starting with an underscore. Do not call scipy.integrate.solve_ivp or odeint: write the method itself.
 - SOLVER = {{"name": "ode.<method>", "kind": "ode", "dims": [0], "boundaries": ["ivp"], "order": <convergence order in n>, "description": ...}}
+- Optional SOLVER keys for the method selector (without them the skill is priced conservatively and may be passed over):
+  - "traits": a list from "adaptive" (n sets a tolerance, not a step count), "dissipative", "nonoscillatory", "neural".
+  - "stability": for an explicit method only, the largest stable |lambda| * h on the negative real axis (e.g. 2.0 for forward Euler, about 2.79 for classical RK4); leave it out for an implicit method.
+  - "cost": {{"steps": "fixed", "per_node": w}}: w units of work per step and state component (about the number of f evaluations per step, more for implicit methods).
+  - "accepts": {{"t_final_max": T, "coefficients": {{"<name>": [low, high]}}}}: the problems the skill may be given; leave out what it does not restrict.
 - def solve(problem, n, options) -> SolveResult, where n is the number of equal time steps (h = t_final / n).
 - Do not define EQUATION or operator.
 

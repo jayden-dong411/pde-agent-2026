@@ -15,6 +15,9 @@ SOLVER = {
     "boundaries": ["ivp"],
     "order": 3,
     "description": "Shu-Osher SSP-RK3, explicit, third order",
+    # optional, for the method selector: stable for |lambda| h up to about 2.51, three f calls per step
+    "stability": 2.51,
+    "cost": {"steps": "fixed", "per_node": 3.0},
 }
 
 

@@ -34,6 +34,8 @@ SOLVER = {
     "boundaries": ["dirichlet"],
     "order": 2,
     "description": "Crank-Nicolson in time, central differences in space",
+    # optional, for the method selector: dt = cfl * h (see solve), one sparse solve per step
+    "cost": {"steps": "h", "cfl": 1.0, "per_node": 2.0},
 }
 
 

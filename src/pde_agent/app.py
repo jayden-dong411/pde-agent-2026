@@ -39,6 +39,7 @@ JOB_TIMEOUT = 600.0  # seconds a web solve may take before its process is stoppe
 MAX_POINTS = 129  # per axis in the plotted solution
 ODE_POINTS = 241  # times in a plotted ODE trajectory
 ODE_CURVES = 8  # components drawn at most
+MAX_BODY = 1 << 20  # bytes in a POST body (the largest, a chat with full history, is well under 100 KB)
 
 
 class RequestError(Exception):
@@ -802,6 +803,13 @@ def make_handler(state: AppState):
                 return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if not 0 <= length <= MAX_BODY:  # refused before reading, so a huge body cannot fill memory
+                self.close_connection = True
+                self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"请求体必须在 0 到 {MAX_BODY} 字节之间"})
+                return
+            try:
                 payload = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(payload, dict):
                     raise RequestError("请求必须是 JSON 对象")

@@ -238,13 +238,22 @@ def solve_pinn(problem: PDEProblem, n: int, options: dict) -> SolveResult:
 def _terms(problem: PDEProblem, net: _Net, z: np.ndarray, coef: np.ndarray) -> list[np.ndarray]:
     """The operator's separate terms at ``z`` (time derivative, space derivative): the residual's yardstick."""
     dim = problem.dim
+    c = problem.coefficients
     terms = []
     if problem.time_dependent:
         terms.append(net.rows(z, {dim: 2 if problem.kind == "wave" else 1}) @ coef)
     if problem.kind == "advection":
-        terms.append(net.rows(z, {0: 1}) @ coef)
+        factor = c.get("c", 1.0)
+    elif problem.kind == "wave":
+        factor = c.get("c", 1.0) ** 2
+    elif problem.kind == "heat":
+        factor = c.get("alpha", 1.0)
+    else:  # poisson
+        factor = c.get("k", 1.0)
+    if problem.kind == "advection":
+        terms.append(factor * (net.rows(z, {0: 1}) @ coef))
     else:
-        terms.append(sum(net.rows(z, {axis: 2}) for axis in range(dim)) @ coef)
+        terms.append(factor * (sum(net.rows(z, {axis: 2}) for axis in range(dim)) @ coef))
     return terms
 
 

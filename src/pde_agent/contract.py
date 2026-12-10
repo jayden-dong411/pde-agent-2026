@@ -124,6 +124,14 @@ def boundary_check(equation, problem, result: SolveResult, tol: float) -> Check 
     value = float(np.max(gap)) / scale if np.all(np.isfinite(gap)) else math.inf
     at = int(np.argmax(gap))
     detail = f"边界上最大偏差 {float(gap[at]):.3g}（解 {float(u[mask][at]):.6g}，边界值 {float(g[mask][at]):.6g}）"
+    # A method that writes the boundary data onto its output grid (the PINN does) hides its own boundary
+    # misfit there; when it reports that misfit, judge the boundary by it too.
+    own = (result.info or {}).get("diagnostics", {}).get("boundary_error")
+    if own is not None and math.isfinite(float(own)) and float(own) / scale > value:
+        value = float(own) / scale
+        detail = f"方法自身在边界上的最大偏差 {float(own):.3g}（输出网格上的边界值是直接写入的）"
+    elif own is not None and not math.isfinite(float(own)):
+        value, detail = math.inf, "方法自身的边界偏差不是有限数"
     return Check("boundary", value, limit, value <= limit, detail)
 
 
@@ -176,12 +184,12 @@ def result_contract(equation, spec: SolverSpec, problem, result: SolveResult, to
                     options: dict | None = None) -> CrossCheck:
     """The checks of the problem's own conditions on one answer. Never raises."""
     out = CrossCheck()
-    for make in (lambda: grid_check(problem, result), lambda: time_check(problem, result),
-                 lambda: boundary_check(equation, problem, result, tol)):
+    for name, make in (("grid", lambda: grid_check(problem, result)), ("time", lambda: time_check(problem, result)),
+                       ("boundary", lambda: boundary_check(equation, problem, result, tol))):
         try:
             check = make()
-        except Exception as exc:
-            check = Check.inconclusive("boundary", f"检查出错：{type(exc).__name__}: {exc}"[:200])
+        except Exception as exc:  # labelled by the check that failed, so the report blames the right condition
+            check = Check.inconclusive(name, f"检查出错：{type(exc).__name__}: {exc}"[:200])
         if check is not None:
             out.checks.append(check)
     try:

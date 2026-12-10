@@ -105,7 +105,10 @@ def solve_verlet(problem, n: int, options: dict) -> SolveResult:
 
 
 def _implicit(name: str, bdf2: bool, theta: float):
-    """theta = 1: backward Euler; theta = 1/2: trapezoid; bdf2 starts with one trapezoid step."""
+    """theta = 1: backward Euler; theta = 1/2: trapezoid; bdf2 starts with two backward Euler half steps.
+
+    The BDF2 start is L-stable like BDF2 itself (a trapezoid start would let stiff modes ring), and its
+    O(h^3) local error keeps the method second order (as in ``heat.bdf2``)."""
 
     def solve(problem, n: int, options: dict) -> SolveResult:
         _check_n(n)
@@ -118,12 +121,15 @@ def _implicit(name: str, bdf2: bool, theta: float):
         try:
             for k in range(n):
                 t_new = (k + 1) * h
+                guess = y
                 if bdf2 and y_old is not None:
                     ch, b = 2.0 * h / 3.0, (4.0 * y - y_old) / 3.0
+                elif bdf2:  # first step: two backward Euler half steps
+                    y_mid = implicit_step(problem, t_new - 0.5 * h, y, 0.5 * h, y, counts)
+                    ch, b, guess = 0.5 * h, y_mid, y_mid
                 else:
-                    th = 0.5 if bdf2 else theta
-                    ch, b = th * h, y + (1.0 - th) * h * fy
-                y_new = implicit_step(problem, t_new, y, ch, b, counts)
+                    ch, b = theta * h, y + (1.0 - theta) * h * fy
+                y_new = implicit_step(problem, t_new, guess, ch, b, counts)
                 fy = (y_new - b) / ch  # f(t_new, y_new), exactly as the step used it
                 y_old, y = y, y_new
                 if k % 64 == 0:

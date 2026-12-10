@@ -398,7 +398,7 @@ class PDEAgent:
                     calibrate(report.predictions[name], cal.ratio, cal.neighbours)
         report.feature_time += time.perf_counter() - predicting
         if report.features is not None and weak_solution(report.problem):
-            self._pilot(report, candidates, options)
+            self._pilot(report, candidates, options, deadline)
         tags = report.features.tags if report.features else None
         predicted = {name: p.work for name, p in report.predictions.items()}
         for spec in self.memory.rank(report.problem.signature(), candidates, self.explore, predicted, tags):
@@ -429,7 +429,8 @@ class PDEAgent:
         tried = "；".join(f"{t['method']} {OUTCOMES[t['outcome']]}" for t in report.trials)
         report.message = f"没有方法达到精度 {report.tol:g}（{tried or '时间预算用完'}）"
 
-    def _pilot(self, report: SolveReport, candidates: list[SolverSpec], options: dict | None) -> None:
+    def _pilot(self, report: SolveReport, candidates: list[SolverSpec], options: dict | None,
+               deadline: float = math.inf) -> None:
         """Measure each shock-capturing method's error on two coarse grids and predict its grid from that.
 
         Past a shock every scheme converges at first order in L1, so the cost model's order says nothing
@@ -440,7 +441,8 @@ class PDEAgent:
         ``2 n0``; the error (exact) or the difference of the two (estimate) sets the grid for the tolerance,
         and the cost model prices that grid. A method is piloted only when its two runs cost at most
         ``PILOT_SHARE`` of the cheapest predicted solve (on an easy problem the cheapest method is right
-        anyway), and only when at least two methods qualify (there is nothing to compare otherwise).
+        anyway), and only when at least two methods qualify (there is nothing to compare otherwise). Piloting
+        stops at ``deadline`` (the episode's time budget): the methods not measured keep their feature prediction.
         """
         problem, tol = report.problem, report.tol
         max_n = MAX_N[problem.dim]
@@ -458,9 +460,13 @@ class PDEAgent:
         target = tol / ROUGH_SAFETY if estimated and not report.features.smooth else tol
         norm = error_norm(problem)
         for spec, prediction in pilots:
+            if time.monotonic() > deadline:
+                break
             self._emit("pilot", f"{spec.name} 在 n = {n0}、{2 * n0} 上试算，量出误差常数", method=spec.name, n=n0)
             runs = []
             for n in (n0, 2 * n0):
+                if time.monotonic() > deadline:
+                    break
                 ran = time.perf_counter()
                 try:
                     result = spec.run(problem, n, options)
@@ -489,9 +495,15 @@ class PDEAgent:
             needed = 2 * n0 * 2 ** max(0, math.ceil(math.log2(factor) - 1e-9))
             n = min(needed, max_n)
             # priced on the continuous grid, not the rounded one: the estimate is good to a factor of about 2,
-            # and rounding it up to the next power of two would decide close calls by noise. An explicit 1-D
-            # scheme's work grows as n^2 (cells times CFL-limited steps)
-            work = spec.cost(problem, 2 * n0) * factor**2
+            # and rounding it up to the next power of two would decide close calls by noise. The method's own
+            # cost model prices the power-of-two grid; how work grows with n (about n^2 for an explicit 1-D
+            # scheme: cells times CFL-limited steps) is measured over the doubling that ends there, where
+            # per-step overheads no longer flatten it, and scales the price down to the continuous grid
+            top = max(needed, 2 * n0)
+            work = spec.cost(problem, top)
+            below = spec.cost(problem, top // 2)
+            growth = math.log2(work / below) if work > 0 and below > 0 else 2.0
+            work *= (2 * n0 * factor / top) ** growth
             scale = prediction.work / prediction.model_work if prediction.model_work else 1.0
             # an exact error on two grids is a measurement: start on the grid itself. A difference of two coarse
             # answers overstates the error about twofold (not yet asymptotic): start one grid coarser
@@ -509,8 +521,12 @@ class PDEAgent:
         suggested = self.memory.suggest_n(problem.signature(), spec, tol, report.error_kind, tags)
         # experience covers the whole problem class; when this problem's own features predict a coarser
         # start, take it: a start too coarse costs one cheap run, one too fine costs the whole difference
-        n = min(suggested, prediction.start) if suggested and prediction else (
-            suggested or (prediction.start if prediction else BASE_N[problem.dim]))
+        # a start measured by trial runs on this very problem (_pilot) beats both
+        if prediction is not None and prediction.piloted:
+            n = prediction.start
+        else:
+            n = min(suggested, prediction.start) if suggested and prediction else (
+                suggested or (prediction.start if prediction else BASE_N[problem.dim]))
         if estimated:
             n //= 2  # the estimate needs a coarser companion solution
         n = min(max(4, report.min_n, n), max_n // 2 if estimated else max_n)

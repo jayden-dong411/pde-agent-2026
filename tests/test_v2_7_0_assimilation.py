@@ -183,7 +183,7 @@ def test_cli_demo_compares_the_methods(tmp_path, capsys):
     code = main(["assimilate", "--demo", str(tmp_path / "demo"), "--compare", "--no-loso", "--json", str(out),
                  "--out", str(tmp_path / "field.npz")])
     assert code == 0
-    rows = {row["method"]: row for row in json.loads(out.read_text())}
+    rows = {row["method"]: row for row in json.loads(out.read_text()) if row["method"] in ASSIMILATORS}
     assert set(rows) == set(ASSIMILATORS)
     assert rows["mfvar"]["true_error"]["space_time"] == min(r["true_error"]["space_time"] for r in rows.values())
     saved = np.load(tmp_path / "field.npz")

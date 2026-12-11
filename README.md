@@ -283,6 +283,22 @@ print(report.choice())    # 题目特征：刚性……按特征估计 ode.bdf �
 print(report.result.u)    # t_final 时刻的 [y1, y2]
 ```
 
+同化底座（v2.6.0）：要中间时刻的快照、限制时间步、从数组初值重启：
+
+```python
+import numpy as np
+
+problem = PDEProblem(kind="heat", domain=[(0, 1)], t_final=1.0, coefficients={"alpha": 0.1},
+                     initial="sin(pi*x)")
+report = agent.solve(problem, tol=1e-4, options={"save_times": [0.25, 0.5], "dt_max": 0.01})
+report.result.snapshot_times   # [0.25, 0.5]
+report.result.snapshots        # 每个时刻一个数组，网格和 report.result.grid 相同
+
+# 初值可以是网格节点上的数组（默认等距铺满区域；也可以用 initial_x 给节点坐标），按分段线性插值到求解网格
+restart = PDEProblem(kind="heat", domain=[(0, 1)], t_final=0.5, coefficients={"alpha": 0.1},
+                     initial=report.result.snapshots[-1])
+```
+
 接上大模型：
 
 ```python
@@ -470,6 +486,7 @@ v1.0.0 修复了通读 v0.13.0 代码时发现的错误。完整说明（包括�
 - [x] v2.4.0：激波题先在两个粗网格上试算，按实测挑格式
 - [x] v2.5.0：自我探索：自己找更难的题和新方程来练，跳级找能力边界，方法笔记，大模型出新题
 - [x] v2.5.1：审计 bug 补丁（PINN 残差尺度和边界检查、ODE BDF2 启动步、试算守时、技能提示词、请求体上限），删掉误提交的 `.whl`，补 MIT 许可证
+- [x] v2.6.0：同化底座：`save_times` 快照、`dt_max` 时间步上限、数组初值；零初速 Burgers 不再一步跨满
 
 后面的版本以“无高保真全场真值的多保真稀疏数据同化”为主线，见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 

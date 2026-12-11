@@ -15,7 +15,10 @@ Linear advection steps with one fixed step. A nonlinear flux sets its step
 anew every step from the current solution (largest |F'(u)| over the cells and
 the boundary values at that time), so a solution that grows (a source, an
 inflow) stays within the CFL limit and one that decays after a shock takes
-longer steps; the last step lands on ``t_final``.
+longer steps; the last step lands on ``t_final``. A step is at most twice the
+one before it (the first one is set by the data's speeds at both ends of the
+run), so data that start at rest under a source do not leap to ``t_final`` in
+one step; ``dt_max`` caps every step and save times are landed on exactly.
 """
 
 from __future__ import annotations
@@ -23,8 +26,10 @@ from __future__ import annotations
 import numpy as np
 
 from ..problem import PDEProblem
-from .base import MAX_STEPS, SolveResult, SolverSpec, check_growth, grid, growth_limit, step_work, time_grid
+from .base import (MAX_STEPS, Snapshots, SolveResult, SolverSpec, check_growth, dt_cap, grid, growth_limit, save_times,
+                   step_work, time_segments)
 
+STEP_GROWTH = 2.0  # a nonlinear run's step may at most double from one step to the next
 GHOSTS = 3  # WENO5 reads three cells to each side
 WEIGHT = {"rusanov": 1.0, "muscl": 4.0, "weno5": 12.0}
 CFL = {"rusanov": 0.8, "muscl": 0.45, "weno5": 0.45}
@@ -108,12 +113,13 @@ def _solve(problem: PDEProblem, n: int, options: dict, method: str) -> SolveResu
     periodic = problem.boundary == "periodic"
     cells = x[:-1] if periodic else x
     cfl = options.get("cfl", CFL[method])
-    steps, dt = time_grid(problem.t_final, cfl * h / _speed(problem, x))
+    first_step = cfl * h / _speed(problem, x)
     u = np.asarray(problem.fn("initial")(cells, 0.0, 0.0), dtype=float) * np.ones_like(cells)
     f = problem.fn("source")
     g_fn = None if periodic else problem.fn("boundary_value")
     limit = growth_limit(u, f(cells, 0.0, 0.0))
     g = GHOSTS
+    snaps = Snapshots(options, problem.t_final)
 
     def rhs(v: np.ndarray, t: float) -> np.ndarray:
         if periodic:
@@ -134,37 +140,12 @@ def _solve(problem: PDEProblem, n: int, options: dict, method: str) -> SolveResu
         u2 = 0.75 * u + 0.25 * (u1 + dt * rhs(u1, t + dt))
         return u / 3 + 2 / 3 * (u2 + dt * rhs(u2, t + 0.5 * dt))
 
-    if problem.kind == "advection":
-        for k in range(steps):
-            u = advance(u, k * dt, dt)
-            if k % 64 == 0:
-                check_growth(u, limit, name, k)
-        largest = dt
-    else:  # nonlinear: the step follows the current wave speeds
-        t, steps, largest = 0.0, 0, 0.0
-        while t < problem.t_final * (1 - 1e-12):
-            fastest = float(np.max(speed(u))) if u.size else 0.0
-            if g_fn is not None:
-                fastest = max(fastest, float(np.max(np.abs(np.asarray(g_fn(x[[0, -1]], 0.0, t), dtype=float)))))
-            step = cfl * h / max(fastest, 1e-12)
-            step = min(step, problem.t_final - t)
-            remaining = problem.t_final - t - step
-            if 0 < remaining < 1e-9 * problem.t_final:
-                step += remaining  # do not leave a sliver for a last step
-            u = advance(u, t, step)
-            t, steps, largest = t + step, steps + 1, max(largest, step)
-            if steps % 64 == 0:
-                check_growth(u, limit, name, steps)
-            if steps > MAX_STEPS:
-                raise ValueError(f"needs more than {MAX_STEPS} time steps; this grid is too fine for the scheme")
-        dt = problem.t_final / max(steps, 1)  # the mean step, for the checks that step around t_final
-    check_growth(u, limit, name, steps)
-    if periodic:
-        out = np.append(u, u[0])
-    else:
+    def nodes(u: np.ndarray, t: float) -> np.ndarray:
+        """The cell values as node values at time t (boundary nodes hold the data where the flow enters)."""
+        if periodic:
+            return np.append(u, u[0])
         out = u.copy()
-        # Dirichlet values belong to the boundary nodes only where the flow enters
-        out[[0, -1]] = np.asarray(g_fn(x[[0, -1]], 0.0, problem.t_final), dtype=float) * np.ones(2)
+        out[[0, -1]] = np.asarray(g_fn(x[[0, -1]], 0.0, t), dtype=float) * np.ones(2)
         if problem.kind == "burgers_inviscid":
             if u[0] < 0:
                 out[0] = u[0]
@@ -174,10 +155,52 @@ def _solve(problem: PDEProblem, n: int, options: dict, method: str) -> SolveResu
             out[-1] = u[-1]
         else:
             out[0] = u[0]
-    return SolveResult(u=out, grid=(x,), n=n, t=problem.t_final, steps=steps, dt=dt,
-                       work=float(cells.size * steps * WEIGHT[method]),
-                       info={"cfl": cfl if problem.kind != "advection" else dt * _speed(problem, x) / h,
-                             "largest_step": largest})
+        return out
+
+    snaps.take(0.0, lambda: nodes(u, 0.0))
+    if problem.kind == "advection":
+        steps, largest = 0, 0.0
+        for t0, t1, count, dt in time_segments(problem.t_final, first_step, options):
+            for k in range(count):
+                u = advance(u, t0 + k * dt, dt)
+                if k % 64 == 0:
+                    check_growth(u, limit, name, steps + k)
+            steps, largest = steps + count, max(largest, dt)
+            snaps.take(t1, lambda: nodes(u, t1))
+        dt = largest
+    else:  # nonlinear: the step follows the current wave speeds
+        cap = dt_cap(options)
+        stops = [s for s in save_times(options, problem.t_final) if 0.0 < s < problem.t_final] + [problem.t_final]
+        t, steps, largest, ceiling = 0.0, 0, 0.0, first_step
+        for stop in stops:
+            while t < stop * (1 - 1e-12):
+                fastest = float(np.max(speed(u))) if u.size else 0.0
+                if g_fn is not None:
+                    fastest = max(fastest, float(np.max(np.abs(np.asarray(g_fn(x[[0, -1]], 0.0, t), dtype=float)))))
+                step = min(cfl * h / max(fastest, 1e-12), ceiling)
+                ceiling = STEP_GROWTH * step
+                if cap is not None:
+                    step = min(step, cap)
+                step = min(step, stop - t)
+                remaining = stop - t - step
+                if 0 < remaining < 1e-9 * stop:
+                    step += remaining  # do not leave a sliver for a last step
+                u = advance(u, t, step)
+                t, steps, largest = t + step, steps + 1, max(largest, step)
+                if t >= stop * (1 - 1e-12):
+                    t = stop  # land exactly, so the next stretch starts where a run that stops here ends
+                if steps % 64 == 0:
+                    check_growth(u, limit, name, steps)
+                if steps > MAX_STEPS:
+                    raise ValueError(f"needs more than {MAX_STEPS} time steps; this grid is too fine for the scheme")
+            snaps.take(stop, lambda: nodes(u, stop))
+        dt = problem.t_final / max(steps, 1)  # the mean step, for the checks that step around t_final
+    check_growth(u, limit, name, steps)
+    out = nodes(u, problem.t_final)
+    return snaps.attach(SolveResult(u=out, grid=(x,), n=n, t=problem.t_final, steps=steps, dt=dt,
+                                    work=float(cells.size * steps * WEIGHT[method]),
+                                    info={"cfl": cfl if problem.kind != "advection" else dt * _speed(problem, x) / h,
+                                          "largest_step": largest}))
 
 
 def _cost(method: str):

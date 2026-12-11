@@ -73,7 +73,7 @@ def _scale(problem: PDEProblem) -> np.ndarray:
     rng = np.random.default_rng(7)
     probes = [[lo + (hi - lo) * rng.uniform(0.1, 0.9) for lo, hi in spans] for _ in range(3)]
     for name in names:
-        if problem.expr(name) is None:
+        if not problem.has_field(name):
             continue
         fn = problem.fn(name)
         for axis in range(problem.dim):

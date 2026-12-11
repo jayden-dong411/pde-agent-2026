@@ -5,67 +5,82 @@ from __future__ import annotations
 import numpy as np
 
 from ..problem import PDEProblem
-from .base import SolveResult, SolverSpec, check_growth, grid, growth_limit, step_work, time_grid
+from .base import Snapshots, SolveResult, SolverSpec, check_growth, grid, growth_limit, step_work, time_segments
 
 
-def _setup(problem: PDEProblem, n: int, cfl: float):
+def _setup(problem: PDEProblem, n: int, cfl: float, options: dict):
     c = problem.coefficients.get("c", 1.0)
     (x,) = grid(problem, n)
     h = float(x[1] - x[0])
     xp = x[:-1]  # the last node repeats the first one
     speed = abs(c) if abs(c) > 1e-12 else 1.0
-    steps, dt = time_grid(problem.t_final, cfl * h / speed)
+    segments = time_segments(problem.t_final, cfl * h / speed, options)
     u0 = problem.fn("initial")(xp)
-    return c, x, xp, h, steps, dt, u0
+    return c, x, xp, h, segments, u0
 
 
-def _result(x, u, steps, dt, problem, info) -> SolveResult:
-    return SolveResult(
+def _march(problem: PDEProblem, options: dict, segments, u: np.ndarray, step, name: str, limit: float):
+    """Run ``step(u, t, dt) -> u`` over the stretches; returns (u, total steps, largest dt, snapshots)."""
+    snaps = Snapshots(options, problem.t_final)
+    snaps.take(0.0, lambda: np.append(u, u[0]))
+    total, largest = 0, 0.0
+    for t0, t1, steps, dt in segments:
+        for k in range(steps):
+            u = step(u, t0, k, dt)
+            if k % 64 == 0:
+                check_growth(u, limit, name, total + k)
+        total, largest = total + steps, max(largest, dt)
+        snaps.take(t1, lambda: np.append(u, u[0]))
+    check_growth(u, limit, name, total)
+    return u, total, largest, snaps
+
+
+def _result(x, u, steps, dt, problem, info, snaps: Snapshots) -> SolveResult:
+    return snaps.attach(SolveResult(
         u=np.append(u, u[0]), grid=(x,), n=x.size - 1, t=problem.t_final,
         steps=steps, dt=dt, work=float(u.size * steps), info=info,
-    )
+    ))
 
 
 def solve_upwind(problem: PDEProblem, n: int, options: dict) -> SolveResult:
     """First-order upwind differences; stable for |c| dt / h <= 1."""
-    c, x, xp, h, steps, dt, u = _setup(problem, n, options.get("cfl", 0.8))
+    c, x, xp, h, segments, u = _setup(problem, n, options.get("cfl", 0.8), options)
     f = problem.fn("source")
     limit = growth_limit(u, f(xp, 0.0, 0.0))
-    nu = c * dt / h
-    for k in range(steps):
-        t = k * dt
+
+    def step(u, t0, k, dt):
+        nu = c * dt / h
         if c >= 0:
             du = u - np.roll(u, 1)
         else:
             du = np.roll(u, -1) - u
-        u = u - nu * du + dt * f(xp, 0.0, t)
-        if k % 64 == 0:
-            check_growth(u, limit, "advection.upwind", k)
-    check_growth(u, limit, "advection.upwind", steps)
-    return _result(x, u, steps, dt, problem, {"cfl": abs(nu)})
+        return u - nu * du + dt * f(xp, 0.0, t0 + k * dt)
+
+    u, steps, dt, snaps = _march(problem, options, segments, u, step, "advection.upwind", limit)
+    return _result(x, u, steps, dt, problem, {"cfl": abs(c * dt / h)}, snaps)
 
 
 def solve_lax_wendroff(problem: PDEProblem, n: int, options: dict) -> SolveResult:
     """Second-order Lax-Wendroff with a second-order source treatment."""
-    c, x, xp, h, steps, dt, u = _setup(problem, n, options.get("cfl", 0.8))
+    c, x, xp, h, segments, u = _setup(problem, n, options.get("cfl", 0.8), options)
     f = problem.fn("source")
     limit = growth_limit(u, f(xp, 0.0, 0.0))
-    nu = c * dt / h
-    for k in range(steps):
-        t_half = (k + 0.5) * dt
+
+    def step(u, t0, k, dt):
+        nu = c * dt / h
+        t_half = t0 + (k + 0.5) * dt
         up, um = np.roll(u, -1), np.roll(u, 1)
         fh = f(xp, 0.0, t_half)
         fx = (np.roll(fh, -1) - np.roll(fh, 1)) / (2.0 * h)
-        u = u - 0.5 * nu * (up - um) + 0.5 * nu**2 * (up - 2.0 * u + um) + dt * fh - 0.5 * dt**2 * c * fx
-        if k % 64 == 0:
-            check_growth(u, limit, "advection.lax_wendroff", k)
-    check_growth(u, limit, "advection.lax_wendroff", steps)
-    return _result(x, u, steps, dt, problem, {"cfl": abs(nu)})
+        return u - 0.5 * nu * (up - um) + 0.5 * nu**2 * (up - 2.0 * u + um) + dt * fh - 0.5 * dt**2 * c * fx
+
+    u, steps, dt, snaps = _march(problem, options, segments, u, step, "advection.lax_wendroff", limit)
+    return _result(x, u, steps, dt, problem, {"cfl": abs(c * dt / h)}, snaps)
 
 
 def solve_rk4_central4(problem: PDEProblem, n: int, options: dict) -> SolveResult:
     """Method of lines: fourth-order central differences in x, classical RK4 in time (low dissipation and dispersion)."""
-    c, x, xp, h, steps, dt, u = _setup(problem, n, options.get("cfl", RK4_CFL))
+    c, x, xp, h, segments, u = _setup(problem, n, options.get("cfl", RK4_CFL), options)
     f = problem.fn("source")
     limit = growth_limit(u, f(xp, 0.0, 0.0))
 
@@ -73,17 +88,16 @@ def solve_rk4_central4(problem: PDEProblem, n: int, options: dict) -> SolveResul
         dx = (8.0 * (np.roll(v, -1) - np.roll(v, 1)) - (np.roll(v, -2) - np.roll(v, 2))) / (12.0 * h)
         return -c * dx + f(xp, 0.0, t)
 
-    for k in range(steps):
-        t = k * dt
+    def step(u, t0, k, dt):
+        t = t0 + k * dt
         k1 = rhs(u, t)
         k2 = rhs(u + 0.5 * dt * k1, t + 0.5 * dt)
         k3 = rhs(u + 0.5 * dt * k2, t + 0.5 * dt)
         k4 = rhs(u + dt * k3, t + dt)
-        u = u + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
-        if k % 64 == 0:
-            check_growth(u, limit, "advection.rk4_central4", k)
-    check_growth(u, limit, "advection.rk4_central4", steps)
-    result = _result(x, u, steps, dt, problem, {"cfl": abs(c) * dt / h})
+        return u + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+
+    u, steps, dt, snaps = _march(problem, options, segments, u, step, "advection.rk4_central4", limit)
+    result = _result(x, u, steps, dt, problem, {"cfl": abs(c) * dt / h}, snaps)
     result.work *= RK4_WEIGHT
     return result
 

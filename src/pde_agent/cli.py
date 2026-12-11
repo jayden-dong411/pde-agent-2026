@@ -1,4 +1,4 @@
-"""Command line: ``pde-agent curriculum | explore | solve | ask | learn | bench | eval | stats | skills | app``."""
+"""Command line: ``pde-agent curriculum | explore | solve | assimilate | ask | learn | bench | eval | stats | skills | app``."""
 
 from __future__ import annotations
 
@@ -144,6 +144,82 @@ def cmd_solve(args) -> int:
     print(report.summary())
     print(report.cost_text())
     return EXIT_CODES[report.status]
+
+
+def cmd_assimilate(args) -> int:
+    """Sparse-data assimilation from a problem file and a sensor file (or a generated demo)."""
+    import numpy as np
+
+    from . import observation
+    from .assimilate import ASSIMILATORS, METHOD_NAMES, assimilate, leave_one_out
+    from .problem import PDEProblem
+
+    case = None
+    if args.demo:
+        from .da_exam import heat_case
+
+        case = heat_case(seed=args.seed, sensors=args.sensors, kind=args.layout)
+        folder = Path(args.demo)
+        folder.mkdir(parents=True, exist_ok=True)
+        spec = {"problem": case.problem.to_dict(), "lf": {"coefficients": case.lf_coefficients}}
+        (folder / "problem.json").write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
+        (folder / "sensors.csv").write_text(case.obs.to_csv(), encoding="utf-8")
+        args.problem, args.obs = str(folder / "problem.json"), str(folder / "sensors.csv")
+        print(f"演示题写到了 {folder}/problem.json 和 sensors.csv（{args.sensors} 个传感器，{args.layout} 布点；"
+              "真值不写入文件，只用来在最后打分）")
+    if not args.problem or not args.obs:
+        print("需要题目文件和传感器文件：pde-agent assimilate problem.json --obs sensors.csv（或用 --demo 目录 生成一组）",
+              file=sys.stderr)
+        return 2
+    try:
+        data = json.loads(Path(args.problem).read_text(encoding="utf-8"))
+        spec = data if "problem" in data else {"problem": data}
+        problem = PDEProblem.from_dict(spec["problem"])
+        lf_spec = spec.get("lf") or {}
+        options = dict(spec.get("options") or {})
+        if "n" in lf_spec:
+            options["lf_n"] = int(lf_spec["n"])
+        obs = observation.load(args.obs, args.noise)
+    except (OSError, TypeError, ValueError, KeyError) as exc:
+        print(f"读不了输入：{exc}", file=sys.stderr)
+        return 1
+    methods = list(ASSIMILATORS) if args.compare else [args.method]
+    sensors = obs.sensors()[:, 0]
+    print(f"{len(obs)} 个读数，{sensors.size} 个传感器，位置 " + ", ".join(f"{v:.3g}" for v in sensors))
+    header = f"{'方法':<22}{'观测拟合':>10}{'方程残差':>11}{'留一传感器':>12}{'耗时(秒)':>10}"
+    if case is not None:
+        header += f"{'真值误差(全时空)':>18}{'真值误差(末时刻)':>16}"
+    print(header)
+    rows, main = [], None
+    for method in methods:
+        try:
+            result = assimilate(problem, obs, method, lf_coefficients=lf_spec.get("coefficients"), options=options)
+            loso = leave_one_out(problem, obs, method, lf_coefficients=lf_spec.get("coefficients"),
+                                 options=options) if args.loso else None
+        except ValueError as exc:
+            print(f"同化失败：{exc}", file=sys.stderr)
+            return 1
+        row = {"method": method, "obs_misfit": result.obs_misfit, "pde_residual": result.pde_residual,
+               "loso_relative": None if loso is None else loso["relative"], "runtime": result.runtime,
+               "info": result.info}
+        line = (f"{METHOD_NAMES[method]:<18}{_fmt(result.obs_misfit, '.3g'):>12}{_fmt(result.pde_residual):>13}"
+                f"{_fmt(row['loso_relative'], '.3g'):>12}{result.runtime:>12.2f}")
+        if case is not None:
+            score = case.score(result)
+            row["true_error"] = score
+            line += f"{score['space_time']:>16.3g}{score['final']:>18.3g}"
+        print(line)
+        rows.append(row)
+        if method == args.method or main is None:
+            main = result
+    print("观测拟合：读数残差 ÷ 噪声标准差的均方根（≈1 说明拟合到噪声水平）；方程残差：每步 Crank–Nicolson 残差 ÷ 场的量级；"
+          "留一传感器：轮流去掉一个传感器后预测它的读数，误差 ÷ 读数的均方根（不需要真值）")
+    if args.out:
+        np.savez(args.out, x=main.x, t=main.times, u=main.u, lf=main.lf)
+        print(f"{METHOD_NAMES[main.method]}的结果写到了 {args.out}（x、t、u[时间, 位置]、lf）")
+    if args.json:
+        Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 0
 
 
 def cmd_ask(args) -> int:
@@ -454,6 +530,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tol", type=float, default=1e-3)
     p.add_argument("--learn", "--claude", action="store_true", help="没有合适方法时请大模型学习新方法")
     p.set_defaults(func=cmd_solve)
+
+    p = sub.add_parser("assimilate", help="稀疏数据同化：低保真粗解 + 稀疏带噪传感器 + 方程，重构高分辨率时空场")
+    p.add_argument("problem", nargs="?", help="题目 JSON：问题本身，或 {\"problem\": …, \"lf\": {\"coefficients\": …, \"n\": 16}}")
+    p.add_argument("--obs", help="传感器读数：CSV（表头 x,t,value[,sigma]）或 JSON")
+    p.add_argument("--method", choices=["mfvar", "gappy_pod", "interp", "lf"], default="mfvar",
+                   help="同化方法（默认 mfvar：多保真变分同化）")
+    p.add_argument("--compare", action="store_true", help="四种方法都跑一遍对照")
+    p.add_argument("--noise", type=float, help="读数的噪声标准差（文件里没有 sigma 列时用）")
+    p.add_argument("--no-loso", dest="loso", action="store_false", help="不算留一传感器误差")
+    p.add_argument("--out", help="把重构的时空场写到这个 .npz 文件")
+    p.add_argument("--json", help="把各方法的指标写到这个 JSON 文件")
+    p.add_argument("--demo", help="先在这个目录生成一组热方程演示题（真值隐藏），再同化并用真值打分")
+    p.add_argument("--layout", choices=["uniform", "random", "eccentric", "occluded"], default="uniform",
+                   help="演示题的布点：均匀、随机、偏心、遮挡")
+    p.add_argument("--sensors", type=int, default=6, help="演示题的传感器个数（默认 6）")
+    p.add_argument("--seed", type=int, default=0, help="演示题的随机种子")
+    p.set_defaults(func=cmd_assimilate)
 
     p = sub.add_parser("ask", help="用自然语言描述问题（需要大模型）")
     p.add_argument("text")

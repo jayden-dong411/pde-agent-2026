@@ -214,12 +214,55 @@ def cmd_assimilate(args) -> int:
             main = result
     print("观测拟合：读数残差 ÷ 噪声标准差的均方根（≈1 说明拟合到噪声水平）；方程残差：每步 Crank–Nicolson 残差 ÷ 场的量级；"
           "留一传感器：轮流去掉一个传感器后预测它的读数，误差 ÷ 读数的均方根（不需要真值）")
+    if main.method == "mfvar":
+        verdict_rows = _verdict_loop(args, case, problem, obs, lf_spec, options)
+        if verdict_rows:
+            rows.append({"method": "verdict", "rounds": verdict_rows})
     if args.out:
         np.savez(args.out, x=main.x, t=main.times, u=main.u, lf=main.lf)
         print(f"{METHOD_NAMES[main.method]}的结果写到了 {args.out}（x、t、u[时间, 位置]、lf）")
     if args.json:
         Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     return 0
+
+
+def _verdict_loop(args, case, problem, obs, lf_spec, options) -> list[dict]:
+    """Judge the MF-VarDA answer; if it is not VERIFIED, recommend the next sensor. In a demo, ``--add k`` then
+    reads that sensor from the hidden truth and goes again, up to k times."""
+    from .active_sensing import recommend
+    from .identifiability import VERIFIED, assess, posterior
+
+    rounds = []
+    for step in range(max(0, args.add if case is not None else 0) + 1):
+        try:
+            result, verdict, judged = assess(problem, obs, args.tol, lf_spec.get("coefficients"), options, args.loso)
+        except ValueError as exc:
+            print(f"判定失败：{exc}", file=sys.stderr)
+            return rounds
+        sensors = obs.sensors()[:, 0]
+        if step:
+            print(f"第 {step} 次补测后（{sensors.size} 个传感器）")
+        print(verdict.text())
+        row = {"sensors": sensors.tolist(), "state": verdict.state, "predicted": verdict.evidence.predicted,
+               "loso": verdict.evidence.loso}
+        if case is not None:
+            row["true_error"] = case.score(result)["space_time"]
+            print(f"  （隐藏真值打分：全时空相对误差 {row['true_error']:.3g}）")
+        if verdict.state == VERIFIED:
+            rounds.append(row)
+            break
+        rec = recommend(posterior(problem, obs, result, options), result.u, obs, r_need=verdict.evidence.r_need,
+                        report=judged)
+        print(rec.text())
+        row["recommended_x"] = rec.x
+        rounds.append(row)
+        if case is None or step == args.add:
+            break
+        from .da_eval import with_sensor
+
+        obs = with_sensor(case, obs, rec.x)
+        print(f"  （演示：在 x = {rec.x:.3g} 从隐藏真值读一组带噪读数，重新同化）")
+    return rounds
 
 
 def cmd_ask(args) -> int:
@@ -299,7 +342,42 @@ def _rate(part: int, whole: int) -> str:
     return f"{part}/{whole}（{100 * part / whole:.0f}%）" if whole else "0/0"
 
 
+def cmd_eval_da(args) -> int:
+    from .da_eval import run_da_eval
+    from .identifiability import STATE_NAMES
+
+    names = {"verified": "可信", "candidate": "候选", "unverified": "拒答"}
+    print(f"{'题目':<26}{'组':<6}{'判定':<6}{'真值误差':>9}{'预测误差':>9}{'留一':>8}   补测建议（推荐 vs 随机中位数）")
+
+    def show(r):
+        line = (f"{r.name:<26}{'充分' if r.group == 'sufficient' else '欠观测':<6}{names[r.state]:<6}"
+                f"{r.error:>10.3g}{r.predicted:>10.3g}{_fmt(r.loso, '.3g'):>9}")
+        if r.recommended_x is not None:
+            line += (f"   x={r.recommended_x:.2f}：{r.error_after:.3g} vs {r.random_median:.3g}"
+                     f"{'（赢）' if r.beats_random else '（输）'} → {names[r.state_after]}")
+        if r.false_verified:
+            line += "  ← 假可信"
+        print(line)
+
+    report = run_da_eval(progress=show)
+    s = report["summary"]
+    print()
+    print(f"假可信（判为 {STATE_NAMES['verified']}，但隐藏误差超过 {report['tol']:g}）：{s['false_verified']}/{s['verified']}")
+    print(f"欠观测题被拒（候选或拒答）：{s['under_flagged']}/{s['under']}；充分布点判为可信：{s['sufficient_verified']}/{s['sufficient']}")
+    print(f"补 1 个推荐传感器比补 1 个随机传感器（随机 8 次的中位数）误差更小：{s['sensor_beats_random']}/{s['sensor_asked']}")
+    print(f"补测后翻成可信：{s['flipped_to_verified']}/{s['sensor_asked']}（其中假可信 {s['flipped_false']}）")
+    if args.json:
+        Path(args.json).write_text(json.dumps({"da": report}, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"详细结果已写入 {args.json}")
+    if args.gate and (s["false_verified"] or s["flipped_false"]):
+        print("门禁：出现假可信", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_eval(args) -> int:
+    if getattr(args, "da", False):
+        return cmd_eval_da(args)
     from .evaluation import (ARMS, GROUPS, all_cases, dedupe, environment, gate_failures, memory_gain, run_eval,
                              run_parse_eval, summarize, test_order)
 
@@ -546,6 +624,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="演示题的布点：均匀、随机、偏心、遮挡")
     p.add_argument("--sensors", type=int, default=6, help="演示题的传感器个数（默认 6）")
     p.add_argument("--seed", type=int, default=0, help="演示题的随机种子")
+    p.add_argument("--tol", type=float, default=0.1, help="可信判定的精度要求：全时空相对 L2 误差（默认 0.1）")
+    p.add_argument("--add", type=int, default=0,
+                   help="演示题：判定不可信时，按建议补测几次（从隐藏真值读数），看能否翻成可信")
     p.set_defaults(func=cmd_assimilate)
 
     p = sub.add_parser("ask", help="用自然语言描述问题（需要大模型）")
@@ -575,6 +656,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--parse-only", action="store_true", help="只跑中文自然语言解析评测")
     p.add_argument("--seed", type=int, help="按这个随机种子打乱测试题顺序（只影响“在线”组的结果）")
     p.add_argument("--gate", action="store_true", help="出现假成功时返回非零退出码（给 CI 用）")
+    p.add_argument("--da", action="store_true", help="改跑稀疏数据同化评测：可信判定的假可信率、欠观测拒答、补测建议")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")
     p.set_defaults(func=cmd_eval)
 

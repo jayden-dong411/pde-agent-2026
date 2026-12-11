@@ -317,6 +317,20 @@ result.u          # u[时间层, 位置]，网格是 result.times × result.x
 
 `problem` 给出方程、系数、边界值和一个初值的猜测（低保真模型从它出发）；真正的初值不需要知道，由传感器和方程定出来。
 
+可信判定和补测建议（v2.8.0）：
+
+```python
+from pde_agent.identifiability import assess
+
+result, verdict, post = assess(problem, obs, tol=0.1, lf_coefficients={"alpha": 0.075})
+print(verdict.text())   # VERIFIED / CANDIDATE / UNVERIFIED，以及理由和证据
+```
+
+```bash
+pde-agent assimilate --demo d --layout eccentric --seed 1 --add 1   # 偏心布点被拒 → 按建议补第 7 个 → 可信
+pde-agent eval --da --gate                                          # 同化评测：假可信率、欠观测拒答、补测建议
+```
+
 接上大模型：
 
 ```python
@@ -506,6 +520,7 @@ v1.0.0 修复了通读 v0.13.0 代码时发现的错误。完整说明（包括�
 - [x] v2.5.1：审计 bug 补丁（PINN 残差尺度和边界检查、ODE BDF2 启动步、试算守时、技能提示词、请求体上限），删掉误提交的 `.whl`，补 MIT 许可证
 - [x] v2.6.0：同化底座：`save_times` 快照、`dt_max` 时间步上限、数组初值；零初速 Burgers 不再一步跨满
 - [x] v2.7.0：稀疏观测与一维热方程同化：观测算子、按传感器切分、LF 子空间 Gappy POD 和多保真变分同化，`pde-agent assimilate`
+- [x] v2.8.0：可辨识性三态判定（后验方差、奇异值谱、留一传感器、拟合）、主动布点、`pde-agent eval --da` 门禁
 
 后面的版本以“无高保真全场真值的多保真稀疏数据同化”为主线，见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 

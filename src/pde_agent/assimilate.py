@@ -252,12 +252,30 @@ def _cn_residual_matrix(view: PDEProblem, x: np.ndarray, times: np.ndarray):
     return R.tocsr(), rhs
 
 
+def prior_weights(x: np.ndarray, levels: int, scale: float, opts: dict):
+    """Weights of the MF-VarDA prior: ``w0`` (L2 on the initial correction), ``smooth`` (on its slope, with the
+    first-difference matrix ``D1``) and ``faint`` (on every point of the field)."""
+    nx = x.size
+    h, length = x[1] - x[0], x[-1] - x[0]
+    sb = opts["sigma_b"] * scale
+    w0 = math.sqrt(h / length) / sb
+    D1 = sparse.diags([-np.ones(nx - 1), np.ones(nx - 1)], [0, 1], shape=(nx - 1, nx)) / h
+    smooth = math.sqrt(2.0) * length / math.pi * w0
+    faint = opts["faint"] * math.sqrt(1.0 / (nx * levels)) / sb
+    return w0, smooth, faint, D1
+
+
+def sigma_readings(obs: ObservationSet, scale: float, opts: dict) -> np.ndarray:
+    """The reading std used in the fit: the stated noise, never below ``sigma_floor`` x scale."""
+    return np.maximum(obs.sigma(), opts["sigma_floor"] * scale)
+
+
 def _mfvar(ctx) -> np.ndarray:
     opts, view, x, times = ctx.options, ctx.problem, ctx.x, ctx.times
     nx, nl = x.size, times.size
     N = nx * nl
     scale = ctx.scale
-    sigma_y = np.maximum(ctx.obs.sigma(), opts["sigma_floor"] * scale)
+    sigma_y = sigma_readings(ctx.obs, scale, opts)
     R, r = _cn_residual_matrix(view, x, times)
     # boundary rows
     g = view.fn("boundary_value")
@@ -270,14 +288,9 @@ def _mfvar(ctx) -> np.ndarray:
     # the prior: the initial correction is smooth (an H1 penalty, ~ k^2 per sine mode, the ill-posed part of going
     # back in time) and of size sigma_b; later levels follow from the equation, with a faint pull to the LF field
     # that only keeps the system regular (the LF model's bias must not hold the answer back)
-    h, length = x[1] - x[0], b - a
-    sb = opts["sigma_b"] * scale
-    w0 = math.sqrt(h / length) / sb
-    D1 = sparse.diags([-np.ones(nx - 1), np.ones(nx - 1)], [0, 1], shape=(nx - 1, nx)) / h
+    w0, smooth, faint, D1 = prior_weights(x, nl, scale, opts)
     first = sparse.eye(nl, 1, format="csr").T  # picks time level 0
     lf0 = ctx.lf_grid[0]
-    smooth = math.sqrt(2.0) * length / math.pi * w0
-    faint = opts["faint"] * math.sqrt(1.0 / N) / sb
     blocks = [
         (sparse.diags(1.0 / sigma_y) @ ctx.H, ctx.obs.values / sigma_y),
         (R / (opts["sigma_pde"] * scale), r / (opts["sigma_pde"] * scale)),
@@ -330,11 +343,13 @@ def assimilate(problem: PDEProblem, obs: ObservationSet, method: str = "mfvar", 
         raise ValueError("the LF run must have a snapshot at every time level of the fine grid")
     lf_grid = lf.on(x)
     H = operator(x, obs, times)
-    ctx = _Context(view, obs, x, times, lf, lf_grid, H, _scale(lf_grid, obs.values), opts,
-                   {"lf_n": lf.n, "lf_coefficients": dict(lf.coefficients), "n": int(opts["n"]), "nt": int(opts["nt"])})
+    scale = _scale(lf_grid, obs.values)
+    ctx = _Context(view, obs, x, times, lf, lf_grid, H, scale, opts,
+                   {"lf_n": lf.n, "lf_coefficients": dict(lf.coefficients), "n": int(opts["n"]), "nt": int(opts["nt"]),
+                    "scale": scale})
     u = ASSIMILATORS[method](ctx)
     result = AssimilationResult(method, x, times, u, lf_grid, info=ctx.info)
-    sigma = np.maximum(obs.sigma(), opts["sigma_floor"] * ctx.scale)
+    sigma = sigma_readings(obs, ctx.scale, opts)
     result.obs_misfit = float(np.sqrt(np.mean(((H @ u.reshape(-1)) - obs.values) ** 2 / sigma**2)))
     R, r = _cn_residual_matrix(view, x, times)
     result.pde_residual = float(np.sqrt(np.mean((R @ u.reshape(-1) - r) ** 2))) / ctx.scale

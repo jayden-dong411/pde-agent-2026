@@ -44,6 +44,7 @@ jobs:
           pip install -e ".[dev,llm,deepseek]" build
           pytest -q
           pde-agent eval --gate
+          pde-agent eval --da --gate
       - name: Build
         if: steps.version.outputs.exists == 'false'
         run: python -m build

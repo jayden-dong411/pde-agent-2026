@@ -4,6 +4,15 @@ Every solver, built in or learned, returns the solution at the final time on
 the same tensor grid: ``n`` equal intervals per spatial dimension, so values
 sit on ``linspace(a, b, n + 1)`` and ``u[i, j]`` is ``u(x_i, y_j)``. A common
 grid lets the agent compare methods and estimate errors by refinement.
+
+Two run options shape the time grid of the built-in time-stepping solvers
+(heat, advection, wave, conservation laws). ``dt_max`` caps the step whatever
+the scheme's own choice. ``save_times`` asks for snapshots: every save time
+in (0, t_final) ends a stretch of equal steps, so the snapshot at a time
+``s`` is the same run, to rounding, as one that stops at ``s`` with the
+earlier save times (the first snapshot is the plain run to its time). The
+snapshots come back in ``SolveResult.snapshot_times`` / ``snapshots``, arrays
+on the result grid; without the option nothing changes and nothing is kept.
 """
 
 from __future__ import annotations
@@ -35,6 +44,8 @@ class SolveResult:
     work: float = 0.0
     runtime: float = 0.0
     info: dict = field(default_factory=dict)
+    snapshot_times: list[float] = field(default_factory=list)
+    snapshots: list[np.ndarray] = field(default_factory=list)
 
 
 SolveFn = Callable[[PDEProblem, int, dict], SolveResult]
@@ -167,6 +178,93 @@ def time_grid(t_final: float, dt_target: float, max_steps: int = MAX_STEPS) -> t
     if steps > max_steps:
         raise ValueError(f"needs {steps} time steps (limit {max_steps}); this grid is too fine for the scheme")
     return steps, t_final / steps
+
+
+def dt_cap(options: dict | None) -> float | None:
+    """The ``dt_max`` option, checked: a positive number or None."""
+    value = (options or {}).get("dt_max")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not (math.isfinite(value) and value > 0):
+        raise ValueError(f"dt_max must be a positive number, got {value!r}")
+    return float(value)
+
+
+def save_times(options: dict | None, t_final: float) -> list[float]:
+    """The ``save_times`` option, sorted, without repeats, within [0, t_final].
+
+    Times past ``t_final`` are dropped (the checks run the same options to shorter times),
+    times within rounding of ``t_final`` (or of each other) are merged.
+    """
+    raw = (options or {}).get("save_times")
+    if raw is None:
+        return []
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        raw = [raw]
+    try:
+        values = sorted(float(v) for v in raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"save_times must be a list of numbers: {exc}") from exc
+    eps = 1e-12 * t_final
+    out: list[float] = []
+    for v in values:
+        if not math.isfinite(v) or v < -eps:
+            raise ValueError(f"save times must be finite and not negative, got {v!r}")
+        if v > t_final + eps:
+            continue
+        v = min(max(v, 0.0), t_final)
+        if t_final - v <= eps:
+            v = t_final
+        if out and v - out[-1] <= eps:
+            continue
+        out.append(v)
+    return out
+
+
+def time_segments(t_final: float, dt_target: float, options: dict | None = None,
+                  max_steps: int = MAX_STEPS) -> list[tuple[float, float, int, float]]:
+    """Stretches ``(t_start, t_end, steps, dt)`` of equal steps from 0 to ``t_final``.
+
+    One stretch (``time_grid``) unless ``save_times`` ask for stops before ``t_final``;
+    ``dt_max`` caps ``dt_target``.
+    """
+    cap = dt_cap(options)
+    if cap is not None:
+        dt_target = min(dt_target, cap)
+    stops = [s for s in save_times(options, t_final) if 0.0 < s < t_final] + [t_final]
+    out, start, total = [], 0.0, 0
+    for stop in stops:
+        steps, dt = time_grid(stop - start, dt_target, max_steps)
+        total += steps
+        if total > max_steps:
+            raise ValueError(f"needs {total} time steps (limit {max_steps}); this grid is too fine for the scheme")
+        out.append((start, stop, steps, dt))
+        start = stop
+    return out
+
+
+class Snapshots:
+    """Collects the solution at the save times while a solver steps (nothing when none were asked for)."""
+
+    def __init__(self, options: dict | None, t_final: float):
+        self.times = save_times(options, t_final)
+        self.values: dict[float, np.ndarray] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self.times)
+
+    def take(self, t: float, full: Callable[[], np.ndarray]) -> None:
+        """Keep ``full()`` (the whole node array) if ``t`` is a save time."""
+        if self.times and t in self.times and t not in self.values:
+            self.values[t] = np.array(full(), dtype=float, copy=True)
+
+    def attach(self, result: SolveResult) -> SolveResult:
+        if self.times:
+            if self.times[-1] == result.t and result.t not in self.values:
+                self.values[result.t] = np.array(result.u, dtype=float, copy=True)
+            result.snapshot_times = [t for t in self.times if t in self.values]
+            result.snapshots = [self.values[t] for t in result.snapshot_times]
+        return result
 
 
 def laplacian_1d(m: int, h: float) -> sparse.csc_matrix:

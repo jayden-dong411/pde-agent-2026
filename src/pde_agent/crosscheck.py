@@ -527,8 +527,8 @@ def drift_checks(laws: list[str], equation, problem: PDEProblem, result: SolveRe
     t_final = problem.t_final
     axes, points = _fine_points(problem)
     volume = float(np.prod([b - a for a, b in problem.domain]))
-    initial = problem.expr("initial")
-    u0 = _field(initial, points)
+    initial = problem.expr("initial")  # None for array data: then the wave energy below is skipped
+    u0 = np.broadcast_to(evaluate(problem.fn("initial"), points, 0.0), points[0].shape)
     limit = _drift_limit(tol)
 
     if "mass" in laws:
@@ -563,7 +563,7 @@ def drift_checks(laws: list[str], equation, problem: PDEProblem, result: SolveRe
                 checks.append(Check("energy_decay", value, limit, value <= limit,
                                     f"½∫u² 从 {e0:.6g} 变成 {e1:.6g}（只许减少）", required=False))
 
-    if "energy" in laws and equation.time_order == 2 and sym is not None:
+    if "energy" in laws and equation.time_order == 2 and sym is not None and initial is not None:
         try:
             static = [atom for atom, order in sym.needs.items() if order != (0, 0, 2)]
             tt = next(atom for atom, order in sym.needs.items() if order == (0, 0, 2))

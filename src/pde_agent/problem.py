@@ -3,7 +3,11 @@
 A problem is plain data (JSON-serialisable) so it can be stored in the
 experience memory, produced by the language model, or written by hand.
 Mathematical fields are expression strings in the variables ``x``, ``y``
-and ``t`` such as ``"sin(pi*x)*exp(-t)"``.
+and ``t`` such as ``"sin(pi*x)*exp(-t)"``. The initial data of a 1-D problem
+may instead be an array of values on grid nodes (``initial_x``, by default
+equally spaced over the domain); solvers see it through ``fn("initial")`` as
+the piecewise-linear interpolant, which is exact at the data's own nodes, so a
+run restarted from a snapshot on the same grid continues it exactly.
 """
 
 from __future__ import annotations
@@ -92,6 +96,32 @@ def lambdify_field(expr: sp.Expr) -> Field:
     return evaluate
 
 
+def _as_values(data: Any, what: str) -> tuple[float, ...]:
+    try:
+        values = np.asarray(data, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{what} must be numbers: {exc}") from exc
+    if values.ndim != 1:
+        raise ValueError(f"{what} must be a 1-D list of numbers (got shape {values.shape})")
+    if values.size < 2:
+        raise ValueError(f"{what} needs at least 2 values")
+    if not np.all(np.isfinite(values)):
+        raise ValueError(f"{what} must be finite")
+    return tuple(float(v) for v in values)
+
+
+def array_field(nodes: np.ndarray, values: np.ndarray) -> Field:
+    """``f(x, y=0, t=0)``: the piecewise-linear interpolant through (nodes, values), constant in y and t."""
+    nodes, values = np.asarray(nodes, dtype=float).copy(), np.asarray(values, dtype=float).copy()
+
+    def evaluate(x, y=0.0, t=0.0):
+        x, y, t = (np.asarray(v, dtype=float) for v in (x, y, t))
+        shape = np.broadcast_shapes(x.shape, y.shape, t.shape)
+        return np.broadcast_to(np.interp(x, nodes, values), shape).copy()
+
+    return evaluate
+
+
 def _boundary_interpolant(exact: sp.Expr, domain: list[tuple[float, float]]) -> sp.Expr:
     """Dirichlet data that match ``exact`` on the boundary and ignore its interior.
 
@@ -126,6 +156,11 @@ class PDEProblem:
     or boundary data fall back to ``exact`` when it is given. Solvers get
     ``for_solver()``, a copy without ``exact`` whose fallbacks keep only
     boundary information.
+
+    ``initial`` is a formula, or (1-D only) a list of numbers: the values at
+    the nodes ``initial_x`` (default: equally spaced from one end of the
+    domain to the other). Array data have no formula: ``expr("initial")`` is
+    ``None`` and ``has_field("initial")`` is true.
     """
 
     kind: str
@@ -135,12 +170,13 @@ class PDEProblem:
     source: str = "0"
     boundary: str = "dirichlet"
     boundary_value: str | None = None
-    initial: str | None = None
+    initial: str | tuple[float, ...] | None = None
     initial_velocity: str | None = None
     exact: str | None = None
     equation: str = ""
     name: str = ""
     description: str = ""
+    initial_x: tuple[float, ...] | None = None
     _exprs: dict[str, sp.Expr] = field(default_factory=dict, init=False, repr=False, compare=False)
     _fields: dict[str, Field] = field(default_factory=dict, init=False, repr=False, compare=False)
     _view: PDEProblem | None = field(default=None, init=False, repr=False, compare=False)
@@ -166,8 +202,30 @@ class PDEProblem:
                 raise ValueError(f"invalid coefficient name {name!r}")
             if not math.isfinite(value):
                 raise ValueError(f"coefficient {name} must be finite")
+        if self.initial is not None and not isinstance(self.initial, str):
+            if self.dim != 1:
+                raise ValueError("array initial data are only supported in 1-D")
+            self.initial = _as_values(self.initial, "initial values")
+            a, b = self.domain[0]
+            if self.initial_x is None:
+                nodes = np.linspace(a, b, len(self.initial))
+            else:
+                nodes = np.asarray(_as_values(self.initial_x, "initial_x"))
+                if nodes.size != len(self.initial):
+                    raise ValueError(f"initial_x has {nodes.size} nodes but there are {len(self.initial)} initial values")
+                if np.any(np.diff(nodes) <= 0):
+                    raise ValueError("initial_x must be strictly increasing")
+                span = b - a
+                if nodes[0] > a + 1e-9 * span or nodes[-1] < b - 1e-9 * span:
+                    raise ValueError(f"initial_x must cover the domain [{a}, {b}]")
+                self.initial_x = tuple(float(v) for v in nodes)
+            self._fields["initial"] = array_field(nodes, np.asarray(self.initial))
+        elif self.initial_x is not None:
+            raise ValueError("initial_x goes with array initial values only")
         for name in _EXPR_FIELDS:
             text = getattr(self, name)
+            if name == "initial" and self.initial_is_array:
+                continue
             if text is not None:
                 self._exprs[name] = parse_expr(text, self.coefficients)
         exact = self._exprs.get("exact")
@@ -177,6 +235,15 @@ class PDEProblem:
     @property
     def dim(self) -> int:
         return len(self.domain)
+
+    @property
+    def initial_is_array(self) -> bool:
+        """Are the initial data an array of values (no formula)?"""
+        return self.initial is not None and not isinstance(self.initial, str)
+
+    def has_field(self, name: str) -> bool:
+        """Does the problem give this field (as a formula, an array or through the documented fallbacks)?"""
+        return (name == "initial" and self.initial_is_array) or self.expr(name) is not None
 
     @property
     def time_dependent(self) -> bool:
@@ -193,6 +260,8 @@ class PDEProblem:
         """Parsed expression for a field, applying the documented fallbacks."""
         if name in self._exprs:
             return self._exprs[name]
+        if name == "initial" and self.initial_is_array:
+            return None
         exact = self._exprs.get("exact")
         if name == "boundary_value":
             return exact if exact is not None else sp.Integer(0)
@@ -223,9 +292,11 @@ class PDEProblem:
             view.coefficients, view.domain = dict(self.coefficients), list(self.domain)
             view._exprs = {name: expr for name, expr in self._exprs.items() if name != "exact"}
             view._fields, view._view = {}, None
+            if self.initial_is_array:
+                view._fields["initial"] = self._fields["initial"]
             filled: dict[str, sp.Expr] = {}
             if self.time_dependent:
-                if "initial" not in view._exprs:
+                if "initial" not in view._exprs and not self.initial_is_array:
                     filled["initial"] = exact.subs(T, 0)
                 if "initial_velocity" not in view._exprs:
                     filled["initial_velocity"] = sp.diff(exact, T).subs(T, 0)
@@ -258,6 +329,12 @@ class PDEProblem:
     def to_dict(self) -> dict[str, Any]:
         data = {f.name: getattr(self, f.name) for f in fields(self) if f.init}
         data["domain"] = [list(d) for d in self.domain]
+        if self.initial_is_array:
+            data["initial"] = list(self.initial)
+        if self.initial_x is not None:
+            data["initial_x"] = list(self.initial_x)
+        else:
+            data.pop("initial_x")  # keeps the stored form of formula problems as it was
         return data
 
     @classmethod

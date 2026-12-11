@@ -112,7 +112,7 @@ class Prediction:
 
 def _finest_wavenumber(problem: PDEProblem) -> float:
     """Largest wavenumber the initial data needs, from the coarsest grid that resolves it."""
-    if problem.expr("initial") is None:
+    if not problem.has_field("initial"):
         return 0.0
     fn = problem.fn("initial")
     n = 4

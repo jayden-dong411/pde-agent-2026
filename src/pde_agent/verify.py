@@ -35,6 +35,8 @@ def error_norm(problem) -> str:
         return "max"
     if problem.kind in SHOCK_KINDS:
         return "l1"
+    if getattr(problem, "initial_is_array", False):
+        return "l1"  # sampled data may hold a jump that no formula shows: the cautious side
     for name in ("initial", "exact", "boundary_value"):
         expr = problem.expr(name)
         if expr is not None and any(node.func.__name__ in _JUMP_FUNCS for node in sp.preorder_traversal(expr)):
@@ -54,6 +56,12 @@ def shock_time(problem) -> float | None:
     """
     if getattr(problem, "dim", 0) != 1 or problem.kind not in SHOCK_KINDS or not problem.time_dependent:
         return None
+    if getattr(problem, "initial_is_array", False):  # from the data's own slopes
+        nodes = np.linspace(*problem.domain[0], len(problem.initial)) if problem.initial_x is None \
+            else np.asarray(problem.initial_x)
+        slopes = np.diff(np.asarray(problem.initial)) / np.diff(nodes)
+        steepest = float(np.max(-slopes))
+        return math.inf if steepest <= 1e-12 else 1.0 / steepest
     initial = problem.expr("initial")
     if initial is None:
         return None
@@ -240,7 +248,7 @@ def resolution_fields(problem: PDEProblem, time_order: int) -> list[tuple[str, f
     if problem.has_exact():
         return [("exact", problem.t_final or 0.0)]
     checks: list[tuple[str, float]] = []
-    if time_order >= 1 and problem.expr("initial") is not None:
+    if time_order >= 1 and problem.has_field("initial"):
         checks.append(("initial", 0.0))
     if time_order == 2:
         checks.append(("initial_velocity", 0.0))

@@ -18,7 +18,8 @@ import numpy as np
 from scipy.linalg.lapack import dgttrf, dgttrs
 
 from ..problem import PDEProblem, T
-from .base import SolveResult, SolverSpec, check_growth, grid, growth_limit, step_work, time_grid
+from .base import (Snapshots, SolveResult, SolverSpec, check_growth, grid, growth_limit, step_work,
+                   time_segments)
 
 CACHE_SIZE = 32  # factorizations kept: each is 4 vectors of length m
 _FACTORS: OrderedDict = OrderedDict()
@@ -93,10 +94,15 @@ class _Setup:
         b[-1] += right / self.h**2
         return b
 
-    def result(self, u_inner: np.ndarray, steps: int, dt: float, method_info: dict) -> SolveResult:
+    def full(self, u_inner: np.ndarray, t: float) -> np.ndarray:
+        """The node array: interior values and the boundary data at time t."""
         u = np.empty_like(self.x)
         u[1:-1] = u_inner
-        u[[0, -1]] = self.g(self.ends, 0.0, self.t_final)
+        u[[0, -1]] = self.g(self.ends, 0.0, t)
+        return u
+
+    def result(self, u_inner: np.ndarray, steps: int, dt: float, method_info: dict) -> SolveResult:
+        u = self.full(u_inner, self.t_final)
         return SolveResult(
             u=u, grid=(self.x,), n=self.x.size - 1, t=self.t_final,
             steps=steps, dt=dt, work=float(self.x.size * steps), info=method_info,
@@ -107,44 +113,56 @@ def solve_ftcs(problem: PDEProblem, n: int, options: dict) -> SolveResult:
     """Explicit Euler in time; stable for alpha*dt/h^2 <= 1/2."""
     s = _Setup(problem, n)
     r_target = options.get("r", 0.4)
-    steps, dt = time_grid(s.t_final, r_target * s.h**2 / s.alpha)
-    r = s.alpha * dt / s.h**2
+    segments = time_segments(s.t_final, r_target * s.h**2 / s.alpha, options)
+    snaps = Snapshots(options, s.t_final)
     u = s.u0.copy()
+    snaps.take(0.0, lambda: s.full(u[1:-1], 0.0))
     limit = growth_limit(s.u0, s.f(s.x, 0.0, 0.0))
-    for k in range(steps):
-        t = k * dt
-        lap = u[:-2] - 2.0 * u[1:-1] + u[2:]
-        u[1:-1] = u[1:-1] + r * lap + dt * s.f(s.inner, 0.0, t)
-        u[[0, -1]] = s.g(s.ends, 0.0, t + dt)
-        if k % 64 == 0:
-            check_growth(u, limit, "heat.ftcs", k)
-    check_growth(u, limit, "heat.ftcs", steps)
-    return s.result(u[1:-1], steps, dt, {"r": r})
+    total, largest = 0, 0.0
+    for t0, t1, steps, dt in segments:
+        r = s.alpha * dt / s.h**2
+        for k in range(steps):
+            t = t0 + k * dt
+            lap = u[:-2] - 2.0 * u[1:-1] + u[2:]
+            u[1:-1] = u[1:-1] + r * lap + dt * s.f(s.inner, 0.0, t)
+            u[[0, -1]] = s.g(s.ends, 0.0, t + dt)
+            if k % 64 == 0:
+                check_growth(u, limit, "heat.ftcs", total + k)
+        total, largest = total + steps, max(largest, dt)
+        snaps.take(t1, lambda: s.full(u[1:-1], t1))
+    check_growth(u, limit, "heat.ftcs", total)
+    return snaps.attach(s.result(u[1:-1], total, largest, {"r": s.alpha * largest / s.h**2}))
 
 
 def _implicit(problem: PDEProblem, n: int, options: dict, theta: float, name: str, cfl: float) -> SolveResult:
     """theta-scheme: theta=1 backward Euler, theta=1/2 Crank-Nicolson."""
     s = _Setup(problem, n)
-    steps, dt = time_grid(s.t_final, options.get("cfl", cfl) * s.h)
+    segments = time_segments(s.t_final, options.get("cfl", cfl) * s.h, options)
+    snaps = Snapshots(options, s.t_final)
     m = s.inner.size
-    r = s.alpha * dt / s.h**2
-    lhs = factor(m, theta * r)
-    explicit = (1.0 - theta) * r
     u = s.u0[1:-1].copy()
+    snaps.take(0.0, lambda: s.full(u, 0.0))
     limit = growth_limit(s.u0, s.f(s.x, 0.0, 0.0))
     forcing_old = s.alpha * s.boundary_vector(0.0) + s.f(s.inner, 0.0, 0.0)
-    for k in range(steps):
-        t_new = (k + 1) * dt
-        forcing_new = s.alpha * s.boundary_vector(t_new) + s.f(s.inner, 0.0, t_new)
-        rhs = u + dt * (theta * forcing_new + (1.0 - theta) * forcing_old)
-        if explicit:
-            rhs += explicit * second_difference(u)
-        u = lhs.solve(rhs)
-        forcing_old = forcing_new
-        if k % 64 == 0:
-            check_growth(u, limit, name, k)
-    check_growth(u, limit, name, steps)
-    return s.result(u, steps, dt, {"theta": theta, "cfl": dt / s.h})
+    total, largest = 0, 0.0
+    for t0, t1, steps, dt in segments:
+        r = s.alpha * dt / s.h**2
+        lhs = factor(m, theta * r)
+        explicit = (1.0 - theta) * r
+        for k in range(steps):
+            t_new = t0 + (k + 1) * dt
+            forcing_new = s.alpha * s.boundary_vector(t_new) + s.f(s.inner, 0.0, t_new)
+            rhs = u + dt * (theta * forcing_new + (1.0 - theta) * forcing_old)
+            if explicit:
+                rhs += explicit * second_difference(u)
+            u = lhs.solve(rhs)
+            forcing_old = forcing_new
+            if k % 64 == 0:
+                check_growth(u, limit, name, total + k)
+        total, largest = total + steps, max(largest, dt)
+        snaps.take(t1, lambda: s.full(u, t1))
+    check_growth(u, limit, name, total)
+    return snaps.attach(s.result(u, total, largest, {"theta": theta, "cfl": largest / s.h}))
 
 
 def solve_backward_euler(problem: PDEProblem, n: int, options: dict) -> SolveResult:
@@ -158,31 +176,38 @@ def solve_crank_nicolson(problem: PDEProblem, n: int, options: dict) -> SolveRes
 def solve_bdf2(problem: PDEProblem, n: int, options: dict) -> SolveResult:
     """Second-order BDF: L-stable, so jumps in the initial data are damped instead of ringing as in Crank-Nicolson.
 
-    The first step is two backward Euler half steps (enough for second order overall).
+    The first step is two backward Euler half steps (enough for second order overall). A stretch that
+    ends at a save time is followed by a fresh start of the same kind (the step may change there).
     """
     s = _Setup(problem, n)
-    steps, dt = time_grid(s.t_final, options.get("cfl", 1.0) * s.h)
+    segments = time_segments(s.t_final, options.get("cfl", 1.0) * s.h, options)
+    snaps = Snapshots(options, s.t_final)
     m = s.inner.size
-    r = s.alpha * dt / s.h**2
-    half = factor(m, 0.5 * r)
-    lhs = factor(m, (2.0 / 3.0) * r)
     limit = growth_limit(s.u0, s.f(s.x, 0.0, 0.0))
 
     def forcing(t: float) -> np.ndarray:
         return s.alpha * s.boundary_vector(t) + s.f(s.inner, 0.0, t)
 
-    older = s.u0[1:-1].copy()
-    u = older
-    for t_new in (0.5 * dt, dt):
-        u = half.solve(u + 0.5 * dt * forcing(t_new))
-    for k in range(1, steps):
-        t_new = (k + 1) * dt
-        rhs = (4.0 * u - older) / 3.0 + (2.0 / 3.0) * dt * forcing(t_new)
-        older, u = u, lhs.solve(rhs)
-        if k % 64 == 0:
-            check_growth(u, limit, "heat.bdf2", k)
-    check_growth(u, limit, "heat.bdf2", steps)
-    return s.result(u, steps, dt, {"cfl": dt / s.h})
+    u = s.u0[1:-1].copy()
+    snaps.take(0.0, lambda: s.full(u, 0.0))
+    total, largest = 0, 0.0
+    for t0, t1, steps, dt in segments:
+        r = s.alpha * dt / s.h**2
+        half = factor(m, 0.5 * r)
+        lhs = factor(m, (2.0 / 3.0) * r)
+        older = u
+        for t_new in (t0 + 0.5 * dt, t0 + dt):
+            u = half.solve(u + 0.5 * dt * forcing(t_new))
+        for k in range(1, steps):
+            t_new = t0 + (k + 1) * dt
+            rhs = (4.0 * u - older) / 3.0 + (2.0 / 3.0) * dt * forcing(t_new)
+            older, u = u, lhs.solve(rhs)
+            if k % 64 == 0:
+                check_growth(u, limit, "heat.bdf2", total + k)
+        total, largest = total + steps, max(largest, dt)
+        snaps.take(t1, lambda: s.full(u, t1))
+    check_growth(u, limit, "heat.bdf2", total)
+    return snaps.attach(s.result(u, total, largest, {"cfl": largest / s.h}))
 
 
 def _h(problem: PDEProblem, n: int) -> float:

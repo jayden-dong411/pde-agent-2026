@@ -127,7 +127,7 @@ class EquationBook:
         used: set[str] = set()
         for name in ("source", "boundary_value", "initial", "initial_velocity", "exact"):
             text = getattr(problem, name, None)
-            if text:
+            if text and isinstance(text, str):  # array initial data name no coefficients
                 used |= _names(text)
         stray = sorted(set(problem.coefficients) - set(eq.defaults) - used)
         if stray:

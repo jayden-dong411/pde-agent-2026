@@ -1,6 +1,55 @@
-# pde-agent：会学习进化的偏微分方程求解 agent
+# pde-agent：会学习进化的偏微分方程求解与稀疏同化 agent
 
-从最基础的方程开始，agent 自己选方法、自己验证结果、记住每次的经验；遇到不会的方程时请大模型（Claude 或 DeepSeek）写新的求解器，新求解器考试通过才收进技能库。
+![pde-agent 全版本演进路线图（v0.1.0 → v3.2.0+）](docs/roadmap.png)
+
+从最基础的偏微分方程与常微分方程开始，agent 自己选方法、自己验证结果（盲测零假成功）、记住每次的经验；遇到不会的方程时请大模型（Claude 或 DeepSeek）写新的求解器，新求解器考试通过才收进技能库。
+
+在此基础上，项目当前主线聚焦于 **无高保真全场真值的多保真稀疏数据同化（Sparsely-Supervised Multi-Fidelity Data Assimilation）**：全程不看高保真全场真值，只靠独立运行的低保真粗解、稀疏带噪传感器读数和控制方程，重构高分辨率时空场；在不看真值的前提下判断重构是否可信，欠观测时诚实拒答，并主动推荐下一个最值得补测的传感器位置。
+
+## 核心问题：无高保真全场真值的多保真稀疏数据同化
+
+### 问题来源：真实科学计算的三重矛盾
+
+在流体力学、热传导、气象海洋和工业数字孪生中，想要获得完整、高精度的时空物理场 `u(x, t)`，长期面临三道无法同时满足的现实约束：
+
+1. **高保真仿真（HF / DNS）算不起**：超细网格或直接数值模拟耗时极长，无法在线实时运行，更难以在离线阶段采集海量全场真值去训练黑盒深度学习模型。
+2. **低保真仿真（LF）算不准**：粗网格、低阶格式或偏差参数模型可以在秒级给出完整时空先验 `u_LF`，但会抹平细尺度结构，在非线性或混沌系统中还会出现激波速度偏离与相位漂移。
+3. **真实传感器（Sparse HF）测不全**：物理探头只能布置极少数稀疏点位且带有测量噪声，存在大面积空间盲区，而且常常只能测量温度、浮力等廉价标量，测不到完整速度场。
+
+### 问题设定与铁律
+
+设目标高保真物理场 `u_HF` 满足控制方程 `N(u; θ) = 0` 与边界条件 `B(u) = g`。在运行和重构全过程中，**严格隐藏 `u_HF`**，系统只能使用三类信息：
+
+- **独立的低保真全场先验 `u_LF`**：由更粗网格、更低阶格式或偏差参数的独立数值求解器生成（**严禁**拿 HF 真值做下采样或模糊冒充 LF）；
+- **稀疏带噪点观测 `y = H(u_HF) + ε`**：观测点数量远小于场自由度；
+- **显式物理约束**：控制方程残差、边界条件与守恒律（如不可压流动的 `∇·u = 0`）。
+
+系统输出三项闭环结果，而不是盲目吐出一张“看似光滑”的图：
+
+1. **高保真重构场 `û`**（以及不确定度估计）：在测点贴合读数，在盲区融合 `u_LF` 的宏观先验与控制方程的细尺度结构；
+2. **无真值三态可信判定**：仅凭可观测证据（奇异值谱、留出传感器交叉验证、读数拟合、空间覆盖与后验方差）给出 `VERIFIED`（可信）/ `CANDIDATE`（候选）/ `UNVERIFIED`（拒答），目标**假可信率为 0**；
+3. **主动决策与补测建议（Active Sensing）**：agent 自主判断是该先加密 LF 模型（用算力换精度），还是信息本身不足、应当停止空转并给出下一个最值得补放传感器的坐标 `x_next`。
+
+这一方向直接复用了 `pde-agent` 的三项既有底座：**本地确定性求解器集群**提供真实 LF 先验、**无真值三态契约与交叉验证**升级为逆问题可辨识性裁判、**自主小实验策略**延伸为“加密 LF 还是请求补测”的预算调度。
+
+### 当前已落地的同化能力（截至 v3.1.1，全部纯 numpy / scipy，CPU 可跑）
+
+| 场景 | 版本 | 方法与机制 | 关键验收结果 |
+| --- | --- | --- | --- |
+| 1D 热方程稀疏同化与诚实 agent | v2.7 – v3.0 | 独立粗网格偏 `α` LF + 线性 MF-VarDA / LF-Gappy POD；三态判定 + 主动布点 + agent 自主决定加密 LF 还是请求补测 | 6 传感器误差不到纯 LF 一半；偏心 6 点拒答 → 按建议补第 7 点翻绿；`eval --da --agent --gate` **0 假可信** |
+| 1D 稀疏读数参数反演 | v2.9 | 积分掉初值修正，按剖面似然与 Fisher 信息反演热扩散系数 `α`（含夹心修正） | 100 次噪声重复下 95% 区间覆盖率 90%–98%；近稳态采样自动报告“α 不可辨识” |
+| 1D 黏性 Burgers 非线性同化 | v2.9 – v3.0 | Gauss–Newton MF-VarDA + 基于数组初值的滚动短窗同化 | 模型存在黏性误差时，滚动窗口全时段误差显著低于单窗同化 |
+| 2D 周期 Kolmogorov 湍流（Re = 1000） | v3.1 | 自写 numpy FFT 伪谱求解器（128² 隐藏真值、64² 伴随同化模型、32² 偏 Re LF）+ 强约束 4D-Var 滚动窗 + 2D 留出重拟合与覆盖判定 | 7/7 题全赢纯 LF、插值与 LF-Gappy POD；**0 假可信**；4/4 欠观测题被拦；最慢 5.6 秒/帧 |
+
+快速体验（详见下文“在 Python 里用”与网页版“稀疏同化”标签）：
+
+```bash
+pde-agent assimilate --demo d --layout eccentric --seed 1 --agent --add 1   # 1D：LF 加密 → 拒答并建议补测 → 补测后可信
+pde-agent assimilate --demo k --equation kolmogorov --sensors 256 --compare # 2D Kolmogorov：4D-Var 对照三个基线并判定
+pde-agent eval --da --agent --gate && pde-agent eval --da --kolmogorov --gate
+```
+
+完整的问题定义、数学公式、架构设计与实验方案见 [docs/MULTI_FIDELITY_DA_PLAN.md](docs/MULTI_FIDELITY_DA_PLAN.md)，分版本节奏与验收标准见 [docs/ROADMAP.md](docs/ROADMAP.md)。问题设定与对照思路参考了四篇前沿工作：[PICSB](https://arxiv.org/html/2603.22319v1)（NeurIPS 2026）、[PerFlow](https://www.ijcai.org/proceedings/2026/630)（IJCAI 2026）、[POD-FM](https://doi.org/10.1063/5.0313422)（Physics of Fluids 2026）与 [Identifiability before Optimization](https://openreview.net/forum?id=du0X1iX2Og)（ICLR 2027 在审），同时坚持 LF 独立数值求解、杜绝以 HF 下采样冒充 LF。
 
 ## 现在会解什么
 
@@ -11,6 +60,7 @@
 | 对流方程（1D，周期边界） | `u_t + c u_x = f` | `advection.upwind`（1）、`advection.lax_wendroff`（2）、`advection.rk4_central4`（4，方法线）；有间断时另有 `advection.muscl`（2）、`advection.weno5`（3） |
 | 无黏 Burgers（1D，周期或 Dirichlet） | `u_t + (u²/2)_x = f` | 有限体积激波捕捉：`burgers_inviscid.rusanov`（1）、`burgers_inviscid.muscl`（2，minmod 限制器）、`burgers_inviscid.weno5`（3）；时间步按每一步的当前波速定（v2.3.0）；激波题先在 n = 32、64 上试算，按实测误差挑最省的格式（v2.4.0） |
 | 波动方程（1D，Dirichlet） | `u_tt = c² u_xx + f` | `wave.leapfrog`（2） |
+| 2D 周期 Kolmogorov 流（涡量形式，v3.1.0） | `ω_t + u·∇ω = νΔω − drag·ω − k_f cos(k_f y)` | 纯 numpy FFT 伪谱求解（积分因子 RK4 + 2/3 去混叠；同化模型用 IF-SSP-RK3 与精确离散伴随），用于 2D 稀疏同化 |
 | 常微分方程组（初值问题） | `y' = f(t, y)` | 显式：`ode.euler`（1）、`ode.heun`（2）、`ode.rk4`（4）、`ode.verlet`（2，辛方法）、`ode.rk45`（自适应）；隐式：`ode.backward_euler`（1）、`ode.trapezoid`（2）、`ode.bdf2`（2）、`ode.radau`、`ode.bdf`（自适应） |
 
 另外 Poisson（1D、2D）、热方程、对流、波动方程各有一个 **PINN**（物理信息神经网络，v1.7.0）：`poisson.pinn`、`heat.pinn`、`advection.pinn`、`wave.pinn`，纯 numpy 实现，见下面“PINN”。
@@ -552,6 +602,61 @@ v1.0.0 修复了通读 v0.13.0 代码时发现的错误。完整说明（包括�
 
 ## 路线图
 
+项目主线为**无高保真全场真值的多保真稀疏数据同化**（详见 [docs/ROADMAP.md](docs/ROADMAP.md) 与 [docs/MULTI_FIDELITY_DA_PLAN.md](docs/MULTI_FIDELITY_DA_PLAN.md)）。截至 `v3.1.1`，已完成全部 1D 闭环、2D Kolmogorov 湍流同化及全仓代码审计修复；下一步进入第三方公开 DNS 大考场（`v3.2.0`）。
+
+```mermaid
+flowchart TD
+    P["v2.5.1 审计补丁（已完成）"]
+    subgraph A["1D 闭环：热方程到 Burgers，全部纯 numpy（已完成）"]
+        V26["v2.6.0 同化底座 — 快照、dt_max、数组初值"]
+        V27["v2.7.0 1D 同化 MVP — 6 传感器误差不到纯 LF 一半"]
+        V28["v2.8.0 三态判定与主动布点 — 0 假可信，推荐优于随机"]
+        V29["v2.9.0 参数反演与滚动窗口 — α 覆盖率 90%-98%"]
+        V30["v3.0.0 诚实同化 agent — 加密 LF vs 请求补测，进 Web"]
+        V26 --> V27 --> V28 --> V29 --> V30
+    end
+    subgraph B["2D 湍流与第三方公开考场"]
+        V31["v3.1.0 - v3.1.1 2D Kolmogorov 湍流 + 审计修复（已完成）"]
+        V32["v3.2.0 The Well Rayleigh-Benard（下一步）— 只测浮力反推速度，随 Ra 校准曲线"]
+        V31 --> V32
+    end
+    P --> V26
+    V30 --> V31
+```
+
+### 贯穿所有版本的四条铁律
+
+- **运行时零真值泄露**：同化入口拿不到隐藏真值（和正向求解的 `for_solver()` 一样，在测试中显式断言）。
+- **禁止“伪多保真”**：LF 先验必须来自独立数值求解（粗网格、低阶格式或偏差系数），禁止拿 HF 真值下采样或模糊冒充 LF。
+- **门禁维持零假成功 / 零假可信**：每版都过 `pde-agent eval --gate`、`--da --agent --gate` 与 `--da --kolmogorov --gate`。
+- **轻量可复现**：核心全栈纯 numpy / scipy，在普通 CPU 上即可运行。
+
+### 接下来（v3.1.1 之后）
+
+- [ ] **v3.2.0：The Well Rayleigh–Bénard 公开 DNS 考场**
+  - 用第三方公开 DNS（[polymathic-ai/rayleigh_benard](https://huggingface.co/datasets/polymathic-ai/rayleigh_benard)）做黑箱考卷，验证**跨变量同化**（只测稀疏浮力/温度 `b`，反推速度场与压力场）。
+  - 新增多分量耦合场 `(b, ux, uy, p)` 问题类型；自写纯 numpy 2D Boussinesq 粗网格 LF 求解器（64×32，不依赖 Dedalus）；通过可选依赖 `h5py` 读取本地下载的 HDF5 数据（仓库仅保留读取脚本与小样本）。
+  - 验收：`Ra = 1e6 / 1e8` 上跨变量重构速度场误差优于纯 LF；`Ra = 1e10` 作为“应当拒答”的压力测试不出现假可信；输出误差与拒答率随 `Ra` 变化的校准曲线。
+- [ ] **后续演进（已排期但暂缓，按需独立发布）**
+  - **正向诊断与经验校准**：完整时空双重加密误差诊断（`(n, time_factor)`）与 CFL 减半重试；修复经验记忆 1.57× 工作量校准退化，补齐离线 Oracle 选法对照实验。
+  - **数学与平台广度**：Neumann / Robin 混合边界与 Chebyshev 伪谱；CI 缓存与 `ruff` 检查；常驻技能 Worker、原生 Tool Calling 与 OpenAI 兼容接口。
+  - **可选 GPU 插件接口**：在 `assimilate.py` 预留插件接口，供有 GPU 时接入条件流匹配 / 物理残差薛定谔桥（如 PICSB）。
+
+### 已完成里程碑
+
+#### 多保真稀疏数据同化主线（v2.5.1 – v3.1.1）
+
+- [x] v2.5.1：审计 bug 补丁（PINN 残差尺度和边界检查、ODE BDF2 启动步、试算守时、技能提示词、请求体上限），删掉误提交的 `.whl`，补 MIT 许可证
+- [x] v2.6.0：同化底座：`save_times` 快照、`dt_max` 时间步上限、数组初值；零初速 Burgers 不再一步跨满
+- [x] v2.7.0：稀疏观测与一维热方程同化：观测算子、按传感器切分、LF 子空间 Gappy POD 和多保真变分同化，`pde-agent assimilate`
+- [x] v2.8.0：可辨识性三态判定（后验方差、奇异值谱、留一传感器、拟合）、主动布点、`pde-agent eval --da` 门禁
+- [x] v2.9.0：从稀疏读数反演 α（似然区间、Fisher 区间、近稳态报不可辨识），Burgers 的 Gauss–Newton 同化，滚动短窗口
+- [x] v3.0.0：诚实同化 agent（自己决定加密 LF 还是请求补测，有预算），同化经验，网页“稀疏同化”标签
+- [x] v3.1.0：二维 Kolmogorov 流（Re 1000）：自写 numpy FFT 求解器，4D-Var 稀疏同化全赢 LF / 插值 / Gappy POD，2D 三态判定，网页热图
+- [x] v3.1.1：v3.1.0 代码审计的 bug 补丁（逐条核对 32 条，见 [docs/BUGFIXES-v3.1.1.md](docs/BUGFIXES-v3.1.1.md)）：Kolmogorov 去混叠漏掉 Nyquist 模态、单传感器崩溃和 NaN 放行、试算定价分配超大网格、网页 CSV 框可读本机文件、技能静态检查可绕过、α 区间倒挂等
+
+#### 正向求解、验证与自学进化（v0.10.0 – v2.5.0）
+
 - [x] 基础方程、自我验证、经验记忆、技能库、课程表
 - [x] 可以选用 Claude 或 DeepSeek
 - [x] 网页版，带结果可视化
@@ -574,16 +679,6 @@ v1.0.0 修复了通读 v0.13.0 代码时发现的错误。完整说明（包括�
 - [x] v2.3.0：激波用积分形式残差和熵条件验证，激波形成时间筛查，非线性逐步 CFL，残差阈值按各项量级，热方程复用 LU 分解，PINN 诊断
 - [x] v2.4.0：激波题先在两个粗网格上试算，按实测挑格式
 - [x] v2.5.0：自我探索：自己找更难的题和新方程来练，跳级找能力边界，方法笔记，大模型出新题
-- [x] v2.5.1：审计 bug 补丁（PINN 残差尺度和边界检查、ODE BDF2 启动步、试算守时、技能提示词、请求体上限），删掉误提交的 `.whl`，补 MIT 许可证
-- [x] v2.6.0：同化底座：`save_times` 快照、`dt_max` 时间步上限、数组初值；零初速 Burgers 不再一步跨满
-- [x] v2.7.0：稀疏观测与一维热方程同化：观测算子、按传感器切分、LF 子空间 Gappy POD 和多保真变分同化，`pde-agent assimilate`
-- [x] v2.8.0：可辨识性三态判定（后验方差、奇异值谱、留一传感器、拟合）、主动布点、`pde-agent eval --da` 门禁
-- [x] v2.9.0：从稀疏读数反演 α（似然区间、Fisher 区间、近稳态报不可辨识），Burgers 的 Gauss–Newton 同化，滚动短窗口
-- [x] v3.0.0：诚实同化 agent（自己决定加密 LF 还是请求补测，有预算），同化经验，网页“稀疏同化”标签
-- [x] v3.1.0：二维 Kolmogorov 流（Re 1000）：自写 numpy FFT 求解器，4D-Var 稀疏同化全赢 LF / 插值 / Gappy POD，2D 三态判定，网页热图
-- [x] v3.1.1：v3.1.0 代码审计的 bug 补丁（逐条核对 32 条，见 [docs/BUGFIXES-v3.1.1.md](docs/BUGFIXES-v3.1.1.md)）：Kolmogorov 去混叠漏掉 Nyquist 模态、单传感器崩溃和 NaN 放行、试算定价分配超大网格、网页 CSV 框可读本机文件、技能静态检查可绕过、α 区间倒挂等
-
-后面的版本以“无高保真全场真值的多保真稀疏数据同化”为主线，见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ## 许可证
 

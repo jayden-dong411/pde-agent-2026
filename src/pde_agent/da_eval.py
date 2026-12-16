@@ -213,3 +213,50 @@ def run_burgers_eval(seeds=BURGERS_SEEDS, model_errors=BURGERS_MODEL_ERRORS, win
     return {"cases": rows, "windows": windows,
             "summary": {"model_error": group(lambda r: r["model_error"] != 0.0),
                         "perfect": group(lambda r: r["model_error"] == 0.0)}}
+
+
+# --- v3.0.0: the same exam under the agent's own scheduling -------------------------------------------------
+
+AGENT_START_LF_N = 4  # start the agent on a deliberately coarse LF grid, so it has to decide to refine
+
+
+def run_agent_eval(tol: float = TOL, seeds=SEEDS, budget: int | None = None, start_lf_n: int = AGENT_START_LF_N,
+                   progress=None) -> dict:
+    """The v2.8.0 exam (``SUFFICIENT`` and ``UNDER``) with ``da_agent.assimilate_with_agent`` deciding: refine the
+    LF model or ask for a sensor, within the budget. The truth scores the answer only afterwards."""
+    from .da_agent import BUDGET, REQUEST_SENSOR, assimilate_with_agent
+
+    budget = budget or BUDGET
+    rows = []
+    for group, layouts in (("sufficient", SUFFICIENT), ("under", UNDER)):
+        for kind, sensors in layouts:
+            for seed in seeds:
+                case = heat_case(seed=seed, kind=kind, sensors=sensors)
+                report = assimilate_with_agent(case.problem, case.obs, tol, budget, case.lf_coefficients,
+                                               start_lf_n=start_lf_n)
+                error = case.score(report.result)["space_time"]  # the truth, only now
+                row = {"name": case.name, "group": group, "state": report.state, "action": report.action,
+                       "error": error, "rounds": len(report.rounds), "lf_n": report.lf_n,
+                       "false_verified": report.state == VERIFIED and error > tol,
+                       "recommended_x": report.recommendation.x if report.recommendation is not None else None,
+                       "runtime": report.runtime}
+                rows.append(row)
+                if progress:
+                    progress(row)
+    under = [r for r in rows if r["group"] == "under"]
+    enough = [r for r in rows if r["group"] == "sufficient"]
+    actions: dict[str, int] = {}
+    for r in rows:
+        actions[r["action"]] = actions.get(r["action"], 0) + 1
+    summary = {
+        "cases": len(rows), "budget": budget, "start_lf_n": start_lf_n,
+        "verified": sum(r["state"] == VERIFIED for r in rows),
+        "false_verified": sum(r["false_verified"] for r in rows),
+        "under_flagged": sum(r["state"] != VERIFIED for r in under), "under": len(under),
+        "under_asked_sensor": sum(r["action"] == REQUEST_SENSOR for r in under),
+        "sufficient_verified": sum(r["state"] == VERIFIED for r in enough), "sufficient": len(enough),
+        "max_rounds": max((r["rounds"] for r in rows), default=0),
+        "refined": sum(r["lf_n"] > start_lf_n for r in rows),
+        "actions": actions,
+    }
+    return {"tol": tol, "cases": rows, "summary": summary}

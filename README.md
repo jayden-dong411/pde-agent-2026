@@ -331,6 +331,20 @@ pde-agent assimilate --demo d --layout eccentric --seed 1 --add 1   # 偏心布�
 pde-agent eval --da --gate                                          # 同化评测：假可信率、欠观测拒答、补测建议
 ```
 
+交给 agent（v3.0.0）：它自己判断该加密低保真模型还是该请求补测，有轮数预算；网页导航栏的“稀疏同化”标签可以画图、模拟补测：
+
+```bash
+pde-agent assimilate --demo d --layout eccentric --seed 1 --agent --add 1   # LF 加密 → 信息不足，建议补测 → 补测后可信
+pde-agent eval --da --agent --gate                                           # agent 调度下的同化评测：0 假可信、不超预算
+```
+
+```python
+report = PDEAgent().assimilate(problem, obs, tol=0.1, budget=3)
+report.state, report.action      # verified / candidate / unverified；done / request_sensor / model_mismatch / out_of_budget
+report.recommendation            # 需要补测时：下一个传感器的位置和补测后的预测误差
+report.result.u, report.std()    # 重构场和后验标准差
+```
+
 参数反演、Burgers 和滚动窗口（v2.9.0）：
 
 ```bash
@@ -392,6 +406,7 @@ src/pde_agent/
   active_sensing.py   下一个传感器放哪
   inversion.py    从稀疏读数反演热扩散系数 α，似然区间和 Fisher 区间
   burgers_da.py   黏性 Burgers 的多保真变分同化（Gauss–Newton）和滚动窗口
+  da_agent.py     诚实同化 agent：加密 LF 还是请求补测，预算，同化经验
   da_exam.py      同化考题：隐藏真值（热方程精确级数、Burgers 的 Cole–Hopf 精确解）
   da_eval.py      同化评测：假可信、补测建议、α 覆盖率、滚动窗口
   templates/      技能模块示例（反应扩散方程）、网页
@@ -549,6 +564,7 @@ v1.0.0 修复了通读 v0.13.0 代码时发现的错误。完整说明（包括�
 - [x] v2.7.0：稀疏观测与一维热方程同化：观测算子、按传感器切分、LF 子空间 Gappy POD 和多保真变分同化，`pde-agent assimilate`
 - [x] v2.8.0：可辨识性三态判定（后验方差、奇异值谱、留一传感器、拟合）、主动布点、`pde-agent eval --da` 门禁
 - [x] v2.9.0：从稀疏读数反演 α（似然区间、Fisher 区间、近稳态报不可辨识），Burgers 的 Gauss–Newton 同化，滚动短窗口
+- [x] v3.0.0：诚实同化 agent（自己决定加密 LF 还是请求补测，有预算），同化经验，网页“稀疏同化”标签
 
 后面的版本以“无高保真全场真值的多保真稀疏数据同化”为主线，见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 

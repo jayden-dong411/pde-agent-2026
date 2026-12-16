@@ -270,6 +270,9 @@ class PDEAgent:
         self.memory = ExperienceStore(self.home / "experience.jsonl" if remember else None,
                                       self.home / "shared_experience.jsonl" if remember else None,
                                       update=remember)
+        from .da_agent import AssimilationMemory
+
+        self.da_memory = AssimilationMemory(self.home / "assimilation.jsonl" if remember else None, update=remember)
         self.skills = SkillLibrary(self.home / "skills", timeout=max(30.0, float(time_budget)))
         self.skill_errors = self.skills.load_into(self.registry, self.equations, timeout=self.validation_timeout)
 
@@ -339,6 +342,17 @@ class PDEAgent:
             report.learn_time += time.perf_counter() - start
         report.learned.append(outcome)
         return outcome
+
+    def assimilate(self, problem: PDEProblem, obs, tol: float = 0.1, budget: int | None = None,
+                   lf_coefficients: dict | None = None, options: dict | None = None, loso: bool = True):
+        """Sparse-data assimilation with an honest verdict: the agent refines the LF model while that helps,
+        otherwise says what is missing (a sensor, and where; or a model that fits the data). Returns a
+        ``da_agent.DAReport``. ``budget``: assimilate-and-judge rounds at most (default ``da_agent.BUDGET``)."""
+        from .da_agent import BUDGET, assimilate_with_agent
+
+        return assimilate_with_agent(problem, obs, tol, budget or BUDGET, lf_coefficients, options,
+                                     memory=self.da_memory, loso=loso,
+                                     emit=lambda stage, text: self._emit(stage, text))
 
     def ask(self, text: str, tol: float = 1e-3) -> SolveReport:
         """Solve a problem described in natural language (needs a language model)."""

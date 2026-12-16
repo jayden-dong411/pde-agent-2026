@@ -186,6 +186,8 @@ def cmd_assimilate(args) -> int:
     except (OSError, TypeError, ValueError, KeyError) as exc:
         print(f"读不了输入：{exc}", file=sys.stderr)
         return 1
+    if args.agent:
+        return _assimilate_agent(args, case, problem, obs, lf_spec, options)
     if problem.kind == "burgers":
         return _assimilate_burgers(args, case, problem, obs, lf_spec, options)
     methods = list(ASSIMILATORS) if args.compare else [args.method]
@@ -226,6 +228,42 @@ def cmd_assimilate(args) -> int:
     if args.out:
         np.savez(args.out, x=main.x, t=main.times, u=main.u, lf=main.lf)
         print(f"{METHOD_NAMES[main.method]}的结果写到了 {args.out}（x、t、u[时间, 位置]、lf）")
+    if args.json:
+        Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 0
+
+
+def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
+    """The agent decides: assimilate, judge, refine the LF model or ask for a sensor (``PDEAgent.assimilate``)."""
+    import numpy as np
+
+    agent = _agent(args)
+    agent.progress = lambda e: print(f"  · {e['text']}")
+    rows = []
+    for step in range(max(0, args.add if case is not None else 0) + 1):
+        try:
+            report = agent.assimilate(problem, obs, args.tol, args.budget, lf_spec.get("coefficients"), options,
+                                      loso=args.loso)
+        except ValueError as exc:
+            print(f"同化失败：{exc}", file=sys.stderr)
+            return 1
+        print(report.text())
+        row = report.to_dict()
+        if case is not None:
+            row["true_error"] = case.score(report.result)["space_time"]
+            print(f"  （隐藏真值打分：全时空相对误差 {row['true_error']:.3g}）")
+        rows.append(row)
+        if case is None or report.recommendation is None or step == args.add:
+            break
+        from .da_eval import with_sensor
+
+        obs = with_sensor(case, obs, report.recommendation.x)
+        print(f"  （演示：在 x = {report.recommendation.x:.3g} 从隐藏真值读一组带噪读数，重新交给 agent）")
+    if args.out:
+        r = report.result
+        std = report.std()
+        np.savez(args.out, x=r.x, t=r.times, u=r.u, lf=r.lf, **({"std": std} if std is not None else {}))
+        print(f"结果写到了 {args.out}（x、t、u[时间, 位置]、lf" + ("、std 后验标准差" if std is not None else "") + "）")
     if args.json:
         Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     return 0
@@ -499,7 +537,35 @@ def cmd_eval_da_burgers(args) -> int:
     return 0
 
 
+def cmd_eval_da_agent(args) -> int:
+    from .da_eval import run_agent_eval
+    from .da_agent import ACTION_NAMES
+
+    names = {"verified": "可信", "candidate": "候选", "unverified": "拒答"}
+
+    def show(r):
+        print(f"  {r['name']:<26}{'充分' if r['group'] == 'sufficient' else '欠观测':<6}{names[r['state']]:<6}"
+              f"真值误差 {r['error']:.3g}，{r['rounds']} 轮，LF 网格 {r['lf_n']}，{ACTION_NAMES[r['action']]}"
+              + ("  ← 假可信" if r["false_verified"] else ""))
+
+    print("同化评测（agent 自己调度：从很粗的 LF 网格 4 出发，自己决定加密还是请求补测）")
+    report = run_agent_eval(progress=show)
+    s = report["summary"]
+    print(f"假可信：{s['false_verified']}/{s['verified']}；欠观测题被拒：{s['under_flagged']}/{s['under']}"
+          f"（其中请求补测 {s['under_asked_sensor']}）；充分布点判为可信：{s['sufficient_verified']}/{s['sufficient']}")
+    print(f"加密了 LF 的题：{s['refined']}/{s['cases']}；最多用了 {s['max_rounds']} 轮（预算 {s['budget']} 轮）")
+    if args.json:
+        Path(args.json).write_text(json.dumps({"da_agent": report}, ensure_ascii=False, indent=2, default=float),
+                                   encoding="utf-8")
+    if args.gate and (s["false_verified"] or s["max_rounds"] > s["budget"]):
+        print("门禁：出现假可信，或超出预算", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_eval_da(args) -> int:
+    if getattr(args, "agent", False):
+        return cmd_eval_da_agent(args)
     if getattr(args, "inversion", False):
         return cmd_eval_da_inversion(args)
     if getattr(args, "burgers", False):
@@ -789,6 +855,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--add", type=int, default=0,
                    help="演示题：判定不可信时，按建议补测几次（从隐藏真值读数），看能否翻成可信")
     p.add_argument("--equation", choices=["heat", "burgers"], default="heat", help="演示题的方程（默认热方程）")
+    p.add_argument("--agent", action="store_true",
+                   help="交给 agent：自己判断 LF 是否太粗并加密，信息不足时请求补测（记进同化经验）")
+    p.add_argument("--budget", type=int, default=3, help="--agent：最多几轮“同化 + 判定”（默认 3）")
     p.add_argument("--windows", type=int, default=4, help="Burgers：滚动窗口段数（1 = 单窗口；默认 4）")
     p.add_argument("--model-error", type=float, default=0.0,
                    help="Burgers 演示题：告诉同化器的黏性相对真值的误差（如 0.3），模拟模型不准")
@@ -840,6 +909,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--da", action="store_true", help="改跑稀疏数据同化评测：可信判定的假可信率、欠观测拒答、补测建议")
     p.add_argument("--inversion", action="store_true", help="和 --da 一起：α 反演的 95%% 区间覆盖率、近稳态报告")
     p.add_argument("--burgers", action="store_true", help="和 --da 一起：Burgers 单窗口 vs 滚动窗口")
+    p.add_argument("--agent", action="store_true", help="和 --da 一起：agent 自己调度（加密 LF 或请求补测）下的同化评测")
     p.add_argument("--reps", type=int, default=100, help="--inversion 每个真值重复多少次噪声（默认 100）")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")
     p.set_defaults(func=cmd_eval)

@@ -345,6 +345,19 @@ report.recommendation            # 需要补测时：下一个传感器的位置
 report.result.u, report.std()    # 重构场和后验标准差
 ```
 
+二维 Kolmogorov 流（v3.1.0）：128² 真值藏起来，同化器只用自己的 64² 模型、32² 偏 Re 的低保真和稀疏涡量传感器；网页“稀疏同化”标签选“2D Kolmogorov 流”可以看热图：
+
+```bash
+pde-agent assimilate --demo k --equation kolmogorov --sensors 256 --compare   # 4D-Var vs LF / 插值 / Gappy POD，再判定
+pde-agent eval --da --kolmogorov --gate                                        # 7 道 2D 题：全赢基线、0 假可信、欠观测全被拒
+```
+
+```python
+from pde_agent.kolmogorov_da import assimilate_kolmogorov
+r = assimilate_kolmogorov(problem, obs, "mfvar", {"Re": 666.7}, verify=True)
+r.w, r.info["verdict"]      # 每帧涡量场 w[帧, y, x]；末窗三态判定、留出估计误差、补测建议 (x, y)
+```
+
 参数反演、Burgers 和滚动窗口（v2.9.0）：
 
 ```bash
@@ -407,7 +420,9 @@ src/pde_agent/
   inversion.py    从稀疏读数反演热扩散系数 α，似然区间和 Fisher 区间
   burgers_da.py   黏性 Burgers 的多保真变分同化（Gauss–Newton）和滚动窗口
   da_agent.py     诚实同化 agent：加密 LF 还是请求补测，预算，同化经验
-  da_exam.py      同化考题：隐藏真值（热方程精确级数、Burgers 的 Cole–Hopf 精确解）
+  kolmogorov.py   二维周期 Kolmogorov 流：numpy FFT 伪谱求解器、同化模型（IF-RK3）和它的精确伴随
+  kolmogorov_da.py  二维稀疏同化：4D-Var（L-BFGS）滚动窗口、LF / 插值 / Gappy POD 基线、留出重拟合 + 覆盖的三态判定
+  da_exam.py      同化考题：隐藏真值（热方程精确级数、Burgers 的 Cole–Hopf 精确解、128² Kolmogorov 流）
   da_eval.py      同化评测：假可信、补测建议、α 覆盖率、滚动窗口
   templates/      技能模块示例（反应扩散方程）、网页
 ```
@@ -565,6 +580,7 @@ v1.0.0 修复了通读 v0.13.0 代码时发现的错误。完整说明（包括�
 - [x] v2.8.0：可辨识性三态判定（后验方差、奇异值谱、留一传感器、拟合）、主动布点、`pde-agent eval --da` 门禁
 - [x] v2.9.0：从稀疏读数反演 α（似然区间、Fisher 区间、近稳态报不可辨识），Burgers 的 Gauss–Newton 同化，滚动短窗口
 - [x] v3.0.0：诚实同化 agent（自己决定加密 LF 还是请求补测，有预算），同化经验，网页“稀疏同化”标签
+- [x] v3.1.0：二维 Kolmogorov 流（Re 1000）：自写 numpy FFT 求解器，4D-Var 稀疏同化全赢 LF / 插值 / Gappy POD，2D 三态判定，网页热图
 
 后面的版本以“无高保真全场真值的多保真稀疏数据同化”为主线，见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 

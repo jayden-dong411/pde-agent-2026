@@ -39,7 +39,7 @@
 | 1D 热方程稀疏同化与诚实 agent | v2.7 – v3.0 | 独立粗网格偏 `α` LF + 线性 MF-VarDA / LF-Gappy POD；三态判定 + 主动布点 + agent 自主决定加密 LF 还是请求补测 | 6 传感器误差不到纯 LF 一半；偏心 6 点拒答 → 按建议补第 7 点翻绿；`eval --da --agent --gate` **0 假可信** |
 | 1D 稀疏读数参数反演 | v2.9 | 积分掉初值修正，按剖面似然与 Fisher 信息反演热扩散系数 `α`（含夹心修正） | 100 次噪声重复下 95% 区间覆盖率 90%–98%；近稳态采样自动报告“α 不可辨识” |
 | 1D 黏性 Burgers 非线性同化 | v2.9 – v3.0 | Gauss–Newton MF-VarDA + 基于数组初值的滚动短窗同化 | 模型存在黏性误差时，滚动窗口全时段误差显著低于单窗同化 |
-| 2D 周期 Kolmogorov 湍流（Re = 1000） | v3.1 | 自写 numpy FFT 伪谱求解器（128² 隐藏真值、64² 伴随同化模型、32² 偏 Re LF）+ 强约束 4D-Var 滚动窗 + 2D 留出重拟合与覆盖判定 | 7/7 题全赢纯 LF、插值与 LF-Gappy POD；**0 假可信**；4/4 欠观测题被拦；最慢 5.6 秒/帧 |
+| 2D 周期 Kolmogorov 湍流（Re = 1000） | v3.1.0 – v3.1.1 | 自写 numpy FFT 伪谱求解器（128² 隐藏真值、64² 伴随同化模型、32² 偏 Re LF）+ 强约束 4D-Var 滚动窗 + 2D 留出重拟合与覆盖判定 | 7/7 题全赢纯 LF、插值与 LF-Gappy POD；**0 假可信**；4/4 欠观测题被拦；最慢 4.84 秒/帧（v3.1.1 实测） |
 
 快速体验（详见下文“在 Python 里用”与网页版“稀疏同化”标签）：
 
@@ -166,12 +166,12 @@ pip install -e ".[dev]"            # 只用内置方法
 pip install -e ".[dev,llm]"        # 加上 Claude（需要 ANTHROPIC_API_KEY）
 pip install -e ".[dev,deepseek]"   # 加上 DeepSeek（需要 DEEPSEEK_API_KEY）
 
-pde-agent app                      # 打开网页版（见下面“网页版”）
+pde-agent app                      # 打开网页版（含求解、自我探索与“稀疏同化”标签）
 pde-agent curriculum --rounds 2    # 从基础方程开始练习
 pde-agent explore --steps 10       # 自我探索：自己找更难的题练，记进方法笔记
 pde-agent stats                    # 看学到的经验
 pde-agent bench                    # 在基准题上给各个方法和 agent 的选择打分
-pde-agent eval                     # 评测：假成功率、三种经验模式、留出测试题（见“评测”）
+pde-agent eval                     # 正向评测：假成功率、三种经验模式、留出测试题（见“评测”）
 pde-agent skills                   # 看已知的方程和方法
 pde-agent solve examples/heat_rod.json --tol 1e-4
 pde-agent curriculum --ode         # 常微分方程：第 0 阶段（不刚性）和第 1 阶段（刚性）
@@ -179,6 +179,14 @@ pde-agent curriculum --exam        # 第 0、1 阶段的期末考
 pde-agent curriculum --pde         # 偏微分方程第 2–4 阶段：抛物型、光滑双曲、激波
 pde-agent curriculum --pde --exam --regret   # 第 2–4 阶段期末考，并算后悔度
 pde-agent solve examples/stiff_ode.json   # 刚性的 Van der Pol 振子
+
+# 稀疏数据同化与参数反演（v2.7 – v3.1.1，纯 numpy/scipy）
+pde-agent assimilate --demo d --layout eccentric --seed 1 --agent --add 1   # 1D 诚实同化 agent：加密 LF → 建议补测 → 补测翻绿
+pde-agent invert --demo inv                                                 # 稀疏读数反演热扩散系数 α 与 95% 区间
+pde-agent assimilate --demo b --equation burgers --model-error 0.3 --compare # Burgers 单窗 vs 4 段滚动窗口
+pde-agent assimilate --demo k --equation kolmogorov --sensors 256 --compare # 2D Kolmogorov 流：4D-Var 对照三个基线并判定
+pde-agent eval --da --agent --gate                                          # 1D 同化 agent 门禁（0 假可信）
+pde-agent eval --da --kolmogorov --gate                                     # 2D Kolmogorov 门禁（7/7 全赢基线、0 假可信）
 
 # 下面这些需要大模型（见“接入大模型”）
 pde-agent ask "在 [0,1] 上解 u_t = 0.01 u_xx，初值 sin(pi x)，两端为 0，算到 t = 1"
@@ -193,6 +201,8 @@ pde-agent app        # 打开 http://127.0.0.1:8765/
 ```
 
 在浏览器里选一道课程题或自己填写题目，点“求解”就能看到解的图像、误差和 agent 试过的方法；也可以切到“用文字描述”，让大模型理解题目后再解（需要先设置好大模型，见“接入大模型”）。页面中间的“数学问答”可以问各种数学问题（用设置好的大模型回答，对话保存在浏览器里）；说“数值求解……”并给出方程和条件，大模型会把题目交给求解器，结果显示在上面的“求解”面板，之后还可以接着说“把精度提高到 1e-5 再解一次”（v1.5.0）。右边会先画出题目给的函数（精确解、初值或源项），改题目时跟着变。切到“常微分方程（组）”可以解 ODE：每行写一个方程（如 `y1' = y2`），填初值、终止时间、系数和可选的精确解；结果画出各分量的 y(t) 曲线（曲线用 scipy LSODA 画，圆点是 agent 的答案），下面列出终点的数值。课程里的 ODE 题也能直接选。“用一句话描述”也能写 ODE，例如“单摆 θ'' + sin θ = 0，θ(0) = 1，求 t = 10 时的角度”，大模型会把它化成一阶方程组。“方程类型”可以直接输入新名字，新方程要在“方程”一栏写出来（例如 `u_t = D*u_xx - r*u + f`），勾选“让大模型学一个新方法”后就能在网页上学。页面下方是自我探索（v2.5.0：选做几道题、要不要让大模型学新方法和出新题，点“开始探索”，表格是方法笔记）、经验记忆和已知方法。网页只在本机能打开，按 Ctrl+C 退出。
+
+**“稀疏同化”标签（v3.0.0 – v3.1.1）**：顶部导航切到“稀疏同化”即可交互体验无真值多保真同化。支持内置算例（1D 热方程、1D 黏性 Burgers、2D Kolmogorov 流）或直接贴入题目 JSON 与传感器 CSV 文本；1D 画出低保真先验、同化重构、±2σ 不确定度带、传感器与推荐补测点，2D 并排展示隐藏真值、LF、4D-Var 同化结果与误差四张热图，支持时间滑块切换时刻，内置算例可直接点击“模拟补测并重算”验证补点后的三态翻绿。同化接口使用独立锁（v3.1.1），运行 2D 同化时不阻塞其他页面操作。
 
 **求解在单独的进程里跑（v2.2.0）**：点“求解”后，按钮下面会列出 agent 正在做的步骤（在哪个网格上解、误差估计多少、在验证什么）和已用时间，随时可以点“取消”。一次求解超过时间上限（默认 600 秒，`pde-agent app --timeout 秒数` 可改）会被强制停止，连同它启动的技能进程一起结束；求解期间网页的其他功能照常可用，刷新页面也能接着看进度。结果旁边写着时间花在哪里：特征分析、求解（其中没成功的方法）、验证、学习新方法。
 
@@ -272,6 +282,29 @@ v2.3.0 的结果（激波题改用积分形式残差和熵条件验证后）：
 三道激波题现在都是已验证，仍然**没有假成功**。剩下的一道保守失败是窄尖峰对流（`test/advection-spike`）：Lax–Wendroff 到网格上限 n = 4096 时估计误差 1.05e-3，略高于 1e-3（真实误差 3.0e-4），估计偏保守。**经验收益**：冻结组工作量是无经验的 **1.57 倍**（刚性 ODE 上省一半，非刚性 ODE 和长时间对流被训练题带偏去用不合适的方法），在线组 1.04 倍；v1.1.0 报的 0.88 倍不再成立。
 
 **中文自然语言解析**：`src/pde_agent/parse_fixtures.py` 里有 21 句中文题目描述和它们的正确理解（Poisson、热、对流、波动，二维，非零边界，给出精确解，Burgers 和反应扩散两个新方程，5 句 ODE）。评分看的是意思不是写法：方程类型、区域、终止时间、边界类型、系数要对，源项、初值、初速度、精确解在区域内取点比较，Dirichlet 边界值只比边界上的值；新方程要起新的类型名，并且算子和源项一起在测试函数上比较（改错反应项、丢掉非线性项都查得出来）；ODE 比较右端项、初值、终止时间和精确解，未知量可以换顺序。评分器自己也有测试：把正确答案的每个数学字段逐个改错（114 处），必须全部判错。云端没有 API key，这部分的测试用的是模拟大模型；用你自己的 key 跑 `pde-agent eval --parse` 就是真实成绩。
+
+### 稀疏同化与参数反演评测门禁（v2.8.0 – v3.1.1）
+
+v2.8.0 起新增了一套带隐藏真值的同化评测集（运行期同化入口严禁访问真值），CI 与发布流程全部纳入 `v3.1.1` 门禁：
+
+```bash
+pde-agent eval --da --gate              # 1D 热方程同化：假可信率、欠观测拒答、主动补测效率
+pde-agent eval --da --agent --gate      # agent 自动调度（加密 LF vs 请求补测）与预算上限
+pde-agent eval --da --inversion --gate  # 100 次噪声重复下 α 95% 区间覆盖率与近稳态拒答
+pde-agent eval --da --burgers --gate    # 模型有误差时，滚动窗口优于单窗同化
+pde-agent eval --da --kolmogorov --gate # 2D Kolmogorov 流（Re=1000）：7 题全赢基线、0 假可信
+```
+
+v3.1.1 全量门禁实测结果：
+
+| 门禁命令 | v3.1.1 实测结果 |
+| --- | --- |
+| `pde-agent eval --gate` | **26/27**，假成功 **0** |
+| `pde-agent eval --da --gate` | 假可信 **0/9**，欠观测被拒 **12/12**，推荐传感器胜随机 **13/15** |
+| `pde-agent eval --da --agent --gate` | 假可信 **0/9**，最多 **3 轮**（自动加密 LF 21/24） |
+| `pde-agent eval --da --burgers --gate` | 模型有误差时滚动窗口赢 **11/12** |
+| `pde-agent eval --da --inversion --gate` | 95% 区间覆盖率 **98%**，近稳态判不可辨识 **4/4** |
+| `pde-agent eval --da --kolmogorov --gate` | **7/7** 全赢纯 LF / 插值 / LF-Gappy POD，假可信 **0/1**，欠观测拦下 **4/4**，最慢 **4.84 秒/帧**（中位涡量 0.495 vs LF 0.824 / 插值 0.890 / POD 0.979；中位速度 0.275 vs LF 0.540） |
 
 ## 多人共享经验
 
@@ -502,6 +535,14 @@ DeepSeek 解析题目时使用 low 思考强度和 16,384 tokens 预算；写求
 | 其他 | 开启服务端 fallback：模型拒绝请求时，API 在同一次调用里换模型重试（不需要可以在 `llm.py` 里去掉） | 开启思考模式 |
 
 不管哪个模型写的求解器，都要通过同样的静态检查和制造解考试才能入库；技能旁边的 `.json` 文件记录了是哪个模型写的。
+
+## v3.1.1 代码审计修复
+
+2026-12-16 对 `v3.1.0` 全仓库 32 条审计项逐条复现核对：**26 条成立、5 条部分成立、1 条不成立**，全部回归测试在 `tests/test_v3_1_1_audit_fixes.py`（54 个测试），逐条核对记录见 [docs/BUGFIXES-v3.1.1.md](docs/BUGFIXES-v3.1.1.md)。主要修复包括：
+
+- **数值与同化正确性**：修复 Kolmogorov 2/3 去混叠漏放 Nyquist 模态、单传感器 `split_loso` 崩溃与 `judge()` 遇 `NaN` 放行、`invert_alpha` 锐利似然下 95% 区间倒挂与近稳态 `exp` 溢出、一阶双曲零 Dirichlet 出流误判能量守恒、LF 改系数连带改源项/边界、Burgers 滚动窗口跨跳变算残差、对流数组初值分辨率下限与特征不一致。
+- **稳定性与调度**：限制试算定价最大网格防 OOM、Kolmogorov 末窗无读数改为判 `UNVERIFIED` 并请求补测、二维显式 `tol` 与 `--method` 不再被覆盖、交叉验证开销不再污染胜出方法校准、沙箱跨进程保留 `snapshots` 与数组选项。
+- **Web 与安全边界**：网页同化 CSV 框改用纯文本解析（防止读取本机路径）、技能静态检查封堵 `from typing import sys` 等绕过并补全黑名单、网页同化改用独立锁不阻塞其他页面、JSON 中的 `NaN/inf` 统一序列化为 `null`。
 
 ## v2.3.0 激波和数值改进
 

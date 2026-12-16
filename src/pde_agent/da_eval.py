@@ -115,3 +115,101 @@ def summarize(rows: list[DACaseResult]) -> dict:
         "flipped_to_verified": sum(r.state_after == VERIFIED for r in asked),
         "flipped_false": sum(r.state_after == VERIFIED and r.error_after > 0 and r.error_after > TOL for r in asked),
     }
+
+
+# --- v2.9.0: alpha inversion coverage, Burgers rolling windows ------------------------------------------------
+
+INVERSION_TRUTHS = (0,)  # the hidden truths (heat_case seeds) read again with fresh noise
+INVERSION_REPS = 100
+INVERSION_GUESS = 0.1  # what the inversion is told (the truth is 0.05)
+COVERAGE_BAND = (0.90, 0.98)  # the 95% intervals' coverage must land here
+STEADY_SEEDS = range(4)  # near-steady exams: readings only in (10, 12]
+BURGERS_SEEDS = range(6)
+BURGERS_MODEL_ERRORS = (0.3, -0.3)  # the assimilator's viscosity is off by this much
+BURGERS_WINDOWS = 4
+
+
+def run_inversion_eval(truths=INVERSION_TRUTHS, reps: int = INVERSION_REPS, guess: float = INVERSION_GUESS,
+                       progress=None) -> dict:
+    """Coverage of the 95% intervals for alpha over ``reps`` noise draws per hidden truth, and the near-steady
+    exams (which must not come out as identified)."""
+    from .inversion import IDENTIFIED, invert_alpha
+
+    rows = []
+    for truth in truths:
+        for r in range(int(reps)):
+            case = heat_case(seed=truth, noise_seed=10_000 + 1_000 * truth + r, alpha_guess=guess)
+            inv = invert_alpha(case.problem, case.obs)
+            row = {"truth": truth, "rep": r, "alpha": inv.alpha, "interval": list(inv.interval),
+                   "fisher": list(inv.fisher), "covers": inv.covers(case.alpha),
+                   "covers_fisher": inv.covers(case.alpha, "fisher"), "state": inv.state, "inflate": inv.inflate}
+            rows.append(row)
+            if progress:
+                progress("coverage", row)
+    steady = []
+    for seed in STEADY_SEEDS:
+        case = heat_case(seed=seed, t_final=12.0, read_from=10.0, alpha_guess=guess)
+        inv = invert_alpha(case.problem, case.obs)
+        row = {"seed": seed, "alpha": inv.alpha, "interval": list(inv.interval), "state": inv.state,
+               "near_steady": inv.near_steady, "flagged": inv.state != IDENTIFIED and inv.near_steady,
+               "signal": inv.signal}
+        steady.append(row)
+        if progress:
+            progress("steady", row)
+    alpha = np.array([r["alpha"] for r in rows])
+    summary = {
+        "draws": len(rows),
+        "coverage": float(np.mean([r["covers"] for r in rows])) if rows else None,
+        "coverage_fisher": float(np.mean([r["covers_fisher"] for r in rows])) if rows else None,
+        "per_truth": {str(t): float(np.mean([r["covers"] for r in rows if r["truth"] == t])) for t in truths},
+        "alpha_mean": float(alpha.mean()) if rows else None,
+        "alpha_sd": float(alpha.std()) if rows else None,
+        "identified": sum(r["state"] == IDENTIFIED for r in rows),
+        "steady_flagged": sum(r["flagged"] for r in steady),
+        "steady": len(steady),
+        "band": list(COVERAGE_BAND),
+    }
+    return {"cases": rows, "steady": steady, "summary": summary}
+
+
+def run_burgers_eval(seeds=BURGERS_SEEDS, model_errors=BURGERS_MODEL_ERRORS, windows: int = BURGERS_WINDOWS,
+                     perfect: bool = True, progress=None) -> dict:
+    """One window over the whole period against rolling short windows, same fine grid, hidden Cole-Hopf truth.
+
+    The groups with a model error (the assimilator's viscosity off) are the acceptance; the perfect-model group
+    is reported too (there one long window, which uses every reading for the initial data, may well win)."""
+    from .burgers_da import DEFAULTS as BDEFAULTS
+    from .burgers_da import assimilate_burgers, rolling
+    from .da_exam import burgers_case
+    from .observation import relative_l2
+
+    rows = []
+    errors = list(model_errors) + ([0.0] if perfect else [])
+    for err in errors:
+        for seed in seeds:
+            case = burgers_case(seed=seed, model_error=err)
+            single = assimilate_burgers(case.problem, case.obs, case.lf_coefficients,
+                                        {"nt": BDEFAULTS["nt"] * windows})
+            roll = rolling(case.problem, case.obs, windows, case.lf_coefficients)
+            truth = case.truth_on(single.x, single.times)
+            row = {"seed": seed, "model_error": err, "single": relative_l2(single.u, truth),
+                   "rolling": relative_l2(roll.u, truth), "lf": relative_l2(roll.lf, truth),
+                   "single_misfit": single.obs_misfit, "rolling_misfit": roll.obs_misfit,
+                   "single_time": single.runtime, "rolling_time": roll.runtime}
+            row["rolling_wins"] = row["rolling"] < row["single"]
+            rows.append(row)
+            if progress:
+                progress(row)
+
+    def group(pick):
+        part = [r for r in rows if pick(r)]
+        if not part:
+            return None
+        return {"cases": len(part), "rolling_wins": sum(r["rolling_wins"] for r in part),
+                "single_median": float(np.median([r["single"] for r in part])),
+                "rolling_median": float(np.median([r["rolling"] for r in part])),
+                "lf_median": float(np.median([r["lf"] for r in part]))}
+
+    return {"cases": rows, "windows": windows,
+            "summary": {"model_error": group(lambda r: r["model_error"] != 0.0),
+                        "perfect": group(lambda r: r["model_error"] == 0.0)}}

@@ -46,6 +46,7 @@ jobs:
           pde-agent eval --gate
           pde-agent eval --da --gate
           pde-agent eval --da --burgers --gate
+          pde-agent eval --da --agent --gate
       - name: Build
         if: steps.version.outputs.exists == 'false'
         run: python -m build

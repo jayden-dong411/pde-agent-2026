@@ -48,6 +48,60 @@ class RequestError(Exception):
         self.status = status
 
 
+def _da_demo(demo: dict):
+    from .da_exam import burgers_case, heat_case
+    from .observation import LAYOUTS
+
+    equation = demo.get("equation", "heat")
+    layout = demo.get("layout", "uniform")
+    if layout not in LAYOUTS:
+        raise ValueError("布点只能是 uniform、random、eccentric、occluded")
+    sensors, seed = int(demo.get("sensors", 6)), int(demo.get("seed", 0))
+    if not 1 <= sensors <= 20 or not 0 <= seed <= 9999:
+        raise ValueError("传感器 1 到 20 个，种子 0 到 9999")
+    if equation == "burgers":
+        error = float(demo.get("model_error", 0.0))
+        if not -0.5 <= error <= 0.5:
+            raise ValueError("黏性误差在 -0.5 到 0.5 之间")
+        return burgers_case(seed=seed, sensors=sensors, kind=layout, model_error=error)
+    if equation != "heat":
+        raise ValueError("方程只能是 heat 或 burgers")
+    return heat_case(seed=seed, sensors=sensors, kind=layout)
+
+
+DA_FRAMES = 9  # time levels drawn: t = 0 and up to 8 of the reading times
+
+
+def da_report_json(report, obs, case=None) -> dict:
+    """What the 稀疏同化 tab draws: at a few times, the LF field, the answer, its ±2σ band, the readings
+    there and (demo) the hidden truth; plus the verdict, the rounds and the recommended sensor."""
+    result = report.result
+    x = result.x
+    reading_times = np.unique(np.round(obs.times, 12))
+    pick = reading_times[np.unique(np.linspace(0, reading_times.size - 1, DA_FRAMES - 1).round().astype(int))]
+    times = np.concatenate([[result.times[0]], pick])
+    std = report.std()
+    frames = []
+    for t in times:
+        level = int(np.argmin(np.abs(result.times - t)))
+        tt = np.full_like(x, t)
+        u = result.at(x, tt)
+        lf = np.array([np.interp(t, result.times, result.lf[:, i]) for i in range(x.size)])
+        near = np.abs(obs.times - t) <= 1e-9 * max(1.0, abs(t))
+        frame = {"t": float(t), "u": _list(u), "lf": _list(lf),
+                 "std": None if std is None else _list(std[level]),
+                 "readings": [[float(a), float(b)] for a, b in zip(obs.coords[near, 0], obs.values[near])]}
+        if case is not None:
+            frame["truth"] = _list(case.truth(x, tt))
+        frames.append(frame)
+    out = {"x": _list(x), "frames": frames, "sensors": [float(v) for v in obs.sensors()[:, 0]],
+           "readings": len(obs), "text": report.text(), "report": report.to_dict(), "demo": case is not None,
+           "method": result.method}
+    if case is not None:
+        out["true_error"] = float(case.score(result)["space_time"])
+    return out
+
+
 def _num(value: Any) -> float | None:
     if value is None:
         return None
@@ -58,6 +112,11 @@ def _num(value: Any) -> float | None:
 def _thin(axis: np.ndarray) -> np.ndarray:
     """Indices of at most MAX_POINTS evenly spread nodes, ends included."""
     return np.unique(np.linspace(0, len(axis) - 1, min(len(axis), MAX_POINTS)).round().astype(int))
+
+
+def _list(u) -> list:
+    u = np.asarray(u, dtype=float)
+    return np.where(np.isfinite(u), u, 0.0).tolist()
 
 
 def _values(u: np.ndarray, picks: list[np.ndarray]) -> list:
@@ -441,6 +500,70 @@ class AppState:
         except Busy as exc:
             raise RequestError("正在求解另一道题：等它完成，或者先点“取消”", HTTPStatus.CONFLICT) from exc
 
+    # sparse-data assimilation ------------------------------------------------------
+    def assimilate(self, payload: dict) -> dict:
+        """The 稀疏同化 tab: a built-in exam (hidden truth) or the user's problem + CSV, handed to the agent.
+
+        Demo: ``added`` lists sensor positions read afterwards from the hidden truth (the "simulate" button).
+        The truth only scores the answer after the verdict, and is drawn for comparison."""
+        from . import observation
+        from .da_eval import with_sensor
+
+        tol = self._da_tol(payload)
+        try:
+            budget = int(payload.get("budget", 3))
+        except (TypeError, ValueError) as exc:
+            raise RequestError("预算必须是整数") from exc
+        if not 1 <= budget <= 6:
+            raise RequestError("预算是 1 到 6 轮")
+        case, lf_coefficients, options = None, None, {}
+        if payload.get("source", "demo") == "demo":
+            demo = payload.get("demo") or {}
+            try:
+                case = _da_demo(demo)
+                for x in payload.get("added") or []:
+                    x = float(x)
+                    if not 0.0 < x < 1.0:
+                        raise ValueError("补测位置要在 (0, 1) 内")
+                    case.obs = with_sensor(case, case.obs, x)
+            except (TypeError, ValueError) as exc:
+                raise RequestError(f"算例参数不对：{exc}") from exc
+            if len(payload.get("added") or []) > 8:
+                raise RequestError("演示最多补测 8 次")
+            problem, obs, lf_coefficients = case.problem, case.obs, case.lf_coefficients
+        else:
+            try:
+                spec = payload.get("problem")
+                spec = json.loads(spec) if isinstance(spec, str) else spec
+                if not isinstance(spec, dict):
+                    raise ValueError("题目要是 JSON 对象")
+                inner = spec.get("problem", spec)
+                problem = PDEProblem.from_dict(inner)
+                lf_coefficients = (spec.get("lf") or {}).get("coefficients") if "problem" in spec else None
+                options = dict(spec.get("options") or {}) if "problem" in spec else {}
+                text = str(payload.get("csv") or "")
+                if len(text) > 400_000:
+                    raise ValueError("读数太多（CSV 最多 400 KB）")
+                obs = observation.from_csv(text)
+            except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                raise RequestError(f"读不了题目或读数：{exc}") from exc
+        with self.lock:
+            try:
+                report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options)
+            except ValueError as exc:
+                raise RequestError(f"同化失败：{exc}") from exc
+        return da_report_json(report, obs, case)
+
+    @staticmethod
+    def _da_tol(payload: dict) -> float:
+        try:
+            tol = float(payload.get("tol", 0.1))
+        except (TypeError, ValueError) as exc:
+            raise RequestError("精度要求必须是数字") from exc
+        if not 0.001 <= tol <= 1.0:
+            raise RequestError("精度要求（全时空相对 L2）在 0.001 到 1 之间")
+        return tol
+
     # self-directed exploration ----------------------------------------------------
     def explore_info(self) -> dict:
         from .explore import summary
@@ -789,7 +912,7 @@ def make_handler(state: AppState):
             routes = {"/api/solve": state.solve, "/api/ask": state.ask, "/api/settings": state.save_settings,
                       "/api/preview": state.preview, "/api/chat": state.chat,
                       "/api/cloud": state.save_cloud, "/api/cloud/sync": state.sync_cloud,
-                      "/api/explore": state.explore}
+                      "/api/explore": state.explore, "/api/assimilate": state.assimilate}
             route = routes.get(self.path)
             cancel = _CANCEL.fullmatch(self.path)
             if cancel:

@@ -1,0 +1,292 @@
+"""The honest assimilation agent: it decides by itself whether to refine the LF model or to ask for a sensor.
+
+``assimilate_with_agent`` (``PDEAgent.assimilate`` calls it) runs rounds of assimilate-and-judge:
+
+1. start from the LF grid the assimilation memory suggests for this kind of problem (else ``START_LF_N``);
+2. assimilate and judge (``identifiability.assess``); VERIFIED ends it;
+3. otherwise, is the LF model too coarse? The test needs no truth: run the LF model on a twice finer grid and
+   compare (``lf_change``, relative L2 over the space-time field). If the LF model still moves by more than
+   ``LF_REFINE`` x tol, its own discretisation error sits in the prior: refine (double ``lf_n``) and go again;
+4. if the LF model has converged and the answer still is not VERIFIED, refining will not help: the readings
+   lack the information. The agent says so and recommends where the next sensor should go
+   (``active_sensing``). If instead the readings contradict the model (misfit above ``MISFIT_OK``), a sensor
+   will not help either, and it says that.
+
+The rounds are bounded (``budget``, default ``BUDGET``; the LF grid never exceeds the fine grid). The verdict
+keeps its three states: a CANDIDATE answer stays CANDIDATE (it is still the best estimate) and the action
+says what is missing.
+
+Burgers (nonlinear) has no posterior yet, so it is never VERIFIED: the agent runs one window, and when the
+readings are not fitted to the noise (the model is off) it switches to rolling short windows and keeps them
+if they fit better.
+
+What was done is remembered (``AssimilationMemory``, a file of its own, kept apart from the solve experience):
+the LF grid that sufficed, the sparsity, the outcome. Next time the agent starts from that grid. The
+regularisation stays fixed: refitting it from the data was tried in v2.8.0 and made the answers noisier.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+
+from .assimilate import DEFAULTS, AssimilationResult, grid, low_fidelity
+from .identifiability import (
+    MISFIT_OK,
+    STATE_NAMES,
+    TOL,
+    VERIFIED,
+    Posterior,
+    Verdict,
+    assess,
+    posterior,
+)
+from .observation import ObservationSet, relative_l2
+from .problem import PDEProblem
+
+START_LF_N = DEFAULTS["lf_n"]
+BUDGET = 3  # assimilate-and-judge rounds at most
+LF_REFINE = 0.1  # refine the LF grid while doubling it still moves the LF field by more than this x tol
+DONE, REQUEST_SENSOR, MODEL_MISMATCH, OUT_OF_BUDGET, NO_VERDICT = (
+    "done", "request_sensor", "model_mismatch", "out_of_budget", "no_verdict")
+ACTION_NAMES = {DONE: "可信，结束", REQUEST_SENSOR: "信息不足：请按建议补测", MODEL_MISMATCH: "模型和数据对不上：补测也帮不了",
+                OUT_OF_BUDGET: "预算用完，停在这里", NO_VERDICT: "非线性问题暂无后验判定，只给候选答案"}
+
+
+# --- memory ---------------------------------------------------------------------------------------------
+
+
+class AssimilationMemory:
+    """Assimilation episodes in a JSON-lines file of their own (never mixed with the solve experience)."""
+
+    def __init__(self, path: Path | str | None = None, update: bool = True):
+        self.path = Path(path) if path else None
+        self.update = update
+        self.episodes: list[dict] = []
+        if self.path and self.path.exists():
+            for line in self.path.read_text(encoding="utf-8").splitlines():
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(item, dict):
+                    self.episodes.append(item)
+
+    def add(self, episode: dict) -> None:
+        if not self.update:
+            return
+        episode = {"id": uuid.uuid4().hex, "time": datetime.now(timezone.utc).isoformat(timespec="seconds"), **episode}
+        self.episodes.append(episode)
+        if self.path:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(episode, ensure_ascii=False, default=float) + "\n")
+
+    def suggest_lf_n(self, signature: str, sensors: int) -> int | None:
+        """The LF grid that sufficed before on this kind of problem with about as many sensors (the median)."""
+        near = [int(e["lf_n"]) for e in self.episodes
+                if e.get("signature") == signature and isinstance(e.get("lf_n"), int)
+                and abs(int(e.get("sensors", 0)) - sensors) <= max(2, sensors // 2)]
+        return sorted(near)[(len(near) - 1) // 2] if near else None  # the lower median: a grid that was used
+
+    def summary(self) -> dict:
+        states: dict[str, int] = {}
+        for e in self.episodes:
+            states[e.get("state", "?")] = states.get(e.get("state", "?"), 0) + 1
+        return {"episodes": len(self.episodes), "states": states}
+
+
+# --- the report -----------------------------------------------------------------------------------------
+
+
+@dataclass
+class DARound:
+    lf_n: int
+    state: str
+    predicted: float | None
+    loso: float | None
+    misfit: float
+    lf_change: float | None  # relative change of the LF field when its grid is doubled
+    decision: str
+
+    def to_dict(self) -> dict:
+        return {k: getattr(self, k) for k in ("lf_n", "state", "predicted", "loso", "misfit", "lf_change",
+                                               "decision")}
+
+
+@dataclass
+class DAReport:
+    problem: PDEProblem
+    tol: float
+    state: str
+    action: str
+    result: AssimilationResult
+    verdict: Verdict | None = None
+    posterior: Posterior | None = field(default=None, repr=False)  # the verdict's (its std is the band)
+    recommendation: object | None = None
+    rounds: list[DARound] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+    runtime: float = 0.0
+    lf_n: int = START_LF_N
+    memory_hint: int | None = None
+
+    def std(self) -> np.ndarray | None:
+        """Posterior std of every point of the field (levels, nodes), if there is a posterior."""
+        if self.posterior is None:
+            return None
+        return np.sqrt(np.maximum(self.posterior.field_variance(), 0.0))
+
+    def text(self) -> str:
+        lines = [f"判定：{STATE_NAMES.get(self.state, self.state)}；下一步：{ACTION_NAMES[self.action]}"]
+        for k, r in enumerate(self.rounds, start=1):
+            parts = [f"LF 网格 {r.lf_n}", STATE_NAMES.get(r.state, r.state)]
+            if r.predicted is not None:
+                parts.append(f"预测误差 {r.predicted:.3g}")
+            parts.append(f"读数拟合 {r.misfit:.3g}σ")
+            if r.lf_change is not None:
+                parts.append(f"LF 加密一倍的变化 {r.lf_change:.2g}")
+            lines.append(f"  第 {k} 轮：{'，'.join(parts)} → {r.decision}")
+        lines += [f"  · {r}" for r in self.reasons]
+        if self.recommendation is not None:
+            lines.append("  " + self.recommendation.text())
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict:
+        rec = self.recommendation
+        return {"state": self.state, "action": self.action, "tol": self.tol, "lf_n": self.lf_n,
+                "rounds": [r.to_dict() for r in self.rounds], "reasons": self.reasons, "runtime": self.runtime,
+                "memory_hint": self.memory_hint,
+                "verdict": None if self.verdict is None else {
+                    "predicted": self.verdict.evidence.predicted, "loso": self.verdict.evidence.loso,
+                    "misfit": self.verdict.evidence.misfit, "r_star": self.verdict.evidence.r_star,
+                    "r_need": self.verdict.evidence.r_need, "reasons": self.verdict.reasons},
+                "recommendation": None if rec is None else {
+                    "x": rec.x, "predicted_before": rec.predicted_before, "predicted_after": rec.predicted_after}}
+
+
+# --- the loop -------------------------------------------------------------------------------------------
+
+
+def lf_change(problem: PDEProblem, lf_n: int, lf_coefficients: dict | None, options: dict) -> float:
+    """Relative L2 change of the LF field (on the fine grid, all levels) when its grid is doubled."""
+    view = problem.for_solver()
+    x, times = grid(view, options["n"], options["nt"])
+    coarse = low_fidelity(view, times, lf_n, lf_coefficients).on(x)
+    fine = low_fidelity(view, times, 2 * lf_n, lf_coefficients).on(x)
+    return relative_l2(coarse, fine)
+
+
+def _sparsity(obs: ObservationSet) -> dict:
+    xs = obs.sensors()[:, 0]
+    return {"sensors": int(xs.size), "readings": len(obs),
+            "spread": float(np.ptp(xs)) if xs.size > 1 else 0.0}
+
+
+def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float = TOL, budget: int = BUDGET,
+                          lf_coefficients: dict | None = None, options: dict | None = None,
+                          memory: AssimilationMemory | None = None, start_lf_n: int | None = None,
+                          loso: bool = True, emit: Callable[[str, str], None] | None = None) -> DAReport:
+    """Assimilate, judge, and decide: refine the LF model, ask for a sensor, or stop (see the module notes)."""
+    started = time.perf_counter()
+    say = emit or (lambda stage, text: None)
+    view = problem.for_solver()  # never the exact solution
+    if view.kind == "burgers":
+        return _burgers(view, obs, tol, lf_coefficients, options, memory, say, started)
+    opts = {**DEFAULTS, **(options or {})}
+    sparsity = _sparsity(obs)
+    signature = view.signature()
+    hint = memory.suggest_lf_n(signature, sparsity["sensors"]) if memory else None
+    lf_n = int(start_lf_n or hint or opts.get("lf_n") or START_LF_N)
+    lf_n = max(2, min(lf_n, int(opts["n"])))
+    if hint and not start_lf_n:
+        say("memory", f"经验：同类题（{sparsity['sensors']} 个传感器左右）以前用 LF 网格 {hint} 就够了，从它开始")
+    rounds: list[DARound] = []
+    reasons: list[str] = []
+    budget = max(1, int(budget))
+    action = OUT_OF_BUDGET
+    for k in range(budget):
+        say("assimilate", f"第 {k + 1} 轮：LF 网格 {lf_n}，多保真变分同化并判定")
+        result, verdict, judged = assess(view, obs, tol, lf_coefficients, {**opts, "lf_n": lf_n}, loso)
+        ev = verdict.evidence
+        if verdict.state == VERIFIED:
+            rounds.append(DARound(lf_n, verdict.state, ev.predicted, ev.loso, ev.misfit, None, "可信，停"))
+            action = DONE
+            break
+        change = lf_change(view, lf_n, lf_coefficients, opts) if 2 * lf_n <= int(opts["n"]) else None
+        coarse = change is not None and change > LF_REFINE * tol
+        if coarse and k + 1 < budget:
+            rounds.append(DARound(lf_n, verdict.state, ev.predicted, ev.loso, ev.misfit, change,
+                                  f"LF 还没收敛（加密一倍变化 {change:.2g} > {LF_REFINE * tol:.2g}），加密到 {2 * lf_n}"))
+            say("refine", rounds[-1].decision)
+            lf_n *= 2
+            continue
+        if coarse:
+            rounds.append(DARound(lf_n, verdict.state, ev.predicted, ev.loso, ev.misfit, change,
+                                  "LF 还没收敛，但预算用完"))
+            reasons.append(f"用了 {budget} 轮的预算，LF 模型还没收敛；停在这里，不再加密")
+            action = OUT_OF_BUDGET
+            break
+        if ev.misfit > MISFIT_OK:
+            rounds.append(DARound(lf_n, verdict.state, ev.predicted, ev.loso, ev.misfit, change,
+                                  "LF 已收敛，但读数拟合不到噪声水平"))
+            reasons.append(f"LF 网格已经收敛，读数却只拟合到 {ev.misfit:.3g} 倍噪声：方程、系数或边界和数据对不上，"
+                           "加密和补测都解决不了，先核对模型")
+            action = MODEL_MISMATCH
+            break
+        rounds.append(DARound(lf_n, verdict.state, ev.predicted, ev.loso, ev.misfit, change,
+                              "LF 已收敛，缺的是信息：请求补测"))
+        reasons.append("LF 网格已经收敛，再加密也不会让答案可信：传感器给的信息不够")
+        action = REQUEST_SENSOR
+        break
+    report = DAReport(view, tol, verdict.state, action, result, verdict, judged, rounds=rounds, reasons=reasons,
+                      lf_n=lf_n, memory_hint=hint)
+    if action in (REQUEST_SENSOR, OUT_OF_BUDGET) and verdict.state != VERIFIED:
+        from .active_sensing import recommend
+
+        own = posterior(view, obs, result, {**opts, "lf_n": lf_n})
+        report.recommendation = recommend(own, result.u, obs, r_need=verdict.evidence.r_need, report=judged)
+        say("sensor", report.recommendation.text())
+    report.runtime = time.perf_counter() - started
+    if memory is not None:
+        memory.add({"signature": signature, "tol": tol, "lf_n": lf_n, "state": report.state, "action": action,
+                    "rounds": len(rounds), "predicted": verdict.evidence.predicted, "misfit": verdict.evidence.misfit,
+                    "prior_scale": list(result.info.get("prior_scale", (1.0, 1.0))), **sparsity})
+    return report
+
+
+def _burgers(view, obs, tol, lf_coefficients, options, memory, say, started) -> DAReport:
+    from .burgers_da import assimilate_burgers, rolling
+
+    opts = dict(options or {})
+    windows = int(opts.pop("windows", 4))
+    say("assimilate", "Burgers：先用一个窗口（全时段）同化")
+    single = assimilate_burgers(view, obs, lf_coefficients, {**opts, "nt": int(opts.get("nt", 64)) * windows})
+    rounds = [DARound(int(single.info.get("lf_n", START_LF_N)), "candidate", None, None, single.obs_misfit, None,
+                      "单窗口")]
+    result = single
+    reasons = ["非线性问题还没有后验，判定不了可信：给出候选答案"]
+    if single.obs_misfit > MISFIT_OK:
+        say("refine", f"单窗口只拟合到 {single.obs_misfit:.3g} 倍噪声：模型可能不准，改用 {windows} 段滚动窗口")
+        roll = rolling(view, obs, windows, lf_coefficients, opts)
+        keep = roll.obs_misfit < single.obs_misfit
+        rounds.append(DARound(rounds[0].lf_n, "candidate", None, None, roll.obs_misfit, None,
+                              f"滚动 {windows} 段" + ("，拟合更好，采用" if keep else "，没有更好，仍用单窗口")))
+        if keep:
+            result = roll
+            reasons.append(f"单窗口读数拟合 {single.obs_misfit:.3g}σ，滚动窗口 {roll.obs_misfit:.3g}σ："
+                           "模型有误差，短窗口让它每段重新对齐读数")
+    report = DAReport(view, tol, "candidate", NO_VERDICT, result, rounds=rounds, reasons=reasons,
+                      lf_n=rounds[0].lf_n, runtime=time.perf_counter() - started)
+    if memory is not None:
+        memory.add({"signature": view.signature(), "tol": tol, "lf_n": report.lf_n, "state": report.state,
+                    "action": NO_VERDICT, "rounds": len(rounds), "method": result.method,
+                    "misfit": result.obs_misfit, **_sparsity(obs)})
+    return report
+

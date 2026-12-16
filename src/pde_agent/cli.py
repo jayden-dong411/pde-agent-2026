@@ -156,17 +156,20 @@ def cmd_assimilate(args) -> int:
 
     case = None
     if args.demo:
-        from .da_exam import heat_case
+        from .da_exam import burgers_case, heat_case
 
-        case = heat_case(seed=args.seed, sensors=args.sensors, kind=args.layout)
+        if args.equation == "burgers":
+            case = burgers_case(seed=args.seed, sensors=args.sensors, kind=args.layout, model_error=args.model_error)
+        else:
+            case = heat_case(seed=args.seed, sensors=args.sensors, kind=args.layout)
         folder = Path(args.demo)
         folder.mkdir(parents=True, exist_ok=True)
         spec = {"problem": case.problem.to_dict(), "lf": {"coefficients": case.lf_coefficients}}
         (folder / "problem.json").write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
         (folder / "sensors.csv").write_text(case.obs.to_csv(), encoding="utf-8")
         args.problem, args.obs = str(folder / "problem.json"), str(folder / "sensors.csv")
-        print(f"演示题写到了 {folder}/problem.json 和 sensors.csv（{args.sensors} 个传感器，{args.layout} 布点；"
-              "真值不写入文件，只用来在最后打分）")
+        print(f"演示题（{'黏性 Burgers' if args.equation == 'burgers' else '热方程'}）写到了 {folder}/problem.json 和 "
+              f"sensors.csv（{args.sensors} 个传感器，{args.layout} 布点；真值不写入文件，只用来在最后打分）")
     if not args.problem or not args.obs:
         print("需要题目文件和传感器文件：pde-agent assimilate problem.json --obs sensors.csv（或用 --demo 目录 生成一组）",
               file=sys.stderr)
@@ -183,6 +186,8 @@ def cmd_assimilate(args) -> int:
     except (OSError, TypeError, ValueError, KeyError) as exc:
         print(f"读不了输入：{exc}", file=sys.stderr)
         return 1
+    if problem.kind == "burgers":
+        return _assimilate_burgers(args, case, problem, obs, lf_spec, options)
     methods = list(ASSIMILATORS) if args.compare else [args.method]
     sensors = obs.sensors()[:, 0]
     print(f"{len(obs)} 个读数，{sensors.size} 个传感器，位置 " + ", ".join(f"{v:.3g}" for v in sensors))
@@ -223,6 +228,102 @@ def cmd_assimilate(args) -> int:
         print(f"{METHOD_NAMES[main.method]}的结果写到了 {args.out}（x、t、u[时间, 位置]、lf）")
     if args.json:
         Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 0
+
+
+def _assimilate_burgers(args, case, problem, obs, lf_spec, options) -> int:
+    """Viscous Burgers: MF-VarDA by Gauss-Newton over one window, and rolling short windows."""
+    import numpy as np
+
+    from .burgers_da import assimilate_burgers, rolling
+    from .observation import relative_l2
+
+    windows = max(1, int(args.windows))
+    sensors = obs.sensors()[:, 0]
+    print(f"{len(obs)} 个读数，{sensors.size} 个传感器，位置 " + ", ".join(f"{v:.3g}" for v in sensors))
+    lf_coefficients = lf_spec.get("coefficients")
+    runs = []
+    try:
+        if args.compare or windows == 1:
+            single = assimilate_burgers(problem, obs, lf_coefficients,
+                                        {**options, "nt": int(options.get("nt", 64)) * windows})
+            runs.append(("单窗口（全时段一次）", single))
+        if windows > 1:
+            runs.append((f"滚动窗口（{windows} 段）", rolling(problem, obs, windows, lf_coefficients, options)))
+    except ValueError as exc:
+        print(f"同化失败：{exc}", file=sys.stderr)
+        return 1
+    header = f"{'方法':<20}{'观测拟合':>10}{'Gauss–Newton 步':>16}{'耗时(秒)':>10}"
+    if case is not None:
+        header += f"{'真值误差(全时空)':>18}{'低保真误差':>12}"
+    print(header)
+    rows = []
+    for name, result in runs:
+        row = {"method": result.method, "obs_misfit": result.obs_misfit, "pde_residual": result.pde_residual,
+               "runtime": result.runtime, "windows": result.info.get("windows"),
+               "gauss_newton_steps": result.info.get("gauss_newton_steps")}
+        line = (f"{name:<18}{_fmt(result.obs_misfit, '.3g'):>12}{result.info.get('gauss_newton_steps', 0):>14}"
+                f"{result.runtime:>14.2f}")
+        if case is not None:
+            truth = case.truth_on(result.x, result.times)
+            row["true_error"] = relative_l2(result.u, truth)
+            row["lf_error"] = relative_l2(result.lf, truth)
+            line += f"{row['true_error']:>16.3g}{row['lf_error']:>16.3g}"
+        print(line)
+        rows.append(row)
+    print("观测拟合：读数残差 ÷ 噪声的均方根（≈1 拟合到噪声水平；单窗明显大于 1 而滚动窗接近 1，说明模型本身有误差，"
+          "该用短窗口）")
+    main = runs[-1][1]
+    if args.out:
+        np.savez(args.out, x=main.x, t=main.times, u=main.u, lf=main.lf)
+        print(f"结果写到了 {args.out}（x、t、u[时间, 位置]、lf）")
+    if args.json:
+        Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 0
+
+
+def cmd_invert(args) -> int:
+    """Find the heat diffusivity alpha from sparse readings, with 95% intervals and an identifiability state."""
+    from . import observation
+    from .inversion import invert_alpha
+    from .problem import PDEProblem
+
+    case = None
+    if args.demo:
+        from .da_exam import heat_case
+
+        t_final = args.t_final if args.t_final else (12.0 if args.steady else 0.5)
+        read_from = args.read_from if args.read_from is not None else (10.0 if args.steady else 0.0)
+        case = heat_case(seed=args.seed, sensors=args.sensors, kind=args.layout, t_final=t_final,
+                         read_from=read_from, alpha_guess=args.guess)
+        folder = Path(args.demo)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "problem.json").write_text(json.dumps(case.problem.to_dict(), ensure_ascii=False, indent=2),
+                                             encoding="utf-8")
+        (folder / "sensors.csv").write_text(case.obs.to_csv(), encoding="utf-8")
+        args.problem, args.obs = str(folder / "problem.json"), str(folder / "sensors.csv")
+        print(f"演示题写到了 {folder}：真 α = {case.alpha:g}（不写入文件），告诉反演的猜测值 α = {args.guess:g}，"
+              f"读数取在 t ∈ ({read_from:g}, {t_final:g}]")
+    if not args.problem or not args.obs:
+        print("需要题目文件和传感器文件：pde-agent invert problem.json --obs sensors.csv（或用 --demo 目录 生成一组）",
+              file=sys.stderr)
+        return 2
+    try:
+        data = json.loads(Path(args.problem).read_text(encoding="utf-8"))
+        problem = PDEProblem.from_dict(data.get("problem", data))
+        obs = observation.load(args.obs, args.noise)
+        result = invert_alpha(problem, obs, search=tuple(args.search) if args.search else None)
+    except (OSError, TypeError, ValueError, KeyError) as exc:
+        print(f"反演失败：{exc}", file=sys.stderr)
+        return 1
+    print(result.text())
+    out = result.to_dict()
+    if case is not None:
+        out["true_alpha"] = case.alpha
+        out["covers_truth"] = result.covers(case.alpha)
+        print(f"  （隐藏真值：α = {case.alpha:g}，{'在' if out['covers_truth'] else '不在'} 95% 似然区间内）")
+    if args.json:
+        Path(args.json).write_text(json.dumps(out, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     return 0
 
 
@@ -342,7 +443,67 @@ def _rate(part: int, whole: int) -> str:
     return f"{part}/{whole}（{100 * part / whole:.0f}%）" if whole else "0/0"
 
 
+def cmd_eval_da_inversion(args) -> int:
+    from .da_eval import run_inversion_eval
+    from .inversion import STATE_NAMES as INV_NAMES
+
+    count = [0]
+
+    def show(kind, row):
+        if kind == "coverage":
+            count[0] += 1
+            if count[0] % 10 == 0 or not row["covers"]:
+                lo, hi = row["interval"]
+                print(f"  真值 {row['truth']} 第 {row['rep'] + 1:>3} 次噪声：α = {row['alpha']:.4g}，区间 [{lo:.4g}, {hi:.4g}]"
+                      + ("" if row["covers"] else "  ← 没盖住"))
+        else:
+            print(f"  近稳态题 {row['seed']}：{INV_NAMES[row['state']]}，瞬态信号 {row['signal']:.2g}σ"
+                  + ("" if row["flagged"] else "  ← 没报出来"))
+
+    print(f"α 反演：每个隐藏真值重复 {args.reps} 次噪声（真 α = 0.05，告诉反演的猜测值 0.1）")
+    report = run_inversion_eval(reps=args.reps, progress=show)
+    s = report["summary"]
+    lo, hi = s["band"]
+    print(f"95% 似然区间覆盖率 {s['coverage']:.0%}（要在 {lo:.0%}–{hi:.0%}）；Fisher 区间 {s['coverage_fisher']:.0%}；"
+          f"估计均值 {s['alpha_mean']:.4g}，标准差 {s['alpha_sd']:.2g}")
+    print(f"近稳态采样被标为不可辨识或弱可辨识：{s['steady_flagged']}/{s['steady']}")
+    if args.json:
+        Path(args.json).write_text(json.dumps({"inversion": report}, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.gate and (not lo <= s["coverage"] <= hi or s["steady_flagged"] < s["steady"]):
+        print("门禁：覆盖率不在范围内或近稳态没被标出", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_eval_da_burgers(args) -> int:
+    from .da_eval import run_burgers_eval
+
+    def show(r):
+        print(f"  种子 {r['seed']}，黏性误差 {r['model_error']:+.0%}：单窗 {r['single']:.3g}（拟合 {r['single_misfit']:.2g}σ），"
+              f"滚动 {r['rolling']:.3g}（拟合 {r['rolling_misfit']:.2g}σ），低保真 {r['lf']:.3g}"
+              + ("" if r["rolling_wins"] else "  ← 单窗更好"))
+
+    print("Burgers：单窗口 vs 滚动窗口（4 段），全时空相对 L2 误差（隐藏 Cole–Hopf 真值）")
+    report = run_burgers_eval(progress=show)
+    me, pf = report["summary"]["model_error"], report["summary"]["perfect"]
+    print(f"模型有误差：滚动窗赢 {me['rolling_wins']}/{me['cases']}，中位误差 单窗 {me['single_median']:.3g} → "
+          f"滚动 {me['rolling_median']:.3g}（低保真 {me['lf_median']:.3g}）")
+    if pf:
+        print(f"模型完全正确：滚动窗赢 {pf['rolling_wins']}/{pf['cases']}，中位误差 单窗 {pf['single_median']:.3g}，"
+              f"滚动 {pf['rolling_median']:.3g}（这时单窗用上了全部读数来定初值，通常更好）")
+    if args.json:
+        Path(args.json).write_text(json.dumps({"burgers": report}, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.gate and not me["rolling_median"] < me["single_median"]:
+        print("门禁：模型有误差时滚动窗口没有降低误差", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_eval_da(args) -> int:
+    if getattr(args, "inversion", False):
+        return cmd_eval_da_inversion(args)
+    if getattr(args, "burgers", False):
+        return cmd_eval_da_burgers(args)
     from .da_eval import run_da_eval
     from .identifiability import STATE_NAMES
 
@@ -627,7 +788,27 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tol", type=float, default=0.1, help="可信判定的精度要求：全时空相对 L2 误差（默认 0.1）")
     p.add_argument("--add", type=int, default=0,
                    help="演示题：判定不可信时，按建议补测几次（从隐藏真值读数），看能否翻成可信")
+    p.add_argument("--equation", choices=["heat", "burgers"], default="heat", help="演示题的方程（默认热方程）")
+    p.add_argument("--windows", type=int, default=4, help="Burgers：滚动窗口段数（1 = 单窗口；默认 4）")
+    p.add_argument("--model-error", type=float, default=0.0,
+                   help="Burgers 演示题：告诉同化器的黏性相对真值的误差（如 0.3），模拟模型不准")
     p.set_defaults(func=cmd_assimilate)
+
+    p = sub.add_parser("invert", help="从稀疏读数反演热扩散系数 α，给 95% 区间，并判断能不能辨识")
+    p.add_argument("problem", nargs="?", help="题目 JSON（coefficients.alpha 是猜测值，initial 是背景初值）")
+    p.add_argument("--obs", help="传感器读数：CSV（表头 x,t,value[,sigma]）或 JSON")
+    p.add_argument("--noise", type=float, help="读数的噪声标准差（文件里没有 sigma 列时用）")
+    p.add_argument("--search", type=float, nargs=2, metavar=("LO", "HI"), help="α 的搜索范围（默认猜测值的 1/10 到 10 倍）")
+    p.add_argument("--json", help="把结果写到这个 JSON 文件")
+    p.add_argument("--demo", help="先在这个目录生成一组演示题（真 α = 0.05 隐藏），再反演")
+    p.add_argument("--guess", type=float, default=0.1, help="演示题告诉反演的 α 猜测值（默认 0.1）")
+    p.add_argument("--steady", action="store_true", help="演示题只在近稳态时段取读数（t ∈ (10, 12]），看 α 不可辨识的报告")
+    p.add_argument("--t-final", type=float, help="演示题的终止时刻")
+    p.add_argument("--read-from", type=float, help="演示题读数从这个时刻之后开始")
+    p.add_argument("--layout", choices=["uniform", "random", "eccentric", "occluded"], default="uniform")
+    p.add_argument("--sensors", type=int, default=6)
+    p.add_argument("--seed", type=int, default=0)
+    p.set_defaults(func=cmd_invert)
 
     p = sub.add_parser("ask", help="用自然语言描述问题（需要大模型）")
     p.add_argument("text")
@@ -657,6 +838,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seed", type=int, help="按这个随机种子打乱测试题顺序（只影响“在线”组的结果）")
     p.add_argument("--gate", action="store_true", help="出现假成功时返回非零退出码（给 CI 用）")
     p.add_argument("--da", action="store_true", help="改跑稀疏数据同化评测：可信判定的假可信率、欠观测拒答、补测建议")
+    p.add_argument("--inversion", action="store_true", help="和 --da 一起：α 反演的 95%% 区间覆盖率、近稳态报告")
+    p.add_argument("--burgers", action="store_true", help="和 --da 一起：Burgers 单窗口 vs 滚动窗口")
+    p.add_argument("--reps", type=int, default=100, help="--inversion 每个真值重复多少次噪声（默认 100）")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")
     p.set_defaults(func=cmd_eval)
 

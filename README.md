@@ -331,6 +331,25 @@ pde-agent assimilate --demo d --layout eccentric --seed 1 --add 1   # 偏心布�
 pde-agent eval --da --gate                                          # 同化评测：假可信率、欠观测拒答、补测建议
 ```
 
+参数反演、Burgers 和滚动窗口（v2.9.0）：
+
+```bash
+pde-agent invert --demo inv                    # 从稀疏读数反演热扩散系数 α：估计值、95% 似然区间、Fisher 区间
+pde-agent invert --demo inv --steady           # 只在近稳态时段取读数：报告“近稳态采样，α 不可辨识”
+pde-agent assimilate --demo b --equation burgers --model-error 0.3 --compare   # Burgers：单窗口 vs 滚动 4 段
+pde-agent eval --da --inversion                # 100 次噪声重复下 α 区间的覆盖率
+pde-agent eval --da --burgers --gate           # 模型有误差时，滚动窗口要比单窗口误差低
+```
+
+```python
+from pde_agent.inversion import invert_alpha
+from pde_agent.burgers_da import assimilate_burgers, rolling
+
+inv = invert_alpha(problem, obs)       # problem.coefficients["alpha"] 只是猜测值
+inv.alpha, inv.interval, inv.state     # 估计、95% 区间、identified / weak / unidentifiable
+result = rolling(burgers_problem, obs, windows=4, lf_coefficients={"nu": 0.06})
+```
+
 接上大模型：
 
 ```python
@@ -367,6 +386,14 @@ src/pde_agent/
   settings.py     网页里保存的大模型选择、API key 和经验中心
   hub.py          经验中心服务（多人共享经验）
   cloud.py        和经验中心同步
+  observation.py  稀疏传感器读数、观测算子、按传感器切分
+  assimilate.py   热方程的多保真同化（低保真、插值、Gappy POD、多保真变分同化）
+  identifiability.py  同化结果的三态判定（后验、奇异值谱、留一传感器）
+  active_sensing.py   下一个传感器放哪
+  inversion.py    从稀疏读数反演热扩散系数 α，似然区间和 Fisher 区间
+  burgers_da.py   黏性 Burgers 的多保真变分同化（Gauss–Newton）和滚动窗口
+  da_exam.py      同化考题：隐藏真值（热方程精确级数、Burgers 的 Cole–Hopf 精确解）
+  da_eval.py      同化评测：假可信、补测建议、α 覆盖率、滚动窗口
   templates/      技能模块示例（反应扩散方程）、网页
 ```
 
@@ -521,6 +548,7 @@ v1.0.0 修复了通读 v0.13.0 代码时发现的错误。完整说明（包括�
 - [x] v2.6.0：同化底座：`save_times` 快照、`dt_max` 时间步上限、数组初值；零初速 Burgers 不再一步跨满
 - [x] v2.7.0：稀疏观测与一维热方程同化：观测算子、按传感器切分、LF 子空间 Gappy POD 和多保真变分同化，`pde-agent assimilate`
 - [x] v2.8.0：可辨识性三态判定（后验方差、奇异值谱、留一传感器、拟合）、主动布点、`pde-agent eval --da` 门禁
+- [x] v2.9.0：从稀疏读数反演 α（似然区间、Fisher 区间、近稳态报不可辨识），Burgers 的 Gauss–Newton 同化，滚动短窗口
 
 后面的版本以“无高保真全场真值的多保真稀疏数据同化”为主线，见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 

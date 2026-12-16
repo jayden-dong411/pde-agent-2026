@@ -8,13 +8,28 @@
 
 ## 核心问题：无高保真全场真值的多保真稀疏数据同化
 
-### 问题来源：真实科学计算的三重矛盾
+### 问题来源：现实工程矛盾 × 2025–2026 前沿范式缺口
+
+**1. 现实工程的三重矛盾**
 
 在流体力学、热传导、气象海洋和工业数字孪生中，想要获得完整、高精度的时空物理场 `u(x, t)`，长期面临三道无法同时满足的现实约束：
 
 1. **高保真仿真（HF / DNS）算不起**：超细网格或直接数值模拟耗时极长，无法在线实时运行，更难以在离线阶段采集海量全场真值去训练黑盒深度学习模型。
 2. **低保真仿真（LF）算不准**：粗网格、低阶格式或偏差参数模型可以在秒级给出完整时空先验 `u_LF`，但会抹平细尺度结构，在非线性或混沌系统中还会出现激波速度偏离与相位漂移。
 3. **真实传感器（Sparse HF）测不全**：物理探头只能布置极少数稀疏点位且带有测量噪声，存在大面积空间盲区，而且常常只能测量温度、浮力等廉价标量，测不到完整速度场。
+
+**2. 学术前沿脉络与现有范式对比（2025–2026）**
+
+近两年科学机器学习（SciML）在稀疏场重构上进展迅速，但主流范式仍普遍存在两个硬伤——要么**训练期必须依赖昂贵的离线 HF 全场真值库**，要么**欠观测时仍盲目生成“高颜值假图”而不拒答**：
+
+| 范式类别 | 代表工作 | 是否需要离线 HF 全场真值 | 欠观测时能否诚实拒答 | 留下的核心缺口 |
+| --- | --- | --- | --- | --- |
+| **纯插值 / 压缩感知** | RBF / 样条 / Voronoi | 否 | 否 | 盲区无物理先验，跨变量（如只测温度推速度）失效 |
+| **经典降阶重构** | POD / Gappy POD / Q-DEIM | **是**（需离线 HF 快照提基） | 可结合奇异值扩展 | 依赖昂贵 HF 快照库，工况偏移时迅速退化 |
+| **全监督生成式重构** | DiffusionPDE、PhySense（NeurIPS 2025 Oral）、[PerFlow](https://www.ijcai.org/proceedings/2026/630)（IJCAI 2026）、[POD-FM](https://doi.org/10.1063/5.0313422)（Physics of Fluids 2026） | **是**（需大量 HF 全场数据训练） | 多数不拒答 | “已有海量 HF 真值为何还要稀疏重构”的现实成本质疑 |
+| **无 HF 全场真值的多保真稀疏同化** | [PICSB](https://arxiv.org/html/2603.22319v1)（NeurIPS 2026）+ [Identifiability before Optimization](https://openreview.net/forum?id=du0X1iX2Og)（ICLR 2027 在审）+ **`pde-agent`** | **否**（独立 LF 粗解 + 稀疏 HF 读数 + PDE） | **是（可辨识性先于优化，0 假可信）** | PICSB 论文中用 HF 下采样插值冒充 LF（伪多保真）；`pde-agent` 坚持 **LF 独立数值求解**，并补全三态拒答与主动补测闭环 |
+
+这正是 `pde-agent` 当前主线的问题来源：借鉴 PICSB 的无 HF 全场真值多保真设定、PerFlow 的无散度物理结构约束、POD-FM 的列归一化正则 Gappy POD 基线，以及 *Identifiability before Optimization* 的“先判可辨识、再谈优化”思想，把我们既有的确定性 PDE 求解器与盲测零假成功验证体系，推进到真实稀疏数据同化场景（1D 热/Burgers → 2D Kolmogorov 湍流 → 第三方公开 DNS `The Well / rayleigh_benard`）。
 
 ### 问题设定与铁律
 
@@ -49,7 +64,7 @@ pde-agent assimilate --demo k --equation kolmogorov --sensors 256 --compare # 2D
 pde-agent eval --da --agent --gate && pde-agent eval --da --kolmogorov --gate
 ```
 
-完整的问题定义、数学公式、架构设计与实验方案见 [docs/MULTI_FIDELITY_DA_PLAN.md](docs/MULTI_FIDELITY_DA_PLAN.md)，分版本节奏与验收标准见 [docs/ROADMAP.md](docs/ROADMAP.md)。问题设定与对照思路参考了四篇前沿工作：[PICSB](https://arxiv.org/html/2603.22319v1)（NeurIPS 2026）、[PerFlow](https://www.ijcai.org/proceedings/2026/630)（IJCAI 2026）、[POD-FM](https://doi.org/10.1063/5.0313422)（Physics of Fluids 2026）与 [Identifiability before Optimization](https://openreview.net/forum?id=du0X1iX2Og)（ICLR 2027 在审），同时坚持 LF 独立数值求解、杜绝以 HF 下采样冒充 LF。
+完整的问题定义、数学公式、架构设计与实验方案见 [docs/MULTI_FIDELITY_DA_PLAN.md](docs/MULTI_FIDELITY_DA_PLAN.md)，分版本节奏与验收标准见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ## 现在会解什么
 

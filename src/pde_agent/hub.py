@@ -129,6 +129,7 @@ class Hub:
         return {"accepted": accepted, "duplicates": duplicates, "rejected": rejected}
 
     def download(self, after: int = 0, limit: int = PAGE) -> dict:
+        after = min(max(0, int(after)), 2**63 - 1)  # past SQLite's integer range: nothing is after it (v3.1.1)
         with self.lock:
             rows = self.db.execute(
                 "SELECT seq, member, body FROM episodes WHERE seq > ? ORDER BY seq LIMIT ?",

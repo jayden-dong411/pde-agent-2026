@@ -215,6 +215,8 @@ def save_times(options: dict | None, t_final: float) -> list[float]:
         v = min(max(v, 0.0), t_final)
         if t_final - v <= eps:
             v = t_final
+        elif v <= eps:
+            v = 0.0  # within rounding of the start, as of the end (v3.1.1: 1e-15 made a sliver of a first step)
         if out and v - out[-1] <= eps:
             continue
         out.append(v)

@@ -30,7 +30,7 @@ SUFFICIENT = (("uniform", 6), ("random", 8), ("occluded", 6))
 UNDER = (("eccentric", 6), ("eccentric", 4), ("uniform", 2))
 SEEDS = range(4)
 RANDOM_DRAWS = 8
-NEW_SENSOR_SEED = 7  # the same noise for the recommended and the random sensors
+NEW_SENSOR_SEED = 7  # the same noise for the recommended and the random sensors (added to the same readings)
 
 
 @dataclass
@@ -50,13 +50,20 @@ class DACaseResult:
     runtime: float = 0.0
 
 
-def with_sensor(case, obs: ObservationSet, x: float) -> ObservationSet:
+def with_sensor(case, obs: ObservationSet, x: float, added: int = 0) -> ObservationSet:
     """The readings plus one more sensor at x (read from the hidden truth at the same times, same noise level)."""
     times = np.unique(obs.times)
-    new = sample(case.truth, [x], times, float(np.max(obs.sigma())), seed=NEW_SENSOR_SEED)
+    # ``added``: how many sensors were added before this one. Candidates for the same next sensor share its
+    # noise (a fair comparison), while a second and third added sensor get noise of their own (v3.1.1: every
+    # added sensor used to repeat the first one's noise exactly)
+    new = sample(case.truth, [x], times, float(np.max(obs.sigma())), seed=_new_sensor_seed(added))
     return ObservationSet(np.vstack([obs.coords, new.coords]), np.concatenate([obs.values, new.values]),
                           np.concatenate([obs.times, new.times]),
                           obs.noise_std if np.ndim(obs.noise_std) == 0 else np.concatenate([obs.sigma(), new.sigma()]))
+
+
+def _new_sensor_seed(added: int) -> int:
+    return NEW_SENSOR_SEED + 104_729 * int(added)  # the first added sensor keeps the seed of earlier versions
 
 
 def run_case(kind: str, sensors: int, seed: int, group: str, tol: float = TOL) -> DACaseResult:
@@ -94,10 +101,10 @@ def run_da_eval(tol: float = TOL, seeds=SEEDS, progress=None) -> dict:
                 rows.append(row)
                 if progress:
                     progress(row)
-    return {"tol": tol, "cases": [asdict(r) for r in rows], "summary": summarize(rows)}
+    return {"tol": tol, "cases": [asdict(r) for r in rows], "summary": summarize(rows, tol)}
 
 
-def summarize(rows: list[DACaseResult]) -> dict:
+def summarize(rows: list[DACaseResult], tol: float = TOL) -> dict:
     verified = [r for r in rows if r.state == VERIFIED]
     under = [r for r in rows if r.group == "under"]
     enough = [r for r in rows if r.group == "sufficient"]
@@ -113,7 +120,7 @@ def summarize(rows: list[DACaseResult]) -> dict:
         "sensor_asked": len(asked),
         "sensor_beats_random": sum(bool(r.beats_random) for r in asked),
         "flipped_to_verified": sum(r.state_after == VERIFIED for r in asked),
-        "flipped_false": sum(r.state_after == VERIFIED and r.error_after > 0 and r.error_after > TOL for r in asked),
+        "flipped_false": sum(r.state_after == VERIFIED and r.error_after > 0 and r.error_after > tol for r in asked),
     }
 
 
@@ -262,7 +269,7 @@ def run_agent_eval(tol: float = TOL, seeds=SEEDS, budget: int | None = None, sta
     return {"tol": tol, "cases": rows, "summary": summary}
 
 
-def with_sensor_2d(case, obs: ObservationSet, x: float, y: float) -> ObservationSet:
+def with_sensor_2d(case, obs: ObservationSet, x: float, y: float, added: int = 0) -> ObservationSet:
     """2-D: the readings plus one more vorticity sensor at (x, y), read from the hidden truth at the same times."""
     from .kolmogorov_da import operator
 
@@ -270,7 +277,7 @@ def with_sensor_2d(case, obs: ObservationSet, x: float, y: float) -> Observation
     row = operator(case.frames.shape[-1], np.array([[x, y]]))
     clean = np.array([float((row @ f.ravel())[0]) for f in case.truth_at(times)])
     sigma = float(np.max(obs.sigma()))
-    values = clean + np.random.default_rng(NEW_SENSOR_SEED + 7919).normal(0.0, sigma, clean.size)
+    values = clean + np.random.default_rng(_new_sensor_seed(added) + 7919).normal(0.0, sigma, clean.size)
     return ObservationSet(np.vstack([obs.coords, np.tile([x, y], (times.size, 1))]), np.concatenate([obs.values, values]),
                           np.concatenate([obs.times, times]),
                           obs.noise_std if np.ndim(obs.noise_std) == 0 else np.concatenate([obs.sigma(), np.full(times.size, sigma)]))

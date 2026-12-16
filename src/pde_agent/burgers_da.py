@@ -24,6 +24,7 @@ rides on the initial data; short windows keep the start close and the problem ne
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 
@@ -62,6 +63,8 @@ def _check(problem: PDEProblem, obs: ObservationSet) -> PDEProblem:
         raise ValueError("Burgers assimilation takes 1-D viscous Burgers problems with Dirichlet boundaries")
     if "nu" not in view.coefficients:
         raise ValueError("the viscosity nu must be given (coefficients['nu'])")
+    if not view.coefficients["nu"] >= 0:  # v3.1.1
+        raise ValueError("the viscosity nu must not be negative")
     if obs.dim != 1 or obs.times is None:
         raise ValueError("readings need x and t")
     check_inside(obs, view.domain, view.t_final)
@@ -282,6 +285,7 @@ def rolling(problem: PDEProblem, obs: ObservationSet, windows: int = 4, lf_coeff
     lf_nu = float((lf_coefficients or {}).get("nu", view.coefficients["nu"]))
     background0 = np.asarray(view.fn("initial")(x, 0.0, 0.0), dtype=float) * np.ones_like(x)
     rows, lf_rows, all_times, per_window = [], [], [], []
+    pieces = []
     for w in range(windows):
         t0, t1 = edges[w], edges[w + 1]
         times = np.linspace(t0, t1, int(opts["nt"]) + 1)
@@ -292,6 +296,10 @@ def rolling(problem: PDEProblem, obs: ObservationSet, windows: int = 4, lf_coeff
         data["initial"], data["initial_x"] = list(background0), list(x)
         win_view = PDEProblem.from_dict(data)
         win = _assimilate_window(win_view, part, x, times, background0, lf_nu, opts)
+        # the window's own fit, judged on its own trajectory (v3.1.1): its start is an analysis that may jump
+        # from the previous window's end, so the joined field below carries one jump per window boundary, which
+        # is no residual of the equation and no misfit of the readings
+        pieces.append((part, times, win.u))
         keep = slice(0 if w == 0 else 1, None)
         rows.append(win.u[keep])
         lf_rows.append(win.lf[keep])
@@ -303,4 +311,18 @@ def rolling(problem: PDEProblem, obs: ObservationSet, windows: int = 4, lf_coeff
     info = {"windows": windows, "per_window": per_window, "scale": scale, "lf_n": int(opts["lf_n"]),
             "lf_coefficients": {"nu": lf_nu}, "n": int(opts["n"]), "nt": int(opts["nt"]) * windows,
             "gauss_newton_steps": sum(w["gauss_newton_steps"] for w in per_window)}
-    return _finish(view, obs, "burgers_rolling", x, times, u, lf, info, start, opts)
+    result = _finish(view, obs, "burgers_rolling", x, times, u, lf, info, start, opts)
+    sq_res = sq_fit = 0.0
+    n_res = n_fit = 0
+    for part, wtimes, wu in pieces:
+        r, _ = _Fit(view, None, x, wtimes, wu[0], wu, scale, opts).residual(wu, jacobian=False)
+        sq_res, n_res = sq_res + float(np.sum(r**2)), n_res + r.size
+        if part is not None:
+            sigma = sigma_readings(part, scale, opts)
+            sq_fit += float(np.sum(((operator(x, part, wtimes) @ wu.reshape(-1)) - part.values) ** 2 / sigma**2))
+            n_fit += len(part)
+    if n_fit:
+        result.obs_misfit = math.sqrt(sq_fit / n_fit)
+    if n_res:
+        result.pde_residual = math.sqrt(sq_res / n_res) / scale
+    return result

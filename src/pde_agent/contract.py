@@ -108,7 +108,16 @@ def boundary_check(equation, problem, result: SolveResult, tol: float) -> Check 
         for axis in range(u.ndim):
             worst = max(worst, float(np.max(np.abs(np.take(u, 0, axis=axis) - np.take(u, -1, axis=axis)))))
         value = worst / scale
-        return Check("periodic", value, limit, value <= limit, "两端的值应相同")
+        detail = "两端的值应相同"
+        # a method that copies one end onto the other (the PINN does) hides the mismatch on its output grid;
+        # when it reports its own, judge by that too (v3.1.1)
+        own = (result.info or {}).get("diagnostics", {}).get("periodic_error")
+        if own is not None and not math.isfinite(float(own)):
+            value, detail = math.inf, "方法自身的周期偏差不是有限数"
+        elif own is not None and float(own) / scale > value:
+            value = float(own) / scale
+            detail = f"方法自身两端的最大偏差 {float(own):.3g}（输出网格上的末端值是直接复制的）"
+        return Check("periodic", value, limit, value <= limit, detail)
     strong = _strong_dirichlet(equation, problem)
     if strong is None:
         return Check.inconclusive("boundary", "算子没法读，不知道哪些边界要满足 Dirichlet 条件", required=False)

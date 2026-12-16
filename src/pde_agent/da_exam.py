@@ -68,7 +68,9 @@ def heat_case(seed: int = 0, sensors: int = 6, kind: str = "uniform", alpha: flo
     problem = PDEProblem(kind="heat", domain=[(0.0, 1.0)], t_final=t_final, coefficients={"alpha": told},
                          boundary_value=f"{g0!r} + ({g1 - g0!r})*x", initial=f"{g0!r} + ({g1 - g0!r})*x + {terms}",
                          name=f"heat-da-{kind}-{sensors}-{seed}")
-    case = HeatCase(problem.name, problem, None, {"alpha": alpha * (1 + bias)}, amps, alpha, (g0, g1), kind)
+    # the LF model is biased from what the assimilator is told, not from the hidden truth (the same when no
+    # ``alpha_guess`` is given; v3.1.1)
+    case = HeatCase(problem.name, problem, None, {"alpha": told * (1 + bias)}, amps, alpha, (g0, g1), kind)
     times = read_from + (t_final - read_from) * (np.arange(readings) + 1) / readings
     grid = np.linspace(0.0, 1.0, 257)
     top = float(np.max(np.abs(case.truth_on(grid, np.array([0.0, t_final])))))
@@ -270,8 +272,13 @@ def kolmogorov_case(seed: int = 0, sensors: int = 144, kind: str = "uniform", Re
 
     w0 = kolmogorov_state(seed, Re, drag, kf)
     g = Grid(128, 1.0 / Re, drag, kf)
-    count = int(round(t_final / every))
+    # reading times every ``every`` up to t_final, and t_final itself: never past it (v3.1.1: t_final = 0.55
+    # with every = 0.2 put a reading at 0.6, outside the problem)
+    count = int(math.floor(t_final / every + 1e-9))
     times = np.round(every * np.arange(count + 1), 12)
+    times = times[times <= t_final * (1 + 1e-12)]
+    if t_final - times[-1] > 1e-9 * max(1.0, t_final):
+        times = np.append(times, t_final)
     frames = g.run(w0, times)
     rng = np.random.default_rng(seed + 1000)
     coef = sfft.rfft2(w0) / 128**2

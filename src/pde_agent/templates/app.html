@@ -1793,7 +1793,7 @@ function setupCloud() {
 }
 
 // --- 稀疏同化 ---------------------------------------------------------------------------------------------
-const da = { source: "demo", added: [], data: null, frame: 0 };
+const da = { source: "demo", added: [], data: null, frame: 0, running: false };
 const DA_STATES = { verified: ["可信", "ok"], candidate: ["候选", "warn"], unverified: ["拒答", "bad"] };
 
 function daSource(next) {
@@ -1930,7 +1930,7 @@ function da2Show(r) {
     const parts = [el("span", {}, `建议下一个传感器放在 (x, y) = (${fmt(rec.x)}, ${fmt(rec.y)})：${v.recommend_why || ""}`)];
     if (r.demo) {
       const b = el("button", { type: "button", class: "plain-btn" }, "在这里模拟补测并重算");
-      b.addEventListener("click", () => { da.added.push([rec.x, rec.y]); daRun(); });
+      b.addEventListener("click", () => { if (da.running) return; da.added.push([rec.x, rec.y]); daRun(true); });
       parts.push(b);
     }
     if (da.added.length) parts.push(el("span", { class: "hint" }, `已模拟补测 ${da.added.length} 次`));
@@ -1985,7 +1985,7 @@ function daShow(r) {
     const parts = [el("span", {}, `建议下一个传感器放在 x = ${fmt(rec.x)}：预测误差 ${fmt(rec.predicted_before)} → ${fmt(rec.predicted_after)}`)];
     if (r.demo) {
       const b = el("button", { type: "button", class: "plain-btn" }, "在这里模拟补测并重算");
-      b.addEventListener("click", () => { da.added.push(rec.x); daRun(); });
+      b.addEventListener("click", () => { if (da.running) return; da.added.push(rec.x); daRun(true); });
       parts.push(b);
     } else parts.push(el("span", { class: "hint" }, "去这个位置测一组读数，加进 CSV 再算一次"));
     if (da.added.length) parts.push(el("span", { class: "hint" }, `已模拟补测 ${da.added.length} 次`));
@@ -1999,7 +1999,9 @@ function daShow(r) {
   daDraw();
 }
 
-async function daRun() {
+async function daRun(added = false) {
+  if (da.running) { if (added) da.added.pop(); return; }  // one run at a time: a second click waits for the first
+  da.running = true;
   const body = { source: da.source, tol: $("da-tol").value, budget: Number($("da-budget").value) };
   if (da.source === "demo") {
     body.demo = { equation: $("da-eq").value, layout: $("da-layout").value, sensors: Number($("da-sensors").value),
@@ -2007,13 +2009,18 @@ async function daRun() {
     body.added = da.added;
   } else { body.problem = $("da-problem").value; body.csv = $("da-csv").value; }
   $("da-go").disabled = true;
+  $("da-rec").querySelectorAll("button").forEach((b) => { b.disabled = true; });
   $("da-error").classList.add("hidden");
   $("da-status").textContent = $("da-eq").value === "kolmogorov" && da.source === "demo"
     ? "agent 正在同化、判定（2D：生成 128² 真值约 10 秒，两个窗口的 4D-Var 加三次留出重拟合，一到两分钟）……" : "agent 正在同化、判定……";
   $("da-status").classList.remove("hidden");
   try { daShow(await api("/api/assimilate", body)); }
-  catch (e) { $("da-error").textContent = e.message; $("da-error").classList.remove("hidden"); }
-  finally { $("da-go").disabled = false; $("da-status").classList.add("hidden"); }
+  catch (e) {
+    if (added) da.added.pop();  // the simulated sensor was not read: do not keep it for the next run
+    $("da-error").textContent = e.message; $("da-error").classList.remove("hidden");
+    $("da-rec").querySelectorAll("button").forEach((b) => { b.disabled = false; });
+  }
+  finally { da.running = false; $("da-go").disabled = false; $("da-status").classList.add("hidden"); }
 }
 
 function setupAssim() {
@@ -2029,7 +2036,7 @@ function setupAssim() {
     daReset();
   });
   for (const id of ["da-layout", "da-sensors", "da-seed", "da-me"]) $(id).addEventListener("change", daReset);
-  $("da-go").addEventListener("click", () => { if (da.source === "demo") daReset(); daRun(); });
+  $("da-go").addEventListener("click", () => { if (da.running) return; if (da.source === "demo") daReset(); daRun(); });
   $("da-frame").addEventListener("input", () => { da.frame = Number($("da-frame").value); daDraw(); });
   let resizing;
   window.addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(daDraw, 150); });
@@ -2078,7 +2085,8 @@ async function init() {
   $("explore-cancel").addEventListener("click", async () => {
     if (!exploreJob) return;
     $("explore-cancel").disabled = true;
-    try { await api(`/api/jobs/${exploreJob}/cancel`, {}); } catch (e) { showError(e.message); }
+    try { await api(`/api/jobs/${exploreJob}/cancel`, {}); }
+    catch (e) { $("explore-error").textContent = e.message; $("explore-error").classList.remove("hidden"); }
     $("explore-cancel").disabled = false;
   });
   try {  // a solve still running from before a reload: follow it

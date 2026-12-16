@@ -197,31 +197,40 @@ def decode_array(data: Any) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.float64).reshape(shape).copy()
 
 
-def _plain(value: Any, depth: int = 0) -> Any:
-    """JSON-safe copy of a result's ``info`` (numbers, strings, short lists, dicts); the rest is dropped."""
+def _plain(value: Any, depth: int = 0, limit: int = 200) -> Any:
+    """JSON-safe copy of a result's ``info`` (numbers, strings, short lists, dicts); the rest is dropped.
+
+    A numpy array counts as a list (v3.1.1: ``save_times=np.linspace(...)`` used to vanish on the way to the
+    child). ``limit``: the longest list kept."""
     if depth > 3:
         return None
+    if isinstance(value, np.ndarray):
+        value = value.tolist() if value.size <= limit else value
     if isinstance(value, (bool, str)) or value is None:
         return value if not isinstance(value, str) else value[:2000]
     if isinstance(value, (int, float, np.integer, np.floating)):
         value = float(value) if not isinstance(value, (bool, int, np.integer)) else int(value)
         return value if not isinstance(value, float) or math.isfinite(value) else None
     if isinstance(value, dict):
-        return {str(k)[:100]: _plain(v, depth + 1) for k, v in list(value.items())[:50]}
-    if isinstance(value, (list, tuple)) and len(value) <= 200:
-        return [_plain(v, depth + 1) for v in value]
+        return {str(k)[:100]: _plain(v, depth + 1, limit) for k, v in list(value.items())[:50]}
+    if isinstance(value, (list, tuple)) and len(value) <= limit:
+        return [_plain(v, depth + 1, limit) for v in value]
     return None
 
 
 def result_to_json(result: SolveResult) -> dict:
     if not isinstance(result, SolveResult):
         raise TypeError(f"solve must return a SolveResult, got {type(result).__name__}")
-    return {
+    out = {
         "u": encode_array(result.u), "grid": [encode_array(g) for g in result.grid], "n": int(result.n),
         "t": None if result.t is None else float(result.t), "steps": int(result.steps),
         "dt": None if result.dt is None else float(result.dt), "work": float(result.work),
         "info": _plain(dict(result.info or {})),
     }
+    if result.snapshot_times:  # save_times snapshots cross the process boundary too (v3.1.1)
+        out["snapshot_times"] = [float(t) for t in result.snapshot_times]
+        out["snapshots"] = encode_array(np.stack([np.asarray(v, dtype=float) for v in result.snapshots]))
+    return out
 
 
 def result_from_json(data: dict) -> SolveResult:
@@ -238,11 +247,21 @@ def result_from_json(data: dict) -> SolveResult:
         raise SkillRunError("技能进程返回的网格格式不对")
     info = data.get("info")
     work = float(number("work", 0.0))
-    return SolveResult(
+    result = SolveResult(
         u=decode_array(data.get("u")), grid=tuple(decode_array(g) for g in grid), n=int(number("n", 0)),
         t=number("t"), steps=int(number("steps", 0) or 0), dt=number("dt"),
         work=work if math.isfinite(work) and work >= 0 else 0.0, info=info if isinstance(info, dict) else {},
     )
+    times = data.get("snapshot_times")
+    if times is not None:
+        if not isinstance(times, list) or not all(isinstance(t, (int, float)) and not isinstance(t, bool)
+                                                  for t in times):
+            raise SkillRunError("技能进程返回的快照时刻格式不对")
+        snaps = decode_array(data.get("snapshots"))
+        if snaps.shape[0] != len(times):
+            raise SkillRunError("技能进程返回的快照个数和时刻个数不符")
+        result.snapshot_times, result.snapshots = [float(t) for t in times], list(snaps)
+    return result
 
 
 def run_skill(path: Path, problem, n: int, options: dict, timeout: float, limits: Limits | None = None) -> SolveResult:
@@ -251,7 +270,9 @@ def run_skill(path: Path, problem, n: int, options: dict, timeout: float, limits
     ``problem`` is the full problem; the child hands the skill ``for_solver()`` as in this process.
     """
     answer = call("pde_agent.skills:_run_main", {
-        "path": str(Path(path).resolve()), "problem": problem.to_dict(), "n": int(n), "options": _plain(options) or {},
+        # the options a solver reads may hold long lists of save times: kept up to 100 000 entries (v3.1.1)
+        "path": str(Path(path).resolve()), "problem": problem.to_dict(), "n": int(n),
+        "options": _plain(options, limit=100_000) or {},
     }, timeout, limits)
     if not answer.get("ok"):
         message = str(answer.get("message", ""))[:600]

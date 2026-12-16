@@ -107,6 +107,8 @@ def _face_fluxes(method: str, ue: np.ndarray, flux, speed) -> np.ndarray:
 
 def _solve(problem: PDEProblem, n: int, options: dict, method: str) -> SolveResult:
     name = f"{problem.kind}.{method}"
+    if n < GHOSTS + 1:  # a periodic grid wraps its ghost cells from GHOSTS cells of its own (v3.1.1)
+        raise ValueError(f"{name} needs n >= {GHOSTS + 1}, got {n}")
     flux, speed = _flux(problem.kind, problem.coefficients)
     (x,) = grid(problem, n)
     h = float(x[1] - x[0])

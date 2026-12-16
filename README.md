@@ -581,6 +581,7 @@ v1.0.0 修复了通读 v0.13.0 代码时发现的错误。完整说明（包括�
 - [x] v2.9.0：从稀疏读数反演 α（似然区间、Fisher 区间、近稳态报不可辨识），Burgers 的 Gauss–Newton 同化，滚动短窗口
 - [x] v3.0.0：诚实同化 agent（自己决定加密 LF 还是请求补测，有预算），同化经验，网页“稀疏同化”标签
 - [x] v3.1.0：二维 Kolmogorov 流（Re 1000）：自写 numpy FFT 求解器，4D-Var 稀疏同化全赢 LF / 插值 / Gappy POD，2D 三态判定，网页热图
+- [x] v3.1.1：v3.1.0 代码审计的 bug 补丁（逐条核对 32 条，见 [docs/BUGFIXES-v3.1.1.md](docs/BUGFIXES-v3.1.1.md)）：Kolmogorov 去混叠漏掉 Nyquist 模态、单传感器崩溃和 NaN 放行、试算定价分配超大网格、网页 CSV 框可读本机文件、技能静态检查可绕过、α 区间倒挂等
 
 后面的版本以“无高保真全场真值的多保真稀疏数据同化”为主线，见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 

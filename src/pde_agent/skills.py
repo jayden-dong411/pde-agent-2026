@@ -67,6 +67,12 @@ FORBIDDEN_NAMES = {
 FORBIDDEN_ATTRIBUTES = {
     "load", "loads", "save", "savez", "savez_compressed", "savetxt", "loadtxt", "genfromtxt",
     "fromfile", "tofile", "memmap", "ctypeslib", "system", "popen", "DataSource",
+    # v3.1.1: the builtins and module tables reached as attributes ("sys.modules['builtins'].open"), and the
+    # modules an allowed one happens to hold ("typing.sys", "numpy.os"), and scipy's file readers
+    "modules", "builtins", "open", "exec", "eval", "compile", "getattr", "setattr", "delattr", "globals",
+    "locals", "vars", "breakpoint", "input", "sys", "os", "subprocess", "shutil", "socket", "pathlib", "io",
+    "importlib", "ctypes", "pickle", "marshal", "signal", "threading", "multiprocessing", "loadmat", "savemat",
+    "mmread", "mmwrite", "readsav", "netcdf_file", "wavfile", "testing", "f2py", "distutils",
 }
 
 STUDY_GRIDS = {0: [32, 64, 128], 1: [16, 32, 64], 2: [8, 16, 32], 3: [4, 8, 16]}  # dim 0: ODE time steps
@@ -198,6 +204,34 @@ class ValidationReport:
 # --- static check ---------------------------------------------------------------
 
 
+def _reexported_module(module: str, name: str) -> bool:
+    """Is ``from module import name`` a module object (not a submodule file of the same package)?"""
+    if module.split(".")[0] not in ALLOWED_IMPORTS:
+        return False
+    try:
+        owner = importlib.import_module(module)
+    except Exception:
+        return False
+    value = getattr(owner, name, None)
+    return isinstance(value, ModuleType)
+
+
+def _module_allowed(module: str) -> bool:
+    """A dotted name an allowed import reaches: the module it really is must be allowed too (``typing.sys`` is
+    ``sys``), and no segment may be one of the forbidden ones (``numpy.lib``, ``scipy.io``'s readers...)."""
+    parts = module.split(".")
+    if any(p in FORBIDDEN_ATTRIBUTES or p.startswith("_") for p in parts[1:]):
+        return False
+    try:
+        owner = importlib.import_module(".".join(parts[:-1]))
+        value = getattr(owner, parts[-1], None)
+    except Exception:
+        value = None
+    if isinstance(value, ModuleType):
+        return value.__name__.split(".")[0] in ALLOWED_IMPORTS
+    return True
+
+
 def static_check(code: str) -> list[str]:
     """Problems that disqualify the code before it is ever run."""
     try:
@@ -219,11 +253,16 @@ def static_check(code: str) -> list[str]:
                 modules = [f"pde_agent.{alias.name}" for alias in node.names]
             else:
                 modules = [node.module or ""]
+                # "from typing import sys": an allowed module can hand out a module that is not allowed (v3.1.1)
+                modules += [f"{node.module}.{alias.name}" for alias in node.names
+                            if _reexported_module(node.module or "", alias.name)]
         else:
             modules = []
         for module in modules:
             root = module.split(".")[0]
             allowed = module in PACKAGE_IMPORTS if root == "pde_agent" else root in ALLOWED_IMPORTS
+            if allowed and "." in module and root != "pde_agent":
+                allowed = _module_allowed(module)
             if not allowed:
                 problems.append(f"line {node.lineno}: import of {module!r} is not allowed")
         if isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES:
@@ -550,7 +589,7 @@ def _run_exam(module: ModuleType, task: SkillTask | None, test_solutions: list[s
         case: dict = {"exact": exact, "ns": ns}
         report.cases.append(case)
         try:
-            parse_expr(exact)
+            parse_expr(exact, coefficients)  # a test solution may use the coefficients' names (v3.1.1)
             problem = manufactured_problem(eq, exact, domain, t_final, coefficients, boundary)
             study = convergence_study(spec, problem, ns)
         except Exception as exc:

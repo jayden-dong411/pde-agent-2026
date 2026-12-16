@@ -155,21 +155,24 @@ def cmd_assimilate(args) -> int:
     from .problem import PDEProblem
 
     case = None
+    if args.sensors is not None and args.sensors < 1:  # v3.1.1: 0 used to fall back to the default silently
+        print("传感器个数至少是 1", file=sys.stderr)
+        return 2
     if args.demo:
         from .da_exam import burgers_case, heat_case
 
         if args.equation == "kolmogorov":
             from .da_exam import kolmogorov_case
 
-            args.sensors = args.sensors or 144
+            args.sensors = 144 if args.sensors is None else args.sensors
             print("生成 2D Kolmogorov 演示题：128×128 真值先 spin-up 约 10 秒……")
             case = kolmogorov_case(seed=args.seed, sensors=args.sensors, kind=args.layout,
                                    t_final=args.t_final or 2.0)
         elif args.equation == "burgers":
-            case = burgers_case(seed=args.seed, sensors=args.sensors or 6, kind=args.layout,
+            case = burgers_case(seed=args.seed, sensors=6 if args.sensors is None else args.sensors, kind=args.layout,
                                 model_error=args.model_error)
         else:
-            case = heat_case(seed=args.seed, sensors=args.sensors or 6, kind=args.layout)
+            case = heat_case(seed=args.seed, sensors=6 if args.sensors is None else args.sensors, kind=args.layout)
         folder = Path(args.demo)
         folder.mkdir(parents=True, exist_ok=True)
         spec = {"problem": case.problem.to_dict(), "lf": {"coefficients": case.lf_coefficients}}
@@ -195,6 +198,8 @@ def cmd_assimilate(args) -> int:
     except (OSError, TypeError, ValueError, KeyError) as exc:
         print(f"读不了输入：{exc}", file=sys.stderr)
         return 1
+    if args.tol is None and problem.kind != "kolmogorov":
+        args.tol = 0.1  # the 1-D default; kolmogorov keeps None, which means its own default (0.5)
     if args.agent:
         return _assimilate_agent(args, case, problem, obs, lf_spec, options)
     if problem.kind == "burgers":
@@ -268,7 +273,7 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
             break
         from .da_eval import with_sensor
 
-        obs = with_sensor(case, obs, report.recommendation.x)
+        obs = with_sensor(case, obs, report.recommendation.x, added=step)
         print(f"  （演示：在 x = {report.recommendation.x:.3g} 从隐藏真值读一组带噪读数，重新交给 agent）")
     if args.out and problem.kind == "kolmogorov":
         r = report.result
@@ -343,14 +348,14 @@ def _assimilate_kolmogorov(args, case, problem, obs, lf_spec, options) -> int:
     from .kolmogorov_da import METHODS, assimilate_kolmogorov
 
     names = {"lf": "LF（32² 粗网格）", "interp": "传感器插值", "gappy_pod": "LF-Gappy POD", "mfvar": "MF-VarDA（4D-Var）"}
-    tol = None if args.tol == 0.1 else args.tol  # the 1-D default means "the 2-D default" here
+    tol = args.tol  # None: the 2-D default; an explicit 0.1 stays 0.1 (v3.1.1)
     print(f"{len(obs)} 个读数，{len(obs.sensors())} 个涡量传感器，读数时刻 {len(np.unique(obs.times))} 个")
     header = f"{'方法':<20}{'观测拟合':>10}{'耗时(秒)':>10}{'每帧(秒)':>10}"
     if case is not None:
         header += f"{'涡量误差':>10}{'速度误差':>10}"
     print(header)
     rows, main = [], None
-    for method in (METHODS if args.compare else ("mfvar",)):
+    for method in (METHODS if args.compare else (args.method,)):  # v3.1.1: --method was ignored here
         try:
             result = assimilate_kolmogorov(problem, obs, method, lf_spec.get("coefficients"), options,
                                            verify=method == "mfvar" and args.loso, tol=tol)
@@ -367,7 +372,7 @@ def _assimilate_kolmogorov(args, case, problem, obs, lf_spec, options) -> int:
             line += f"{score['space_time']:>12.3g}{score['velocity']:>12.3g}"
         print(line)
         rows.append(row)
-        if method == "mfvar":
+        if method == "mfvar" or main is None:
             main = result
     print("误差都按 64² 网格能分辨的尺度算（真值先截到它的 2/3 波段）；观测拟合 = 读数残差 ÷ (噪声 + 网格看不到的小涡) 的均方根")
     v = main.info.get("verdict")
@@ -375,7 +380,7 @@ def _assimilate_kolmogorov(args, case, problem, obs, lf_spec, options) -> int:
         for w in main.info["per_window"]:
             print(f"  窗口 [{w['t0']:g}, {w['t1']:g}]：L-BFGS {w['iterations']} 步，读数拟合 {_fmt(w['misfit'], '.3g')}σ")
         print(f"判定（最后一个窗口）：{STATE_NAMES[v['state']]}，容差 {v['tol']:g}；留出估计误差 {_fmt(v['predicted'], '.3g')}，"
-              f"传感器最大空洞 {v['coverage']:.2f}（要求 ≤ {v['coverage_needed']:.2f}）")
+              f"传感器最大空洞 {_fmt(v['coverage'], '.2f')}（要求 ≤ {v['coverage_needed']:.2f}）")
         for reason in v["reasons"]:
             print(f"  · {reason}")
         if v["recommend"] is not None and v["state"] != "verified":
@@ -471,7 +476,7 @@ def _verdict_loop(args, case, problem, obs, lf_spec, options) -> list[dict]:
             break
         from .da_eval import with_sensor
 
-        obs = with_sensor(case, obs, rec.x)
+        obs = with_sensor(case, obs, rec.x, added=step)
         print(f"  （演示：在 x = {rec.x:.3g} 从隐藏真值读一组带噪读数，重新同化）")
     return rounds
 
@@ -912,6 +917,13 @@ def cmd_app(args) -> int:
     return 0
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("要是正整数")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pde-agent", description="会学习进化的 PDE 求解 agent")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -954,7 +966,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="演示题的布点：均匀、随机、偏心、遮挡")
     p.add_argument("--sensors", type=int, help="演示题的传感器个数（默认 6；kolmogorov 默认 144）")
     p.add_argument("--seed", type=int, default=0, help="演示题的随机种子")
-    p.add_argument("--tol", type=float, default=0.1,
+    p.add_argument("--tol", type=float, default=None,
                    help="可信判定的精度要求：全时空相对 L2 误差（默认 0.1；kolmogorov 默认 0.5，见 CHANGELOG）")
     p.add_argument("--add", type=int, default=0,
                    help="演示题：判定不可信时，按建议补测几次（从隐藏真值读数），看能否翻成可信")
@@ -1018,7 +1030,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", action="store_true", help="和 --da 一起：agent 自己调度（加密 LF 或请求补测）下的同化评测")
     p.add_argument("--kolmogorov", action="store_true",
                    help="和 --da 一起：2D Kolmogorov 流（Re 1000）：4D-Var vs LF / 插值 / Gappy POD，三态判定")
-    p.add_argument("--reps", type=int, default=100, help="--inversion 每个真值重复多少次噪声（默认 100）")
+    p.add_argument("--reps", type=_positive_int, default=100, help="--inversion 每个真值重复多少次噪声（默认 100）")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")
     p.set_defaults(func=cmd_eval)
 

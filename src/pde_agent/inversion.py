@@ -151,6 +151,8 @@ def _check(problem: PDEProblem, obs: ObservationSet) -> PDEProblem:
     view = problem.for_solver()  # never the exact solution
     if view.kind != "heat" or view.dim != 1 or view.boundary != "dirichlet" or not view.time_dependent:
         raise ValueError("alpha inversion so far takes 1-D heat problems with Dirichlet boundaries")
+    if not view.coefficients.get("alpha", 1.0) > 0:  # the guess: the search runs in log alpha around it (v3.1.1)
+        raise ValueError("the guessed diffusivity alpha must be positive")
     if obs.dim != 1 or obs.times is None:
         raise ValueError("readings need x and t")
     check_inside(obs, view.domain, view.t_final)
@@ -263,6 +265,14 @@ def _crossing(theta: np.ndarray, curve: np.ndarray, k: int, step: int, excess, l
     return float(theta[j]), False
 
 
+def fisher_interval(t_hat: float, sd: float) -> tuple[float, float]:
+    """exp(t_hat -+ Z_95 sd): the Fisher 95% interval for alpha from log alpha's estimate and std. exp overflows
+    past ~709: a log-interval that wide is no interval at all, (0, inf) (v3.1.1: OverflowError)."""
+    if math.isfinite(sd) and abs(t_hat) + Z_95 * sd < 700.0:
+        return math.exp(t_hat - Z_95 * sd), math.exp(t_hat + Z_95 * sd)
+    return 0.0, math.inf
+
+
 def invert_alpha(problem: PDEProblem, obs: ObservationSet, options: dict | None = None,
                  search: tuple[float, float] | None = None, points: int = POINTS) -> Inversion:
     """Estimate alpha from the readings with 95% likelihood and Fisher intervals (see the module notes).
@@ -273,6 +283,9 @@ def invert_alpha(problem: PDEProblem, obs: ObservationSet, options: dict | None 
     opts = {**DEFAULTS, "nt": NT, **(options or {})}
     guess = float(view.coefficients.get("alpha", 1.0))
     lo, hi = search or (guess / RANGE, guess * RANGE)
+    lo, hi = float(lo), float(hi)
+    if not (math.isfinite(lo) and math.isfinite(hi) and 0 < lo < hi):
+        raise ValueError(f"the search range needs 0 < lo < hi, got ({lo}, {hi})")
     model = _Model(view, obs, opts)
     theta = np.linspace(math.log(lo), math.log(hi), int(points))
     values = np.array([model.nll(math.exp(t))[0] for t in theta])
@@ -291,6 +304,12 @@ def invert_alpha(problem: PDEProblem, obs: ObservationSet, options: dict | None 
         if opt.fun <= values[k]:
             t_hat = float(opt.x)
     best, s_hat = model.nll(math.exp(t_hat))
+    if best <= float(values.min()) and not np.any(np.isclose(theta, t_hat, rtol=0.0, atol=1e-12)):
+        # the minimiser itself joins the curve: the crossings are searched from a point where the curve is 0,
+        # never from a grid point that is already above the level (a sharp likelihood narrower than half a grid
+        # cell used to give an inverted interval, lo > hi; v3.1.1)
+        at = int(np.searchsorted(theta, t_hat))
+        theta, values = np.insert(theta, at, t_hat), np.insert(values, at, best)
     best = min(best, float(values.min()))
     curve = values - best
     k = int(np.argmin(np.abs(theta - t_hat)))
@@ -319,7 +338,7 @@ def invert_alpha(problem: PDEProblem, obs: ObservationSet, options: dict | None 
     t_lo, closed_lo = _crossing(theta, curve, k, -1, excess, level)
     t_hi, closed_hi = _crossing(theta, curve, k, +1, excess, level)
     sd = math.sqrt(inflate / info_a) if info_a > 1e-12 else math.inf
-    fisher = (math.exp(t_hat - Z_95 * sd), math.exp(t_hat + Z_95 * sd)) if math.isfinite(sd) else (0.0, math.inf)
+    fisher = fisher_interval(t_hat, sd)
     alpha_hat = math.exp(t_hat)
     u, misfit = model.fit(alpha_hat, s_hat)
     steady = quasi_steady(view, model.x, model.times, alpha_hat)

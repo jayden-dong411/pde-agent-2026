@@ -74,7 +74,12 @@ def _directions(post: Posterior, L: np.ndarray, r: int) -> np.ndarray:
 
 
 def _sigma_min(S: np.ndarray, V: np.ndarray) -> float:
-    return float(np.linalg.svd(S @ V, compute_uv=False)[-1]) if S.size else 0.0
+    """The smallest singular value of the data along the directions V: 0 when fewer readings than directions
+    (some direction is then invisible; v3.1.1: svd returned the smallest of the few nonzero ones instead)."""
+    M = S @ V if S.size else np.zeros((0, V.shape[1]))
+    if M.shape[0] < M.shape[1]:
+        return 0.0
+    return float(np.linalg.svd(M, compute_uv=False)[-1])
 
 
 DEFAULT_STRATEGY = "window"
@@ -92,6 +97,8 @@ def recommend(post: Posterior, mean: np.ndarray, obs, strategy: str = DEFAULT_ST
     existing = np.unique(np.round(obs.coords[:, 0], 12))
     times = np.unique(np.round(obs.times, 12))
     xs = candidates(post, existing, count)
+    if xs.size == 0:  # v3.1.1: argmax of nothing
+        raise ValueError("每个候选位置旁边都已经有传感器了：没有可以再补测的位置")
     sigma = float(np.median(post.sigma))
     blocks = [post.readings_matrix([xc], times) for xc in xs]
     L, S = _whitened(post)

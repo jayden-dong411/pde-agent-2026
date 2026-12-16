@@ -57,7 +57,10 @@ class HubClient:
             "Authorization": f"Bearer {self.token}", "Content-Type": "application/json", "Accept": "application/json"})
         try:
             with self._open(request, timeout=TIMEOUT) as response:
-                return json.loads(response.read() or b"{}")
+                data = json.loads(response.read() or b"{}")
+            if not isinstance(data, dict):  # v3.1.1: a list or number used to fail later with AttributeError
+                raise CloudError("经验中心返回的不是 JSON 对象：地址是不是填错了？")
+            return data
         except urllib.error.HTTPError as exc:
             try:
                 message = json.loads(exc.read()).get("error") or exc.reason

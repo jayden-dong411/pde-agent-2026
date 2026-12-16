@@ -206,7 +206,10 @@ def score_method(spec, bench: BenchProblem, time_budget: float = 20.0, repeat: i
         score.runs.append(run)
         if run.hit:
             for _ in range(repeat - 1):
-                run.runtime = min(run.runtime, spec.run(problem, n).runtime)
+                try:  # a repeat only refines the timing: one that fails keeps the first measurement (v3.1.1)
+                    run.runtime = min(run.runtime, spec.run(problem, n).runtime)
+                except Exception:
+                    break
             break
         n *= 2
     return score

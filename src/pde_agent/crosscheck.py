@@ -495,15 +495,24 @@ def conservation_laws(equation, problem: PDEProblem, sym: _Symbolic | None) -> l
             return laws
         if equation.time_order == 1:
             if all(abs(v) < 1e-8 for v in signs):
-                # a smooth solution keeps its energy; past a shock a nonlinear law dissipates it (entropy)
+                # a smooth solution keeps its energy; past a shock a nonlinear law dissipates it (entropy).
+                # First order in space with zero Dirichlet data: the data hold only at the inflow, energy leaves
+                # through the outflow end, so it can only decay (v3.1.1). The tests vanish at both ends and cannot
+                # see that. An operator sympy cannot read is treated the same way (the weaker law)
                 shocked = problem.kind in SHOCK_KINDS and weak_solution(problem)
-                laws.append("energy_decay" if shocked else "energy")
+                outflow = zero_wall and (sym is None or _space_order(sym) <= 1)
+                laws.append("energy_decay" if shocked or outflow else "energy")
             elif all(v > -1e-8 for v in signs):
                 laws.append("energy_decay")
         elif equation.time_order == 2 and sym is not None and sym.linear and _plain_second_order(sym) \
                 and all(v > -1e-8 for v in signs):
             laws.append("energy")
     return laws
+
+
+def _space_order(sym: _Symbolic) -> int:
+    """The highest order of the space derivatives in the operator."""
+    return max((order[0] + order[1] for order in sym.needs.values()), default=0)
 
 
 def _plain_second_order(sym: _Symbolic) -> bool:

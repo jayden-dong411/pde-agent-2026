@@ -303,6 +303,13 @@ class PDEAgent:
         # a jump never resolves on any grid; in L1 it only costs O(h), which the error measures anyway
         floor = start if problem.dim == 0 or error_norm(problem) == "l1" else resolution_floor(
             problem, tol, time_order, start, MAX_N[problem.dim])
+        if floor is not None and problem.dim > 0 and problem.initial_is_array and error_norm(problem) == "l1":
+            # sampled data skip the resolution check above (a jump never resolves), but a grid coarser than the
+            # data aliases them: sin(16 pi x) sampled on 129 points reads 0 at every node of n = 8 and 16, and two
+            # zero answers agree perfectly (v3.1.1). Start no coarser than the data themselves
+            data_n = max(1, len(problem.initial) - 1)
+            while floor < data_n and floor < MAX_N[problem.dim]:
+                floor *= 2
         if floor is None:
             report.message = f"题目数据在最细网格（n = {MAX_N[problem.dim]}）上也分辨不清，没有求解"
             report.feature_time = time.perf_counter() - started
@@ -343,11 +350,12 @@ class PDEAgent:
         report.learned.append(outcome)
         return outcome
 
-    def assimilate(self, problem: PDEProblem, obs, tol: float = 0.1, budget: int | None = None,
+    def assimilate(self, problem: PDEProblem, obs, tol: float | None = None, budget: int | None = None,
                    lf_coefficients: dict | None = None, options: dict | None = None, loso: bool = True):
         """Sparse-data assimilation with an honest verdict: the agent refines the LF model while that helps,
         otherwise says what is missing (a sensor, and where; or a model that fits the data). Returns a
-        ``da_agent.DAReport``. ``budget``: assimilate-and-judge rounds at most (default ``da_agent.BUDGET``)."""
+        ``da_agent.DAReport``. ``budget``: assimilate-and-judge rounds at most (default ``da_agent.BUDGET``).
+        ``tol``: None means the default of the problem's kind (0.1, or 0.5 for 2-D Kolmogorov flow)."""
         from .da_agent import BUDGET, assimilate_with_agent
 
         return assimilate_with_agent(problem, obs, tol, budget or BUDGET, lf_coefficients, options,
@@ -513,7 +521,9 @@ class PDEAgent:
             # cost model prices the power-of-two grid; how work grows with n (about n^2 for an explicit 1-D
             # scheme: cells times CFL-limited steps) is measured over the doubling that ends there, where
             # per-step overheads no longer flatten it, and scales the price down to the continuous grid
-            top = max(needed, 2 * n0)
+            # priced at most on the largest grid the agent would run (v3.1.1: an uncapped ``needed`` of 1e8 cells
+            # made the cost model allocate that grid); past it the measured growth extrapolates the price
+            top = max(n, 2 * n0)
             work = spec.cost(problem, top)
             below = spec.cost(problem, top // 2)
             growth = math.log2(work / below) if work > 0 and below > 0 else 2.0
@@ -633,8 +643,10 @@ class PDEAgent:
                 else:
                     checked.checks.insert(0, Check("exact", error, target, True, "终止时刻与精确解的相对误差"))
                 report.check_time += time.perf_counter() - checking
+                # the checks' own runs count in the report's total, not in the method's work: that work calibrates
+                # the method's cost model (``memory.calibration``), and the checks cost the same whichever method
+                # won (v3.1.1: adding them made the winner look 3-100x dearer than its model next time)
                 report.check_work += checked.work
-                work += checked.work
                 report.crosscheck = checked
                 if checked.status == "fail":
                     met = False

@@ -142,6 +142,10 @@ def extract(problem: PDEProblem, floor: int) -> ProblemFeatures:
             names |= {node.func.__name__ for node in sp.preorder_traversal(expr)}
     feats.smooth = not (names & _ROUGH)
     feats.jumps = bool(names & _JUMPS)
+    if problem.initial_is_array and problem.kind in TRANSPORT_KINDS:
+        # sampled data may hold a jump no formula shows: the same cautious reading as ``verify.error_norm``
+        # (which measures these in L1), so no ringing scheme is picked for them (v3.1.1)
+        feats.smooth, feats.jumps = False, True
     tags = []
     if not feats.smooth:
         tags.append("rough")

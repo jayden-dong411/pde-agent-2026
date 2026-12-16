@@ -200,15 +200,35 @@ def evidence(problem, obs: ObservationSet, result: AssimilationResult, tol: floa
     loso_rel = None
     if loso:
         lf_coefficients = result.info.get("lf_coefficients")
+        # the left-out fits run on the grids the result ran on (v3.1.1: without ``options`` they took the defaults)
+        ran = {k: result.info[k] for k in ("n", "nt", "lf_n") if k in result.info}
         loso_rel = leave_one_out(problem, obs, result.method, lf_coefficients=lf_coefficients,
-                                 options=options)["relative"]
+                                 options={**(options or {}), **ran})["relative"]
     return Evidence(tol, predicted, loso_rel, float(result.obs_misfit), float(result.pde_residual), boundary,
                     r_star, r_need, spectrum=[float(v) for v in sv[:12]], worst_x=worst, variance=std)
+
+
+def _finite(value) -> bool:
+    return value is not None and math.isfinite(float(value))
 
 
 def judge(ev: Evidence) -> Verdict:
     reasons: list[str] = []
     tol = ev.tol
+    # a number that is not finite is no evidence: every comparison with NaN is False, so it would slip past each
+    # rule below (v3.1.1). Without the numbers the fit stands on, the answer is refused; without a left-out
+    # sensor check (one sensor: nothing to leave out) it cannot be more than a candidate
+    broken = [name for name, value in (("预测误差", ev.predicted), ("读数拟合", ev.misfit), ("方程残差", ev.residual),
+                                       ("边界偏差", ev.boundary)) if not _finite(value)]
+    if broken:
+        reasons.append(f"{'、'.join(broken)}算不出有限的数：判定不了")
+        return Verdict(UNVERIFIED, ev, reasons)
+    if ev.loso is not None and not _finite(ev.loso):
+        ev.loso = None
+        reasons.append("只有一个传感器，做不了留出检查")
+        loso_missing = True
+    else:
+        loso_missing = False
     contradiction = ev.misfit > MISFIT_BAD or ev.residual > RESIDUAL_OK or ev.boundary > 1e-3
     if ev.misfit > MISFIT_BAD:
         reasons.append(f"读数拟合只到 {ev.misfit:.3g} 倍噪声：模型（方程、系数、边界）和数据对不上")
@@ -231,6 +251,8 @@ def judge(ev: Evidence) -> Verdict:
     if ev.r_star < ev.r_need:
         ok = False
         reasons.append(f"数据定得住的方向只有 {ev.r_star} 个，达到精度要 {ev.r_need} 个")
+    if loso_missing:
+        ok = False
     if ok:
         reasons.append("预测误差有余量、留出传感器预测得准、读数拟合到噪声水平、数据定得住足够多的方向")
         return Verdict(VERIFIED, ev, reasons)

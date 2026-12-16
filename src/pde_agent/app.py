@@ -418,6 +418,8 @@ class AppState:
         self.jobs = JobManager(on_finish=self._after_job)
         self.lock = threading.Lock()
         self._sync_lock = threading.Lock()
+        self._da_lock = threading.Lock()  # one assimilation at a time, apart from ``lock``
+        self._skills_seen = self._skills_stamp()
         self.cloud_error: str | None = None
         self.hub_stats: dict | None = None
 
@@ -563,25 +565,28 @@ class AppState:
         case, lf_coefficients, options = None, None, {}
         if payload.get("source", "demo") == "demo":
             demo = payload.get("demo") or {}
+            added = payload.get("added") or []
+            if not isinstance(added, list):
+                raise RequestError("补测位置要是列表")
+            if len(added) > 8:  # before any reading is drawn (v3.1.1: checked only after all of them)
+                raise RequestError("演示最多补测 8 次")
             try:
                 case = _da_demo(demo)
-                for x in payload.get("added") or []:
+                for k, x in enumerate(added):
                     if case.problem.kind == "kolmogorov":
                         from .da_eval import with_sensor_2d
 
                         px, py = (float(v) for v in x)
                         if not (0.0 <= px < 2 * math.pi and 0.0 <= py < 2 * math.pi):
                             raise ValueError("补测位置要在 [0, 2π) × [0, 2π) 内")
-                        case.obs = with_sensor_2d(case, case.obs, px, py)
+                        case.obs = with_sensor_2d(case, case.obs, px, py, added=k)
                         continue
                     x = float(x)
                     if not 0.0 < x < 1.0:
                         raise ValueError("补测位置要在 (0, 1) 内")
-                    case.obs = with_sensor(case, case.obs, x)
+                    case.obs = with_sensor(case, case.obs, x, added=k)
             except (TypeError, ValueError) as exc:
                 raise RequestError(f"算例参数不对：{exc}") from exc
-            if len(payload.get("added") or []) > 8:
-                raise RequestError("演示最多补测 8 次")
             problem, obs, lf_coefficients = case.problem, case.obs, case.lf_coefficients
         else:
             try:
@@ -596,22 +601,29 @@ class AppState:
                 text = str(payload.get("csv") or "")
                 if len(text) > 400_000:
                     raise ValueError("读数太多（CSV 最多 400 KB）")
-                obs = observation.from_csv(text)
+                obs = observation.from_csv_text(text)  # text, never a file name (v3.1.1)
             except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
                 raise RequestError(f"读不了题目或读数：{exc}") from exc
-        with self.lock:
-            try:
-                report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options)
-            except ValueError as exc:
-                raise RequestError(f"同化失败：{exc}") from exc
+        # its own lock, not the app's: a 2-D run takes a minute or two, and the other pages (stats, settings,
+        # chat, exploration) must keep answering meanwhile (v3.1.1). One assimilation at a time
+        if not self._da_lock.acquire(blocking=False):
+            raise RequestError("正在同化另一道题：等它完成再试", HTTPStatus.CONFLICT)
+        try:
+            report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options)
+        except (ValueError, FloatingPointError) as exc:
+            raise RequestError(f"同化失败：{exc}") from exc
+        finally:
+            self._da_lock.release()
         if problem.kind == "kolmogorov":
             return da_report_json_2d(report, obs, case)
         return da_report_json(report, obs, case)
 
     @staticmethod
-    def _da_tol(payload: dict) -> float:
+    def _da_tol(payload: dict) -> float | None:
+        if payload.get("tol") in (None, ""):
+            return None  # the default of the problem's kind (0.1; 0.5 for 2-D)
         try:
-            tol = float(payload.get("tol", 0.1))
+            tol = float(payload.get("tol"))
         except (TypeError, ValueError) as exc:
             raise RequestError("精度要求必须是数字") from exc
         if not 0.001 <= tol <= 1.0:
@@ -676,6 +688,13 @@ class AppState:
             self.agent.progress = None
         return {"report": report_json(report), "learned": [o.solver for o in report.learned if o.success]}
 
+    def _skills_stamp(self) -> tuple:
+        """Names, sizes and times of the installed skill files: changes when a process installs one."""
+        root = Path(self.agent.skills.root)
+        if not root.exists():
+            return ()
+        return tuple(sorted((p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in root.iterdir() if p.is_file()))
+
     def _after_job(self, job: Job) -> None:
         """Pick up what the job's process wrote: its experience, and a skill it learned."""
         agent = self.agent
@@ -683,7 +702,12 @@ class AppState:
             with self.lock:
                 memory = agent.memory
                 agent.memory = ExperienceStore(memory.path, memory.shared_path, update=memory.update)
-                if job.result and job.result.get("learned"):
+                # a job cancelled or timed out after installing a skill has no result to say so: look at the files
+                # (v3.1.1)
+                stamp = self._skills_stamp()
+                changed = stamp != self._skills_seen
+                self._skills_seen = stamp
+                if (job.result and job.result.get("learned")) or changed:
                     registry, equations = builtin_registry(), builtin_equations()
                     agent.skill_errors = agent.skills.load_into(registry, equations,
                                                                 timeout=agent.validation_timeout)
@@ -830,8 +854,9 @@ class AppState:
         if not isinstance(url, str) or not isinstance(token, str):
             raise RequestError("经验中心的设置格式不对")
         try:
-            self.settings.update_cloud(url, token, enabled=bool(payload.get("enabled", True)),
-                                       clear=bool(payload.get("clear")))
+            with self.lock:  # the same file as save_settings writes (v3.1.1: no lock here)
+                self.settings.update_cloud(url, token, enabled=bool(payload.get("enabled", True)),
+                                           clear=bool(payload.get("clear")))
         except ValueError as exc:
             raise RequestError(str(exc)) from exc
         except OSError as exc:
@@ -857,12 +882,15 @@ class AppState:
 
     def _run_sync(self, wait: bool = False) -> bool:
         """One sync at a time; returns False when another one is already running."""
-        cloud = self.settings.cloud
         if not (self._sync_lock.acquire(timeout=90) if wait else self._sync_lock.acquire(blocking=False)):
             return False
         try:
+            with self.lock:  # the settings as they are once this sync runs, read under the lock that writes them
+                cloud = dict(self.settings.cloud)
             client = HubClient(cloud["url"], cloud["token"])
-            sync(self.agent.memory, self.agent.home, client, lock=self.lock)
+            # the agent's memory at each use: a job finishing meanwhile replaces the store (_after_job), and
+            # episodes downloaded into the old one would be lost (v3.1.1)
+            sync(_LiveMemory(self), self.agent.home, client, lock=self.lock)
             try:
                 self.hub_stats = {k: v for k, v in client.stats().items() if k in ("episodes", "members", "contributors")}
             except CloudError:
@@ -902,6 +930,27 @@ class AppState:
         return tol
 
 
+class _LiveMemory:
+    """Stands for ``state.agent.memory`` as it is at each access."""
+
+    def __init__(self, state):
+        self._state = state
+
+    def __getattr__(self, name):
+        return getattr(self._state.agent.memory, name)
+
+
+def _finite_json(value):
+    """A copy with every float that is not finite (NaN, inf) replaced by None."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _finite_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_json(v) for v in value]
+    return value
+
+
 _JOB = re.compile(r"/api/jobs/([0-9a-f]{12})")
 _CANCEL = re.compile(r"/api/jobs/([0-9a-f]{12})/cancel")
 
@@ -924,7 +973,9 @@ def make_handler(state: AppState):
             self.wfile.write(body)
 
         def _json(self, status: HTTPStatus, data: dict) -> None:
-            self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            # NaN and inf are not JSON: the page's res.json() would fail on them (v3.1.1). They go out as null
+            body = json.dumps(_finite_json(data), ensure_ascii=False, allow_nan=False)
+            self._send(status, body.encode("utf-8"), "application/json; charset=utf-8")
 
         def _local_host(self) -> bool:
             """Only requests addressed to this computer: a web page that points its own

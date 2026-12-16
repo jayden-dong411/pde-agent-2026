@@ -198,7 +198,11 @@ def representation_std(g: Grid, amp: np.ndarray, opts: dict) -> float:
     top = float(np.max(amp[band] * (k[band] / known) ** float(opts["slope"]))) if np.any(band) else 0.0
     big = Grid(4 * g.n, g.nu)
     kb = np.sqrt(big.k2)
-    beyond = kb >= g.n / 3.0
+    # outside the model's square 2/3 band (|kx|, |ky| < n/3), not outside the circle |k| < n/3: the corner
+    # modes of the square are carried (and fitted) by the model, so they are no representation error (v3.1.1)
+    cut = g.n / 3.0
+    kx, ky = np.meshgrid(np.fft.rfftfreq(big.n, 1.0 / big.n), np.fft.fftfreq(big.n, 1.0 / big.n))  # Nyquist kept
+    beyond = (np.abs(kx) >= cut) | (np.abs(ky) >= cut)
     tail = top * (kb[beyond] / known) ** (-float(opts["slope"]))
     return math.sqrt(float(np.sum(big.half_weight[beyond] * tail**2)))
 
@@ -286,6 +290,8 @@ class _Window:
                     step -= 1
                     lam = self.g.da_vjp(kept[step], lam, self.dts[f - 1])
         grad = sfft.irfft2(lam * self.S, s=(self.n, self.n)).ravel()
+        if not (math.isfinite(J) and np.all(np.isfinite(grad))):
+            return 1e30, dz  # an adjoint that overflowed: the line search backs off as for a blown-up forward run
         return J, dz + grad
 
     def solve(self, z0: np.ndarray, maxiter: int, shift=None, values=None) -> tuple[np.ndarray, int]:
@@ -298,7 +304,8 @@ class _Window:
                          options={"maxiter": int(maxiter) - used, "maxcor": 20})
             z, used = r.x, used + max(int(r.nit), 1)
             grad = float(np.linalg.norm(r.jac))
-            if used >= int(maxiter) or r.nit > 5 or grad <= 1e-6 * max(1.0, float(r.fun)):
+            # nit == 0: the very first step failed; a restart from the same point fails the same way (v3.1.1)
+            if used >= int(maxiter) or r.nit == 0 or r.nit > 5 or grad <= 1e-6 * max(1.0, float(r.fun)):
                 break
         return z, used
 
@@ -458,7 +465,10 @@ def _mfvar(g: Grid, view, obs, spans, w_b, amp0, opts, verify):
             amp = prior_amplitude(g, background_w, opts)
     win, fields, wobs = last
     info = {"per_window": per_window, "last_window": {"t0": float(win.times[0]), "t1": float(win.times[-1])}}
-    gap, far = coverage_gap(g, obs.sensors())
+    # the verdict speaks about the last window: coverage by the sensors that read in it, not by every sensor
+    # that ever read (one that went quiet before the last window checks nothing there; v3.1.1)
+    current = wobs.sensors() if wobs is not None else np.zeros((0, 2))
+    gap, far = coverage_gap(g, current)
     info.update(coverage=gap, coverage_needed=float(opts["coverage"]), recommend=None, recommend_why=None)
     if gap > float(opts["coverage"]):
         info.update(recommend=far, recommend_why=f"补最大的空洞：那里离最近的传感器 {gap:.2f}")
@@ -466,7 +476,7 @@ def _mfvar(g: Grid, view, obs, spans, w_b, amp0, opts, verify):
         held, fold_ends = _held_out(win, fields, wobs, opts)
         info["predicted"] = held
         if info["recommend"] is None and len(fold_ends) >= 2:
-            info.update(recommend=_disagreement(g, fold_ends, obs), recommend_why="留出传感器的几次重拟合在这里分歧最大")
+            info.update(recommend=_disagreement(g, fold_ends, wobs), recommend_why="留出传感器的几次重拟合在这里分歧最大")
     return np.stack(all_frames), info
 
 
@@ -474,6 +484,8 @@ def coverage_gap(g: Grid, sensors: np.ndarray) -> tuple[float, list[float]]:
     """The largest distance from a grid point to its nearest sensor (periodic), and that point."""
     nodes = np.arange(g.n) * L / g.n
     xx, yy = np.meshgrid(nodes, nodes)
+    if len(sensors) == 0:  # no sensor at all: the whole square is a hole
+        return math.inf, [float(L / 2), float(L / 2)]
     best = np.full(xx.shape, np.inf)
     for p in np.mod(sensors, L):
         dx = np.abs((xx - p[0] + L / 2) % L - L / 2)
@@ -544,15 +556,22 @@ def kolmogorov_verdict(result: Assimilation2D, tol: float | None = None) -> dict
     info = result.info
     predicted = info.get("predicted")
     windows_ = info.get("per_window") or [{}]
-    misfit = windows_[-1].get("misfit", result.obs_misfit)
+    misfit = windows_[-1].get("misfit") if windows_[-1] else result.obs_misfit
     gap, needed = info.get("coverage"), info.get("coverage_needed")
+    if predicted is not None and not math.isfinite(float(predicted)):
+        predicted = None
     reasons = []
-    fits = misfit is not None and misfit <= MISFIT_OK
-    covered = gap is not None and needed is not None and gap <= needed
-    if not fits:
+    silent = misfit is None or not math.isfinite(float(misfit))  # no reading in the last window: nothing to judge
+    fits = not silent and misfit <= MISFIT_OK
+    covered = gap is not None and needed is not None and math.isfinite(gap) and gap <= needed
+    if silent:
+        reasons.append("最后一个窗口没有读数：这段时间的场没有数据约束，判定不了")
+    elif not fits:
         reasons.append(f"读数没拟合上（末窗拟合 {misfit:.2f}σ > {MISFIT_OK:g}σ）：模型和数据对不上")
-    if not covered:
+    if not covered and gap is not None and needed is not None and math.isfinite(gap):
         reasons.append(f"传感器没覆盖全域：有个点离最近的传感器 {gap:.2f}（> {needed:.2f}），留出检查只代表有传感器的地方")
+    elif not covered and not silent:
+        reasons.append("传感器没覆盖全域")
     if predicted is None:
         reasons.append("最后一个窗口的传感器太少，做不了留出检查")
     elif predicted > tol / 2:
@@ -563,7 +582,8 @@ def kolmogorov_verdict(result: Assimilation2D, tol: float | None = None) -> dict
     elif fits and predicted is not None and predicted <= tol:
         state, action = CANDIDATE, "request_sensor"
     else:
-        state, action = UNVERIFIED, "request_sensor" if fits else "model_mismatch"
+        # a silent last window needs readings, not another model: ask for sensors (v3.1.1)
+        state, action = UNVERIFIED, "request_sensor" if fits or silent else "model_mismatch"
     return {"state": state, "action": action, "tol": tol, "predicted": predicted, "misfit": misfit,
             "coverage": gap, "coverage_needed": needed, "reasons": reasons, "recommend": info.get("recommend"),
             "recommend_why": info.get("recommend_why")}

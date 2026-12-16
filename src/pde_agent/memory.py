@@ -395,8 +395,12 @@ class ExperienceStore:
             # a method that fails more often than not goes after the reliable ones; among reliable ones the
             # expected work to succeed decides (a failure costs a retry with the next method)
             unreliable = 1 if st.success_rate < RELIABLE else 0
-            expected = (work if spec.name in predicted else st.mean_work) / st.success_rate
-            return (1 if explore else 0, unreliable, expected, 0.0, index)
+            expected = (work if spec.name in predicted else st.mean_work) / max(st.success_rate, 1e-9)
+            if not explore:
+                # known-good methods, then untried ones, then those that failed more often than not (v3.1.1:
+                # an unreliable method used to go before every untried one)
+                return (2 * unreliable, 0, expected, 0.0, index)
+            return (1, unreliable, expected, 0.0, index)
 
         return [spec for _, spec in sorted(enumerate(candidates), key=key)]
 

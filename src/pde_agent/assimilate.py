@@ -36,7 +36,7 @@ from scipy.interpolate import PchipInterpolator
 from scipy.sparse.linalg import spsolve
 
 from .observation import ObservationSet, check_inside, operator, split_loso
-from .problem import PDEProblem
+from .problem import PDEProblem, _names
 from .solvers import builtin_registry
 
 LF_METHOD = "heat.bdf2"  # L-stable: rough background data do not ring on the coarse grid
@@ -103,6 +103,8 @@ def _check(problem: PDEProblem, obs: ObservationSet) -> PDEProblem:
     view = problem.for_solver()  # an assimilator never sees the exact solution
     if view.kind != "heat" or view.dim != 1 or view.boundary != "dirichlet" or not view.time_dependent:
         raise ValueError("assimilation so far takes 1-D heat problems with Dirichlet boundaries")
+    if not view.coefficients.get("alpha", 1.0) > 0:  # v3.1.1: checked here too, not only by the solver's own route
+        raise ValueError("the diffusivity alpha must be positive")
     if obs.dim != 1 or obs.times is None:
         raise ValueError("readings need x and t")
     check_inside(obs, view.domain, view.t_final)
@@ -123,8 +125,17 @@ def low_fidelity(problem: PDEProblem, times: np.ndarray, n: int = DEFAULTS["lf_n
     ``initial`` replaces the background initial data (an array on the coarse grid, for ensembles).
     The snapshots land on ``times`` (``save_times``), so the LF field needs no interpolation in time.
     """
-    data = problem.for_solver().to_dict()
+    view = problem.for_solver()
+    data = view.to_dict()
     data["exact"] = None
+    changed = {k for k, v in (coefficients or {}).items() if view.coefficients.get(k) != float(v)}
+    if changed:
+        # only the equation's coefficients change: data that name a coefficient (a manufactured source such as
+        # alpha*pi**2*sin(pi*x), a boundary value) keep the problem's values (v3.1.1: they took the LF ones)
+        for name in ("source", "boundary_value", "initial", "initial_velocity"):
+            text = data.get(name)
+            if isinstance(text, str) and _names(text) & changed:
+                data[name] = str(view.expr(name))
     data["coefficients"] = {**data["coefficients"], **(coefficients or {})}
     if initial is not None:
         data["initial"], data["initial_x"] = list(np.asarray(initial, dtype=float)), None
@@ -212,18 +223,20 @@ def _gappy_pod(ctx) -> np.ndarray:
     d = ctx.obs.values - ctx.H @ mean
     U, sv, Vt = np.linalg.svd(At, full_matrices=False)
     proj = U.T @ d
-    rest = float(d @ d - proj @ proj)  # the part of the readings no mode can reach
+    rest = max(float(d @ d - proj @ proj), 0.0)  # the part of the readings no mode can reach (>= 0 up to rounding)
     m = len(ctx.obs)
     best = None
-    for lam in opts["ridge"] * sv[0] ** 2 * np.logspace(0, 8, 33):  # generalised cross-validation picks the ridge
+    top = float(sv[0]) ** 2 if sv.size and sv[0] > 0 else 1.0  # readings no mode reaches: any ridge (v3.1.1)
+    for lam in opts["ridge"] * top * np.logspace(0, 8, 33):  # generalised cross-validation picks the ridge
         f = sv**2 / (sv**2 + lam)
         res = rest + float(np.sum(((1 - f) * proj) ** 2))
         gcv = m * res / max(m - float(np.sum(f)), 1e-12) ** 2
         if best is None or gcv < best[0]:
             best = (gcv, lam, f)
     _, lam, f = best
-    coef = (Vt.T @ (f / sv * proj)) / norms
-    ctx.info.update({"modes": r, "ensemble": len(members), "ridge": float(lam / sv[0] ** 2)})
+    # sv / (sv^2 + lam), not f / sv: the same where sv > 0, and 0 (not 0/0) for a direction no reading sees
+    coef = (Vt.T @ (sv / (sv**2 + lam) * proj)) / norms
+    ctx.info.update({"modes": r, "ensemble": len(members), "ridge": float(lam / top)})
     return (mean + phi @ coef).reshape(ctx.times.size, ctx.x.size)
 
 

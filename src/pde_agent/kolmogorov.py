@@ -56,12 +56,14 @@ class Grid:
         ky = np.fft.fftfreq(n, d=1.0 / n)
         self.kx, self.ky = np.meshgrid(kx, ky)  # shapes (n, n//2+1)
         self.k2 = self.kx**2 + self.ky**2
+        # the 2/3 rule, on the true wavenumbers: before the Nyquist ones are zeroed below, or the Nyquist row
+        # and column (|k| = n/2) would pass as |0| < n/3 and alias back into the resolved band (v3.1.1)
+        cut = n / 3.0
+        self.dealias = (np.abs(self.kx) < cut) & (np.abs(self.ky) < cut)
         if n % 2 == 0:  # derivatives drop the Nyquist mode, so that they stay exactly skew-adjoint
             self.kx = np.where(np.abs(self.kx) == n // 2, 0.0, self.kx)
             self.ky = np.where(np.abs(self.ky) == n // 2, 0.0, self.ky)
         self.inv_k2 = np.where(self.k2 > 0, 1.0 / np.where(self.k2 > 0, self.k2, 1.0), 0.0)
-        cut = n / 3.0  # the 2/3 rule
-        self.dealias = (np.abs(self.kx) < cut) & (np.abs(self.ky) < cut)
         self.linear = -self.nu * self.k2 - self.drag
         yy = self.x[:, None] * np.ones((1, n))
         self.force = -self.amplitude * self.forcing_n * np.cos(self.forcing_n * yy)

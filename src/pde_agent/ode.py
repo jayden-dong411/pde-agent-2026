@@ -154,7 +154,7 @@ class ODEProblem:
 
     def _lambdified(self, key: str, exprs):
         if key not in self._cache:
-            self._cache[key] = sp.lambdify([T, *self.symbols], exprs, modules=["numpy"])
+            self._cache[key] = sp.lambdify([T, *self.symbols], exprs, modules=["scipy", "numpy"])
         return self._cache[key]
 
     def f(self, t: float, y: np.ndarray) -> np.ndarray:
@@ -177,7 +177,7 @@ class ODEProblem:
     def exact_at(self, t: float) -> np.ndarray:
         if self._exact is None:
             raise ValueError(f"problem {self.name or 'ode'!r} has no exact solution")
-        raw = self._cache.setdefault("exact", sp.lambdify([T], self._exact, modules=["numpy"]))
+        raw = self._cache.setdefault("exact", sp.lambdify([T], self._exact, modules=["scipy", "numpy"]))
         return np.array(raw(float(t)), dtype=float).reshape(self.size)
 
     def _jacobian(self) -> sp.Matrix:

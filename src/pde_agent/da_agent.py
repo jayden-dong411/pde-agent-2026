@@ -33,6 +33,7 @@ regularisation stays fixed: refitting it from the data was tried in v2.8.0 and m
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from collections.abc import Callable
@@ -44,7 +45,9 @@ import numpy as np
 
 from .assimilate import DEFAULTS, AssimilationResult, grid, low_fidelity
 from .identifiability import (
+    MISFIT_BAD,
     MISFIT_OK,
+    RESIDUAL_OK,
     STATE_NAMES,
     TOL,
     VERIFIED,
@@ -94,10 +97,19 @@ class AssimilationMemory:
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(episode, ensure_ascii=False, default=float) + "\n")
 
-    def suggest_lf_n(self, signature: str, sensors: int) -> int | None:
-        """The LF grid that sufficed before on this kind of problem with about as many sensors (the median)."""
+    def suggest_lf_n(self, signature: str, sensors: int, tol: float | None = None) -> int | None:
+        """The LF grid that sufficed before on this kind of problem with about as many sensors (the median).
+
+        Only runs whose LF grid had converged count (not those stopped by the budget while still refining), and
+        only those at the same or a stricter tolerance: a grid that sufficed for a looser one may not (v3.1.1)."""
+        def fits(e: dict) -> bool:
+            if e.get("action") not in (DONE, REQUEST_SENSOR, MODEL_MISMATCH):
+                return False
+            past = e.get("tol")
+            return tol is None or (isinstance(past, (int, float)) and past <= tol * (1 + 1e-9))
+
         near = [int(e["lf_n"]) for e in self.episodes
-                if e.get("signature") == signature and isinstance(e.get("lf_n"), int)
+                if e.get("signature") == signature and isinstance(e.get("lf_n"), int) and fits(e)
                 and abs(int(e.get("sensors", 0)) - sensors) <= max(2, sensors // 2)]
         return sorted(near)[(len(near) - 1) // 2] if near else None  # the lower median: a grid that was used
 
@@ -195,7 +207,7 @@ def _sparsity(obs: ObservationSet) -> dict:
             "spread": float(np.ptp(xs)) if xs.size > 1 else 0.0}
 
 
-def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float = TOL, budget: int = BUDGET,
+def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float | None = None, budget: int = BUDGET,
                           lf_coefficients: dict | None = None, options: dict | None = None,
                           memory: AssimilationMemory | None = None, start_lf_n: int | None = None,
                           loso: bool = True, emit: Callable[[str, str], None] | None = None) -> DAReport:
@@ -203,14 +215,15 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float =
     started = time.perf_counter()
     say = emit or (lambda stage, text: None)
     view = problem.for_solver()  # never the exact solution
-    if view.kind == "burgers":
-        return _burgers(view, obs, tol, lf_coefficients, options, memory, say, started)
     if view.kind == "kolmogorov":
         return _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started)
+    tol = TOL if tol is None else float(tol)  # None: the default of the problem's own kind (2-D has its own)
+    if view.kind == "burgers":
+        return _burgers(view, obs, tol, lf_coefficients, options, memory, say, started)
     opts = {**DEFAULTS, **(options or {})}
     sparsity = _sparsity(obs)
     signature = view.signature()
-    hint = memory.suggest_lf_n(signature, sparsity["sensors"]) if memory else None
+    hint = memory.suggest_lf_n(signature, sparsity["sensors"], tol) if memory else None
     lf_n = int(start_lf_n or hint or opts.get("lf_n") or START_LF_N)
     lf_n = max(2, min(lf_n, int(opts["n"])))
     if hint and not start_lf_n:
@@ -241,6 +254,13 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float =
             reasons.append(f"用了 {budget} 轮的预算，LF 模型还没收敛；停在这里，不再加密")
             action = OUT_OF_BUDGET
             break
+        if ev.residual > RESIDUAL_OK or ev.boundary > 1e-3:
+            # the reconstruction itself breaks the equation or the boundary data: a sensor cannot mend that (v3.1.1)
+            rounds.append(DARound(lf_n, verdict.state, ev.predicted, ev.loso, ev.misfit, change,
+                                  "重构场不满足方程或边界"))
+            reasons.append("同化结果不满足方程或边界条件：先核对方程、系数和边界，补测解决不了")
+            action = MODEL_MISMATCH
+            break
         if ev.misfit > MISFIT_OK:
             rounds.append(DARound(lf_n, verdict.state, ev.predicted, ev.loso, ev.misfit, change,
                                   "LF 已收敛，但读数拟合不到噪声水平"))
@@ -255,12 +275,16 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float =
         break
     report = DAReport(view, tol, verdict.state, action, result, verdict, judged, rounds=rounds, reasons=reasons,
                       lf_n=lf_n, memory_hint=hint)
-    if action in (REQUEST_SENSOR, OUT_OF_BUDGET) and verdict.state != VERIFIED:
+    contradicted = verdict.evidence.misfit > MISFIT_BAD  # out of budget with the data contradicting the model
+    if action in (REQUEST_SENSOR, OUT_OF_BUDGET) and verdict.state != VERIFIED and not contradicted:
         from .active_sensing import recommend
 
         own = posterior(view, obs, result, {**opts, "lf_n": lf_n})
-        report.recommendation = recommend(own, result.u, obs, r_need=verdict.evidence.r_need, report=judged)
-        say("sensor", report.recommendation.text())
+        try:
+            report.recommendation = recommend(own, result.u, obs, r_need=verdict.evidence.r_need, report=judged)
+            say("sensor", report.recommendation.text())
+        except ValueError as exc:  # no free position left
+            report.reasons.append(str(exc))
     report.runtime = time.perf_counter() - started
     if memory is not None:
         memory.add({"signature": signature, "tol": tol, "lf_n": lf_n, "state": report.state, "action": action,
@@ -304,13 +328,16 @@ def _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started) 
     from .kolmogorov_da import TOL as KTOL
     from .kolmogorov_da import SensorAdvice, assimilate_kolmogorov
 
-    tol = KTOL if tol is None or tol == TOL else float(tol)  # the 1-D default means "the 2-D default" here
+    # None means the 2-D default; an explicit tolerance is kept as given, 0.1 included (v3.1.1: 0.1 used to be
+    # read as "not given" and silently became 0.5)
+    tol = KTOL if tol is None else float(tol)
     opts = dict(options or {})
     say("assimilate", "2D Kolmogorov：4D-Var 滚动窗口同化，最后一个窗口做留出传感器重拟合")
     result = assimilate_kolmogorov(view, obs, "mfvar", lf_coefficients, opts, verify=True, tol=tol)
     v = result.info["verdict"]
     last = result.info["per_window"][-1]
-    rounds = [DARound(int(result.info["lf_n"]), v["state"], v["predicted"], None, float(v["misfit"]), None,
+    misfit = float(v["misfit"]) if v["misfit"] is not None else math.nan  # None: no reading in the last window
+    rounds = [DARound(int(result.info["lf_n"]), v["state"], v["predicted"], None, misfit, None,
                       f"{len(result.info['per_window'])} 个窗口，末窗 L-BFGS {last['iterations']} 步")]
     rec = None
     if v["state"] != VERIFIED and v["action"] == REQUEST_SENSOR and v["recommend"] is not None:
@@ -323,5 +350,6 @@ def _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started) 
     if memory is not None:
         memory.add({"signature": view.signature(), "tol": tol, "lf_n": report.lf_n, "state": report.state,
                     "action": action, "rounds": 1, "method": result.method, "misfit": result.obs_misfit,
-                    "sensors": int(obs.sensors().shape[0]), "readings": len(obs), "coverage": float(v["coverage"])})
+                    "sensors": int(obs.sensors().shape[0]), "readings": len(obs),
+                    "coverage": float(v["coverage"]) if v["coverage"] is not None and math.isfinite(v["coverage"]) else None})
     return report

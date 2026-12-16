@@ -128,8 +128,9 @@ def test_four_d_var_beats_the_baselines(case):
         r = assimilate_kolmogorov(case.problem, case.obs, method, case.lf_coefficients, FAST)
         assert r.w.shape == (r.times.size, 64, 64) and np.all(np.isfinite(r.w))
         scores[method] = case.score(r)["space_time"]
-    assert scores["mfvar"] < scores["interp"] < scores["lf"]
-    assert scores["mfvar"] < scores["gappy_pod"]
+    # v3.1.1: with the Nyquist modes dealiased the truth is another turbulent snapshot, on which interpolation
+    # and the LF run come out even (0.659 / 0.659); 4D-Var still beats every baseline
+    assert scores["mfvar"] < min(scores["interp"], scores["lf"], scores["gappy_pod"])
     assert scores["mfvar"] < 0.6
 
 

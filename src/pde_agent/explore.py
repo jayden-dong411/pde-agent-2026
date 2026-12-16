@@ -405,6 +405,7 @@ def _retry_found(agent, notebook: Notebook, can_learn: bool) -> Pick | None:
             continue
         try:
             problem = PDEProblem.from_dict(entry["problem"])
+            agent.equations.complete(problem)  # one saved by an earlier version may break the equation's rules
         except (KeyError, TypeError, ValueError):
             continue
         methods = _methods_for(agent, problem)
@@ -480,6 +481,9 @@ def problem_from_proposal(data: dict, equations: EquationBook) -> tuple[PDEProbl
     else:
         problem = text_problem(kind, str(p.get("equation") or ""), exact, domain, t_final, coefficients, boundary)
     _check_finite(problem)
+    # the equation's own rules (heat needs alpha > 0, ...) before the proposal is ever written down: a bad one
+    # used to be saved first, then crash agent.solve on every restart of exploration (v3.1.1)
+    equations.complete(problem)
     problem.name = "explore:proposal"
     problem.description = title
     return problem, tol
@@ -585,7 +589,10 @@ def explore(agent, steps: int = 4, learn: bool | None = None, propose_new: int |
     else 0); they come after the ladder steps, or earlier when every ladder is done or stuck.
     """
     can_learn = agent.brain is not None if learn is None else bool(learn and agent.brain is not None)
-    proposals = (1 if can_learn else 0) if propose_new is None else (max(0, int(propose_new)) if can_learn else 0)
+    # proposing needs the language model, not the permission to learn methods (v3.1.1: learn=False with
+    # propose_new=2 silently proposed nothing)
+    has_brain = agent.brain is not None
+    proposals = (1 if can_learn else 0) if propose_new is None else (max(0, int(propose_new)) if has_brain else 0)
     notebook = Notebook(Path(agent.home) / "explore.json" if agent.memory.update else None)
     chosen: dict[str, int] = {}
     started = time.monotonic()

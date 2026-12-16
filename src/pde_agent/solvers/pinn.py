@@ -272,7 +272,8 @@ def _diagnostics(problem, net, coef, rank, singular, a_int, z, field, spans, int
     * ``condition``: largest over smallest singular value of the least-squares matrix (the fit's sensitivity);
     * ``residual``: relative PDE residual at the collocation points;
     * ``fresh_residual``: the same at random points the fit did not use (much larger = over-fitting);
-    * ``boundary_error`` / ``initial_error``: largest misfit of the boundary and initial conditions.
+    * ``boundary_error`` / ``initial_error``: largest misfit of the boundary and initial conditions;
+    * ``periodic_error`` (periodic problems): largest difference of the network between opposite ends.
     """
     singular = np.asarray(singular, dtype=float)
     smallest = float(singular[-1]) if singular.size else 0.0
@@ -298,6 +299,16 @@ def _diagnostics(problem, net, coef, rank, singular, a_int, z, field, spans, int
                 g = field("boundary_value", pts)
                 misfit = max(misfit, float(np.max(np.abs(net.rows(net.normalise(*pts)) @ coef - g))))
         out["boundary_error"] = misfit
+    else:
+        # the output grid's last node is overwritten with the first (below), which hides how far the network's
+        # two ends disagree: measure that here so the contract's periodic check sees it (v3.1.1)
+        gap = 0.0
+        for axis in range(problem.dim):
+            lo, hi = spans[axis]
+            left, right = edge_points(axis, lo), edge_points(axis, hi)
+            gap = max(gap, float(np.max(np.abs(net.rows(net.normalise(*left)) @ coef
+                                               - net.rows(net.normalise(*right)) @ coef))))
+        out["periodic_error"] = gap
     if problem.time_dependent:
         pts = edge_points(problem.dim, 0.0)
         u0 = field("initial", pts)

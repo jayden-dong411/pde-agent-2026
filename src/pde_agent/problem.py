@@ -268,7 +268,10 @@ class PDEProblem:
         if name == "initial":
             return exact.subs(T, 0) if exact is not None else None
         if name == "initial_velocity":
-            return sp.diff(exact, T).subs(T, 0) if exact is not None else sp.Integer(0)
+            if exact is None:
+                return sp.Integer(0)
+            velocity = sp.diff(exact, T).subs(T, 0)
+            return velocity.replace(sp.DiracDelta, lambda *args: sp.Integer(0)) if velocity.has(sp.DiracDelta) else velocity
         if name == "source":
             return sp.Integer(0)
         return None
@@ -299,7 +302,12 @@ class PDEProblem:
                 if "initial" not in view._exprs and not self.initial_is_array:
                     filled["initial"] = exact.subs(T, 0)
                 if "initial_velocity" not in view._exprs:
-                    filled["initial_velocity"] = sp.diff(exact, T).subs(T, 0)
+                    # a jump in the exact solution differentiates to DiracDelta, which no field can hold or parse
+                    # back: the derivative almost everywhere drops it (v3.1.1: a copy of the view could not be read)
+                    velocity = sp.diff(exact, T).subs(T, 0)
+                    if velocity.has(sp.DiracDelta):
+                        velocity = velocity.replace(sp.DiracDelta, lambda *args: sp.Integer(0))
+                    filled["initial_velocity"] = velocity
             if self.boundary == "dirichlet" and "boundary_value" not in view._exprs:
                 filled["boundary_value"] = _boundary_interpolant(exact, self.domain)
             for name, expr in filled.items():

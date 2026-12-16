@@ -103,7 +103,7 @@ class ObservationSet:
         buf = io.StringIO()
         writer = csv.writer(buf)
         sigma = self.sigma()
-        names = ["x"] + (["y"] if self.dim > 1 else []) + (["t"] if self.times is not None else []) + ["value", "sigma"]
+        names = ["x", "y", "z"][:self.dim] + (["t"] if self.times is not None else []) + ["value", "sigma"]
         writer.writerow(names)
         for k in range(len(self)):
             row = list(self.coords[k]) + ([self.times[k]] if self.times is not None else []) + [self.values[k], sigma[k]]
@@ -114,7 +114,7 @@ class ObservationSet:
 # --- import ------------------------------------------------------------------------------------------------
 
 
-_ALIASES = {"x": "x", "y": "y", "t": "t", "time": "t", "value": "value", "values": "value", "u": "value",
+_ALIASES = {"x": "x", "y": "y", "z": "z", "t": "t", "time": "t", "value": "value", "values": "value", "u": "value",
             "sigma": "sigma", "std": "sigma", "noise_std": "sigma"}
 
 
@@ -132,13 +132,19 @@ def from_records(rows: list[dict], noise_std: float | None = None) -> Observatio
         if "x" not in named or "value" not in named:
             raise ValueError(f"each observation needs x and value, got {sorted(row)}")
         clean.append(named)
-    has_y = all("y" in r for r in clean)
-    has_t = all("t" in r for r in clean)
-    if any("t" in r for r in clean) and not has_t:
-        raise ValueError("either every observation has a time t or none has")
-    coords = np.array([[r["x"]] + ([r["y"]] if has_y else []) for r in clean])
+    # a column that only some rows fill is an error, never silently dropped (v3.1.1: a partial y or sigma
+    # column used to turn 2-D readings into 1-D ones, or throw away every given sigma)
+    for name, what in (("t", "a time t"), ("y", "a coordinate y"), ("z", "a coordinate z"), ("sigma", "a sigma")):
+        if any(name in r for r in clean) and not all(name in r for r in clean):
+            raise ValueError(f"either every observation has {what} or none has")
+    has_y = "y" in clean[0]
+    has_z = "z" in clean[0]
+    if has_z and not has_y:
+        raise ValueError("a coordinate z needs y as well")
+    has_t = "t" in clean[0]
+    coords = np.array([[r["x"]] + ([r["y"]] if has_y else []) + ([r["z"]] if has_z else []) for r in clean])
     sigma: float | np.ndarray
-    if all("sigma" in r for r in clean):
+    if "sigma" in clean[0]:
         sigma = np.array([r["sigma"] for r in clean])
     else:
         sigma = 0.0 if noise_std is None else float(noise_std)
@@ -147,9 +153,19 @@ def from_records(rows: list[dict], noise_std: float | None = None) -> Observatio
 
 
 def from_csv(path_or_text: str | Path, noise_std: float | None = None) -> ObservationSet:
-    """A CSV with a header row: ``x[,y][,t],value[,sigma]``."""
-    text = Path(path_or_text).read_text(encoding="utf-8") if _is_path(path_or_text) else str(path_or_text)
-    reader = csv.DictReader(io.StringIO(text))
+    """A CSV with a header row: ``x[,y][,t],value[,sigma]``, from a file or as text.
+
+    Text from outside (the web page) goes to ``from_csv_text``: here a one-line string naming a file is read
+    as that file."""
+    if _is_path(path_or_text):
+        return from_csv_text(Path(path_or_text).read_text(encoding="utf-8"), noise_std)
+    return from_csv_text(str(path_or_text), noise_std)
+
+
+def from_csv_text(text: str, noise_std: float | None = None) -> ObservationSet:
+    """CSV readings given as text, never a file name: what a request body holds (v3.1.1: the web page's CSV box
+    went through ``from_csv``, so a one-line path in it was read from the disk)."""
+    reader = csv.DictReader(io.StringIO(str(text)))
     try:
         rows = list(reader)
     except csv.Error as exc:
@@ -173,8 +189,10 @@ def from_json(path_or_data, noise_std: float | None = None) -> ObservationSet:
         raise ValueError("observation JSON needs columns x, values (and t) or a list of records")
     values = data.get("values", data.get("value", data.get("u")))
     x = np.asarray(data["x"], dtype=float)
-    coords = np.stack([x, np.asarray(data["y"], dtype=float)], axis=1) if "y" in data else x[:, None]
-    sigma = data.get("noise_std", data.get("sigma", noise_std if noise_std is not None else 0.0))
+    # a null column counts as absent (v3.1.1)
+    coords = np.stack([x, np.asarray(data["y"], dtype=float)], axis=1) if data.get("y") is not None else x[:, None]
+    sigma = next((data[k] for k in ("noise_std", "sigma") if data.get(k) is not None),
+                 noise_std if noise_std is not None else 0.0)
     return ObservationSet(coords, values, data.get("t"), sigma)
 
 
@@ -188,7 +206,7 @@ def load(path: str | Path, noise_std: float | None = None) -> ObservationSet:
 def _is_path(value) -> bool:
     if isinstance(value, Path):
         return True
-    return "\n" not in str(value) and len(str(value)) < 4096 and Path(str(value)).exists()
+    return "\n" not in str(value) and len(str(value)) < 4096 and Path(str(value)).is_file()
 
 
 # --- the observation operator ------------------------------------------------------------------------------
@@ -212,6 +230,8 @@ def operator(x: np.ndarray, obs: ObservationSet, times: np.ndarray | None = None
     x = np.asarray(x, dtype=float)
     if obs.dim != 1:
         raise ValueError("only 1-D observation operators so far")
+    if x.size < 2:
+        raise ValueError("the grid needs at least two nodes")
     m = len(obs)
     left, w = _linear_weights(x, obs.coords[:, 0])
     rows = np.repeat(np.arange(m), 2)
@@ -249,8 +269,12 @@ def check_inside(obs: ObservationSet, domain: list[tuple[float, float]], t_final
 
 
 def split_loso(obs: ObservationSet) -> Iterator[tuple[ObservationSet, ObservationSet]]:
-    """Leave one sensor out: (training readings, readings of the left-out sensor), one pair per sensor."""
+    """Leave one sensor out: (training readings, readings of the left-out sensor), one pair per sensor.
+
+    With a single sensor there is no split (nothing would be left to train on): no pairs."""
     index = obs.sensor_index()
+    if index.max() + 1 < 2:
+        return
     for s in range(index.max() + 1):
         yield obs.subset(index != s), obs.subset(index == s)
 
@@ -259,6 +283,8 @@ def k_fold_sensors(obs: ObservationSet, k: int = 5, seed: int = 0) -> Iterator[t
     """K folds over sensors (all readings of a sensor go to the same fold)."""
     index = obs.sensor_index()
     count = index.max() + 1
+    if count < 2:  # one sensor: no fold could train on anything
+        return
     k = max(2, min(int(k), count))
     order = np.random.default_rng(seed).permutation(count)
     folds = np.array_split(order, k)

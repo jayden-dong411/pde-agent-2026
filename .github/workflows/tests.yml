@@ -34,6 +34,7 @@ jobs:
       - run: pde-agent eval --da --gate --json eval-da.json
       - run: pde-agent eval --da --burgers --gate
       - run: pde-agent eval --da --agent --gate
+      - run: pde-agent eval --da --kolmogorov --gate
       - uses: actions/upload-artifact@v4
         if: always()
         with:

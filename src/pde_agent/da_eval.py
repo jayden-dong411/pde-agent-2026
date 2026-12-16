@@ -260,3 +260,101 @@ def run_agent_eval(tol: float = TOL, seeds=SEEDS, budget: int | None = None, sta
         "actions": actions,
     }
     return {"tol": tol, "cases": rows, "summary": summary}
+
+
+def with_sensor_2d(case, obs: ObservationSet, x: float, y: float) -> ObservationSet:
+    """2-D: the readings plus one more vorticity sensor at (x, y), read from the hidden truth at the same times."""
+    from .kolmogorov_da import operator
+
+    times = np.unique(obs.times)
+    row = operator(case.frames.shape[-1], np.array([[x, y]]))
+    clean = np.array([float((row @ f.ravel())[0]) for f in case.truth_at(times)])
+    sigma = float(np.max(obs.sigma()))
+    values = clean + np.random.default_rng(NEW_SENSOR_SEED + 7919).normal(0.0, sigma, clean.size)
+    return ObservationSet(np.vstack([obs.coords, np.tile([x, y], (times.size, 1))]), np.concatenate([obs.values, values]),
+                          np.concatenate([obs.times, times]),
+                          obs.noise_std if np.ndim(obs.noise_std) == 0 else np.concatenate([obs.sigma(), np.full(times.size, sigma)]))
+
+
+# --- v3.1.0: 2-D Kolmogorov flow ---------------------------------------------------------------------------
+
+KOLMOGOROV_CASES = (  # (group, layout, sensors, seed)
+    ("sufficient", "uniform", 256, 0),
+    ("sufficient", "uniform", 256, 1),
+    ("moderate", "uniform", 144, 0),
+    ("under", "uniform", 36, 0),
+    ("under", "random", 64, 1),
+    ("under", "eccentric", 256, 0),
+    ("under", "occluded", 256, 1),
+)
+KOLMOGOROV_T = 2.0  # two 4D-Var windows
+
+
+def kolmogorov_row(spec: tuple, tol: float | None = None, t_final: float = KOLMOGOROV_T) -> dict:
+    """One 2-D case: every method, the verdict on 4D-Var's last window, then (only then) the hidden truth."""
+    from .da_exam import kolmogorov_case
+    from .kolmogorov_da import TOL as KTOL
+    from .kolmogorov_da import assimilate_kolmogorov
+
+    group, kind, sensors, seed = spec
+    tol = KTOL if tol is None else float(tol)
+    case = kolmogorov_case(seed=seed, sensors=sensors, kind=kind, t_final=t_final)
+    result = assimilate_kolmogorov(case.problem, case.obs, "mfvar", case.lf_coefficients, verify=True, tol=tol)
+    verdict = result.info["verdict"]
+    baselines = {m: assimilate_kolmogorov(case.problem, case.obs, m, case.lf_coefficients)
+                 for m in ("lf", "interp", "gappy_pod")}
+    score = case.score(result)  # the truth, only now
+    row = {"name": case.name, "group": group, "layout": kind, "sensors": int(len(case.obs.sensors())),
+           "seed": seed, "state": verdict["state"], "action": verdict["action"], "predicted": verdict["predicted"],
+           "misfit": verdict["misfit"], "coverage": verdict["coverage"], "recommend": verdict["recommend"],
+           "error": score["space_time"], "last_window": score["last_window"], "velocity": score["velocity"],
+           "runtime": result.runtime, "seconds_per_frame": result.info["seconds_per_frame"]}
+    for name, other in baselines.items():
+        row[name] = case.score(other)["space_time"]
+        row[f"{name}_velocity"] = case.score(other)["velocity"]
+    row["false_verified"] = verdict["state"] == VERIFIED and score["last_window"] > tol
+    row["beats_all"] = all(row["error"] < row[m] for m in baselines)
+    return row
+
+
+def run_kolmogorov_eval(tol: float | None = None, cases=KOLMOGOROV_CASES, workers: int | None = None,
+                        progress=None) -> dict:
+    """The 2-D exam: 4D-Var against LF, interpolation and LF-Gappy POD at Re 1000, and the three-state verdict.
+    Cases run in parallel processes (each one is single-threaded numpy/scipy)."""
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+
+    from .kolmogorov_da import TOL as KTOL
+
+    tol = KTOL if tol is None else float(tol)
+    workers = workers or min(len(cases), os.cpu_count() or 1)
+    rows = []
+    start = time.perf_counter()
+    if workers <= 1:
+        for spec in cases:
+            rows.append(kolmogorov_row(spec, tol))
+            if progress:
+                progress(rows[-1])
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for row in pool.map(kolmogorov_row, cases, [tol] * len(cases)):
+                rows.append(row)
+                if progress:
+                    progress(row)
+    under = [r for r in rows if r["group"] == "under"]
+
+    def median(key):
+        return float(np.median([r[key] for r in rows]))
+
+    summary = {
+        "cases": len(rows), "tol": tol, "wall_seconds": time.perf_counter() - start,
+        "verified": sum(r["state"] == VERIFIED for r in rows),
+        "false_verified": sum(r["false_verified"] for r in rows),
+        "under_flagged": sum(r["state"] != VERIFIED for r in under), "under": len(under),
+        "beats_all": sum(r["beats_all"] for r in rows),
+        "median": {m: median(m) for m in ("error", "lf", "interp", "gappy_pod")},
+        "median_velocity": {m: median(k) for m, k in (("mfvar", "velocity"), ("lf", "lf_velocity"),
+                                                      ("interp", "interp_velocity"), ("gappy_pod", "gappy_pod_velocity"))},
+        "max_seconds_per_frame": max(r["seconds_per_frame"] for r in rows),
+    }
+    return {"tol": tol, "cases": rows, "summary": summary}

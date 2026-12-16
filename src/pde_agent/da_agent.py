@@ -16,6 +16,11 @@ The rounds are bounded (``budget``, default ``BUDGET``; the LF grid never exceed
 keeps its three states: a CANDIDATE answer stays CANDIDATE (it is still the best estimate) and the action
 says what is missing.
 
+2-D Kolmogorov flow (v3.1.0) goes to ``kolmogorov_da``: 4D-Var in rolling windows on the medium grid, and the
+three-state verdict on the last window from held-out sensor refits and sensor coverage (no LF refinement
+round: the LF model is only a baseline there). Its tolerance is its own (``kolmogorov_da.TOL``), because a
+point reading of vorticity sees eddies no affordable grid carries.
+
 Burgers (nonlinear) has no posterior yet, so it is never VERIFIED: the agent runs one window, and when the
 readings are not fitted to the noise (the model is off) it switches to rolling short windows and keeps them
 if they fit better.
@@ -168,7 +173,8 @@ class DAReport:
                     "misfit": self.verdict.evidence.misfit, "r_star": self.verdict.evidence.r_star,
                     "r_need": self.verdict.evidence.r_need, "reasons": self.verdict.reasons},
                 "recommendation": None if rec is None else {
-                    "x": rec.x, "predicted_before": rec.predicted_before, "predicted_after": rec.predicted_after}}
+                    "x": rec.x, "y": getattr(rec, "y", None), "predicted_before": rec.predicted_before,
+                    "predicted_after": rec.predicted_after}}
 
 
 # --- the loop -------------------------------------------------------------------------------------------
@@ -199,6 +205,8 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float =
     view = problem.for_solver()  # never the exact solution
     if view.kind == "burgers":
         return _burgers(view, obs, tol, lf_coefficients, options, memory, say, started)
+    if view.kind == "kolmogorov":
+        return _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started)
     opts = {**DEFAULTS, **(options or {})}
     sparsity = _sparsity(obs)
     signature = view.signature()
@@ -290,3 +298,30 @@ def _burgers(view, obs, tol, lf_coefficients, options, memory, say, started) -> 
                     "misfit": result.obs_misfit, **_sparsity(obs)})
     return report
 
+
+
+def _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started) -> DAReport:
+    from .kolmogorov_da import TOL as KTOL
+    from .kolmogorov_da import SensorAdvice, assimilate_kolmogorov
+
+    tol = KTOL if tol is None or tol == TOL else float(tol)  # the 1-D default means "the 2-D default" here
+    opts = dict(options or {})
+    say("assimilate", "2D Kolmogorov：4D-Var 滚动窗口同化，最后一个窗口做留出传感器重拟合")
+    result = assimilate_kolmogorov(view, obs, "mfvar", lf_coefficients, opts, verify=True, tol=tol)
+    v = result.info["verdict"]
+    last = result.info["per_window"][-1]
+    rounds = [DARound(int(result.info["lf_n"]), v["state"], v["predicted"], None, float(v["misfit"]), None,
+                      f"{len(result.info['per_window'])} 个窗口，末窗 L-BFGS {last['iterations']} 步")]
+    rec = None
+    if v["state"] != VERIFIED and v["action"] == REQUEST_SENSOR and v["recommend"] is not None:
+        rec = SensorAdvice(v["recommend"][0], v["recommend"][1], v["recommend_why"] or "", v["predicted"])
+    reasons = list(v["reasons"]) or [f"留出估计误差 {v['predicted']:.3g} ≤ tol/2，读数拟合 {v['misfit']:.3g}σ，"
+                                     f"传感器覆盖全域（最大空洞 {v['coverage']:.2f}）"]
+    action = DONE if v["state"] == VERIFIED else v["action"]
+    report = DAReport(view, tol, v["state"], action, result, recommendation=rec, rounds=rounds, reasons=reasons,
+                      lf_n=int(result.info["lf_n"]), runtime=time.perf_counter() - started)
+    if memory is not None:
+        memory.add({"signature": view.signature(), "tol": tol, "lf_n": report.lf_n, "state": report.state,
+                    "action": action, "rounds": 1, "method": result.method, "misfit": result.obs_misfit,
+                    "sensors": int(obs.sensors().shape[0]), "readings": len(obs), "coverage": float(v["coverage"])})
+    return report

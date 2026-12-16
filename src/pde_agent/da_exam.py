@@ -168,3 +168,137 @@ def burgers_case(seed: int = 0, sensors: int = 6, kind: str = "uniform", nu: flo
     case.obs = sample(case.truth, layout(kind, sensors, seed=seed), times, noise * top,
                       seed=seed if noise_seed is None else noise_seed)
     return case
+
+
+# --- 2-D Kolmogorov flow: the truth is a fine pseudo-spectral run the assimilator never gets ------------------
+
+
+@dataclass
+class KolmogorovCase:
+    """Vorticity of 2-D Kolmogorov flow on [0, 2 pi]^2. The truth is a 128 x 128 run from a spun-up state; the
+    assimilator works on its own 64 x 64 model and gets only the background (large scales, with errors)."""
+
+    name: str
+    problem: PDEProblem
+    obs: ObservationSet
+    lf_coefficients: dict
+    times: np.ndarray = field(repr=False)  # hidden: the truth's frames
+    frames: np.ndarray = field(repr=False)  # hidden: (frames, 128, 128)
+    Re: float = 1000.0
+    layout: str = "uniform"
+
+    def truth_at(self, times: np.ndarray) -> np.ndarray:
+        """The hidden truth at the given times: a kept frame, or a short fine run on from the frame before."""
+        from .kolmogorov import Grid
+
+        out = []
+        for t in np.asarray(times, dtype=float):
+            i = int(np.argmin(np.abs(self.times - t)))
+            if abs(self.times[i] - t) <= 1e-9:
+                out.append(self.frames[i])
+                continue
+            i = int(np.searchsorted(self.times, t) - 1)
+            if i < 0 or t > self.times[-1] + 1e-9:
+                raise ValueError(f"no truth at t = {t}")
+            out.append(Grid.for_problem(self.frames.shape[-1], self.problem).run(self.frames[i], [self.times[i], t])[-1])
+        return np.stack(out)
+
+    def score(self, result) -> dict:
+        """Relative L2 errors on the resolved band of ``result``'s grid: over all frames, over the last window's
+        frames (without its start: what the verdict speaks about), and of the velocity over all frames."""
+        from . import kolmogorov_da as kd
+
+        truth = self.truth_at(result.times)
+        out = {"space_time": kd.score(truth, result.w, result.n), "velocity": kd.velocity_score(truth, result.w, result.n)}
+        last = result.info.get("last_window")
+        if last is not None:
+            keep = result.times > last["t0"] + 1e-9
+            out["last_window"] = kd.score(truth[keep], result.w[keep], result.n)
+        return out
+
+
+_SPUN_UP: dict = {}
+
+
+def kolmogorov_state(seed: int = 0, Re: float = 1000.0, drag: float = 0.1, kf: int = 4) -> np.ndarray:
+    """A statistically steady 128 x 128 vorticity field: 40 time units at 64 x 64 from a random field, then 5 at
+    128 x 128 (about 10 s; kept per process)."""
+    from .kolmogorov import Grid, random_field, resample
+
+    key = (int(seed), float(Re), float(drag), int(kf))
+    if key not in _SPUN_UP:
+        coarse, fine = Grid(64, 1.0 / Re, drag, kf), Grid(128, 1.0 / Re, drag, kf)
+        w = coarse.run(random_field(64, seed, size=3.0), [0.0, 40.0])[-1]
+        _SPUN_UP[key] = fine.run(resample(w, 128), [0.0, 5.0])[-1]
+    return _SPUN_UP[key].copy()
+
+
+def layout_2d(kind: str, m: int, seed: int = 0) -> np.ndarray:
+    """Sensor positions in [0, 2 pi)^2. ``uniform``: a jittered grid (round(sqrt m)^2 sensors); ``random``;
+    ``eccentric``: a jittered grid squeezed into one quarter; ``occluded``: the jittered grid without the band
+    0.35 < x / 2 pi < 0.75."""
+    from .kolmogorov import L
+
+    if kind not in LAYOUTS:
+        raise ValueError(f"layout must be one of {LAYOUTS}")
+    rng = np.random.default_rng(seed + 31)
+    s = max(1, int(round(math.sqrt(m))))
+    nodes = (np.arange(s) + 0.5) / s
+    xx, yy = np.meshgrid(nodes, nodes)
+    grid = np.c_[xx.ravel(), yy.ravel()] + rng.uniform(-0.3, 0.3, (s * s, 2)) / s
+    if kind == "random":
+        unit = rng.uniform(0.0, 1.0, (m, 2))
+    elif kind == "eccentric":
+        unit = 0.5 * grid
+    elif kind == "occluded":
+        unit = grid[(grid[:, 0] < 0.35) | (grid[:, 0] > 0.75)]
+    else:
+        unit = grid
+    return np.mod(unit, 1.0) * L
+
+
+def kolmogorov_case(seed: int = 0, sensors: int = 144, kind: str = "uniform", Re: float = 1000.0,
+                    t_final: float = 2.0, every: float = 0.1, noise: float = 0.01, background_error: float = 0.3,
+                    known_k: int = 4, bias: float = 0.5, drag: float = 0.1, kf: int = 4,
+                    noise_seed: int | None = None) -> KolmogorovCase:
+    """One 2-D exam. Readings every ``every`` time units at every sensor (noise std ``noise`` x max|truth|); the
+    background is the truth's initial field cut to |k| <= ``known_k`` with complex errors of ``background_error``
+    of each coefficient, given as a formula; the LF model runs with Re_LF = Re / (1 + bias) on its own grid."""
+    from scipy import fft as sfft
+
+    from .kolmogorov import L, Grid
+
+    w0 = kolmogorov_state(seed, Re, drag, kf)
+    g = Grid(128, 1.0 / Re, drag, kf)
+    count = int(round(t_final / every))
+    times = np.round(every * np.arange(count + 1), 12)
+    frames = g.run(w0, times)
+    rng = np.random.default_rng(seed + 1000)
+    coef = sfft.rfft2(w0) / 128**2
+    k = np.sqrt(g.k2)
+    low = (k > 0) & (k <= known_k + 0.5)
+    err = (rng.normal(size=coef.shape) + 1j * rng.normal(size=coef.shape)) / math.sqrt(2)
+    guess = np.where(low, coef + background_error * np.abs(coef) * err, 0.0)
+    terms = []
+    ky_of = np.rint(np.fft.fftfreq(128, 1.0 / 128)).astype(int)
+    for j, i in zip(*np.nonzero(guess)):
+        kx, ky = int(i), int(ky_of[j])
+        if kx == 0 and ky < 0:
+            continue  # the mirror of a kept term
+        c = 2.0 * guess[j, i]
+        terms.append(f"({float(c.real)!r})*cos({kx}*x + {ky}*y) + ({float(-c.imag)!r})*sin({kx}*x + {ky}*y)")
+    problem = PDEProblem(kind="kolmogorov", domain=[(0.0, L), (0.0, L)], boundary="periodic", t_final=t_final,
+                         coefficients={"Re": Re, "drag": drag, "kf": kf}, initial=" + ".join(terms),
+                         equation="w_t + u*w_x + v*w_y = (w_xx + w_yy)/Re - drag*w - kf*cos(kf*y)",
+                         name=f"kolmogorov-da-{kind}-{sensors}-{seed}")
+    positions = layout_2d(kind, sensors, seed)
+    from .kolmogorov_da import operator
+
+    H = operator(128, positions)
+    read = times[1:]
+    clean = np.concatenate([H @ frames[f].ravel() for f in range(1, times.size)])
+    sigma = noise * float(np.max(np.abs(frames)))
+    noise_rng = np.random.default_rng((seed if noise_seed is None else noise_seed) + 7919)
+    obs = ObservationSet(np.tile(positions, (read.size, 1)), clean + noise_rng.normal(0.0, sigma, clean.size),
+                         np.repeat(read, positions.shape[0]), sigma)
+    return KolmogorovCase(problem.name, problem, obs, {"Re": Re / (1 + bias)}, times, frames, Re, kind)

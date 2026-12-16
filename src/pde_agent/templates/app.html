@@ -352,6 +352,12 @@ th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 .da-slider { display: flex; align-items: center; gap: 12px; font-size: 13px; color: var(--muted); }
 .da-slider input { flex: 1; }
 .da-rec { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 12px 14px; border-radius: var(--r-inner); background: var(--warn-soft); }
+.da-maps { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
+.da-maps figure { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.da-maps canvas { width: 100%; aspect-ratio: 1; border-radius: 10px; box-shadow: 0 0 0 1px var(--glass-rim); background: var(--track); }
+.da-maps figcaption { font-size: 13px; color: var(--muted); }
+.da-scale { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); flex-wrap: wrap; }
+.da-scale i { display: inline-block; width: 160px; height: 10px; border-radius: 5px; background: linear-gradient(90deg, #3b4cc0, #8db0fe, #f2f2f2, #f49a7b, #b40426); }
 .da-rounds { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .explore-steps { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .explore-steps li.bad { color: var(--bad); }
@@ -701,14 +707,14 @@ y2' = -y1</textarea>
       <h2 id="assim-title">稀疏同化</h2>
       <span id="assim-note">低保真粗解 + 稀疏带噪传感器 + 方程 → 细网格时空场，并判断能不能信</span>
     </div>
-    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。有轮数预算，用完就停。热方程给出可信 / 候选 / 拒答三种判定；Burgers 是非线性方程，暂时没有后验，只给候选答案。</p>
+    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。有轮数预算，用完就停。热方程给出可信 / 候选 / 拒答三种判定；Burgers 是非线性方程，暂时没有后验，只给候选答案。2D Kolmogorov 流用 4D-Var 按时间窗滚动同化，靠留出传感器重拟合和传感器覆盖来判定，一次要算一到两分钟。</p>
     <div class="segmented" role="tablist" aria-label="数据来源" style="align-self: flex-start; min-width: 300px">
       <button role="tab" id="da-tab-demo" aria-selected="true">内置算例</button>
       <button role="tab" id="da-tab-data" aria-selected="false">我的数据</button>
     </div>
     <div class="da-controls" id="da-demo">
       <div class="field"><label for="da-eq">方程</label>
-        <select id="da-eq"><option value="heat">热方程</option><option value="burgers">黏性 Burgers</option></select></div>
+        <select id="da-eq"><option value="heat">热方程</option><option value="burgers">黏性 Burgers</option><option value="kolmogorov">2D Kolmogorov 流（Re 1000）</option></select></div>
       <div class="field"><label for="da-layout">布点</label>
         <select id="da-layout"><option value="uniform">均匀</option><option value="random">随机</option><option value="eccentric">偏心（挤在前 30%）</option><option value="occluded">中间有缺口</option></select></div>
       <div class="field"><label for="da-sensors">传感器</label><input type="number" id="da-sensors" value="6" min="1" max="20"></div>
@@ -723,7 +729,7 @@ y2' = -y1</textarea>
         <textarea id="da-csv" spellcheck="false" placeholder="x,t,value,sigma&#10;0.25,0.1,0.61,0.01&#10;…"></textarea></div>
     </div>
     <div class="da-controls">
-      <div class="field"><label for="da-tol">精度要求 <span>· 全时空相对 L2</span></label><input type="number" id="da-tol" value="0.1" min="0.001" max="1" step="0.01"></div>
+      <div class="field"><label for="da-tol">精度要求 <span id="da-tol-note">· 全时空相对 L2</span></label><input type="number" id="da-tol" value="0.1" min="0.001" max="1" step="0.01"></div>
       <div class="field"><label for="da-budget">预算</label>
         <select id="da-budget"><option value="1">1 轮</option><option value="2">2 轮</option><option value="3" selected>3 轮</option><option value="4">4 轮</option><option value="6">6 轮</option></select></div>
       <button type="button" class="go" id="da-go">交给 agent 同化</button>
@@ -734,6 +740,8 @@ y2' = -y1</textarea>
       <div class="result-head"><span class="badge" id="da-badge"></span><span class="result-meta" id="da-action"></span></div>
       <div class="stats" id="da-stats"></div>
       <div id="da-plot"></div>
+      <div class="da-maps hidden" id="da-maps"></div>
+      <div class="da-scale hidden" id="da-scale"></div>
       <div class="da-slider"><span>时刻</span><input type="range" id="da-frame" min="0" max="0" value="0" aria-label="选择时刻"><span id="da-t"></span></div>
       <div class="da-rec hidden" id="da-rec"></div>
       <ol class="da-rounds" id="da-rounds"></ol>
@@ -1851,9 +1859,89 @@ function bandChart(xs, f, sensors, recX, box) {
   return el("figure", {}, el("div", { class: "fig-head" }, el("figcaption", {}, `t = ${fmt(f.t)} 时的 u(x)`), legend), svg);
 }
 
+const COOLWARM = [[59, 76, 192], [141, 176, 254], [242, 242, 242], [244, 154, 123], [180, 4, 38]];
+function coolwarm(v) {  // v in [-1, 1]
+  const s = (Math.max(-1, Math.min(1, v)) + 1) / 2 * (COOLWARM.length - 1);
+  const i = Math.min(COOLWARM.length - 2, Math.floor(s)), f = s - i;
+  return COOLWARM[i].map((c, k) => Math.round(c + (COOLWARM[i + 1][k] - c) * f));
+}
+
+function heatMap(field, scale, r, title, marks) {
+  const n = field.length, size = 320;
+  const small = document.createElement("canvas");
+  small.width = n; small.height = n;
+  const img = small.getContext("2d").createImageData(n, n);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const [cr, cg, cb] = coolwarm(field[j][i] / scale);
+    const p = ((n - 1 - j) * n + i) * 4;  // y up
+    img.data[p] = cr; img.data[p + 1] = cg; img.data[p + 2] = cb; img.data[p + 3] = 255;
+  }
+  small.getContext("2d").putImageData(img, 0, 0);
+  const canvas = el("canvas", { width: size, height: size, role: "img", "aria-label": title });
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(small, 0, 0, size, size);
+  const px = (x) => x / r.L * size, py = (y) => size - y / r.L * size;
+  if (marks) {
+    ctx.fillStyle = "rgba(20, 24, 31, .85)";
+    for (const [sx, sy] of r.sensors) { ctx.beginPath(); ctx.arc(px(sx), py(sy), 2.4, 0, 2 * Math.PI); ctx.fill(); }
+    const rec = r.report.recommendation;
+    if (rec && rec.y !== null && rec.y !== undefined) {
+      ctx.strokeStyle = "#e8a33d"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(px(rec.x), py(rec.y), 10, 0, 2 * Math.PI); ctx.stroke();
+    }
+  }
+  return el("figure", {}, el("figcaption", {}, title), canvas);
+}
+
+function da2Draw() {
+  const r = da.data, f = r.frames[da.frame];
+  $("da-t").textContent = `t = ${fmt(f.t)}`;
+  const ref = f.truth || f.w;
+  const flat = ref.flat().map(Math.abs).sort((a, b) => a - b);
+  const scale = Math.max(flat[Math.floor(flat.length * 0.99)] || 1, 1e-6);
+  const maps = [];
+  if (f.truth) maps.push(heatMap(f.truth, scale, r, "隐藏真值（截到 64² 能分辨的尺度）", false));
+  maps.push(heatMap(f.lf, scale, r, "低保真（32² 粗网格，偏 Re）", false));
+  maps.push(heatMap(f.w, scale, r, "同化结果（4D-Var）· 点 = 传感器", true));
+  if (f.truth) maps.push(heatMap(f.w.map((row, j) => row.map((v, i) => v - f.truth[j][i])), scale, r, "同化 − 真值", false));
+  $("da-maps").replaceChildren(...maps);
+  $("da-scale").replaceChildren(el("span", {}, `涡量 ω：${fmt(-scale)}`), el("i"), el("span", {}, fmt(scale)),
+    el("span", { class: "hint" }, r.report.recommendation ? "橙色圈：建议补测的位置" : ""));
+}
+
+function da2Show(r) {
+  const rep = r.report, v = r.verdict;
+  $("da-plot").replaceChildren();
+  $("da-maps").classList.remove("hidden");
+  $("da-scale").classList.remove("hidden");
+  const truth = r.true_error !== undefined ? [stat("隐藏真值误差", `${fmt(r.true_last_window)}`,
+    `末窗涡量；全时段 ${fmt(r.true_error)}，速度 ${fmt(r.true_velocity)}（判定之后才拿真值打分）`)] : [];
+  $("da-stats").replaceChildren(
+    stat("留出估计误差", v.predicted !== null ? fmt(v.predicted) : "-", `末窗涡量相对 L2；可信要 ≤ tol/2 = ${fmt(v.tol / 2)}`, true),
+    stat("读数拟合", `${fmt(v.misfit)}σ`, "σ 含噪声和网格看不到的小涡"),
+    stat("最大空洞", fmt(v.coverage), `离最近传感器的最远距离，可信要 ≤ ${fmt(v.coverage_needed)}`),
+    stat("每帧耗时", `${fmt(r.seconds_per_frame, 2)} 秒`, `共 ${fmt(r.runtime, 1)} 秒，${r.windows.length} 个窗口`), ...truth);
+  $("da-rounds").replaceChildren(...r.windows.map((w) => el("li", {}, `窗口 [${fmt(w.t0)}, ${fmt(w.t1)}]：L-BFGS ${w.iterations} 步，${w.readings} 个读数，拟合 ${fmt(w.misfit)}σ`)));
+  $("da-reasons").replaceChildren(...rep.reasons.map((l) => el("p", { class: "hint" }, l)));
+  const rec = rep.recommendation, box = $("da-rec");
+  box.classList.toggle("hidden", !rec);
+  if (rec) {
+    const parts = [el("span", {}, `建议下一个传感器放在 (x, y) = (${fmt(rec.x)}, ${fmt(rec.y)})：${v.recommend_why || ""}`)];
+    if (r.demo) {
+      const b = el("button", { type: "button", class: "plain-btn" }, "在这里模拟补测并重算");
+      b.addEventListener("click", () => { da.added.push([rec.x, rec.y]); daRun(); });
+      parts.push(b);
+    }
+    if (da.added.length) parts.push(el("span", { class: "hint" }, `已模拟补测 ${da.added.length} 次`));
+    box.replaceChildren(...parts);
+  }
+}
+
 function daDraw() {
   const r = da.data;
   if (!r) return;
+  if (r.dim === 2) { da2Draw(); return; }
   const f = r.frames[da.frame];
   $("da-t").textContent = `t = ${fmt(f.t)}`;
   const rec = r.report.recommendation;
@@ -1867,10 +1955,13 @@ function daShow(r) {
   $("da-badge").className = "badge " + cls;
   $("da-badge").textContent = name;
   $("da-action").textContent = r.text.split("\n")[0].replace(/^判定：[^；]*；/, "");
-  const v = rep.verdict;
+  const two = r.dim === 2;
+  if (!two) { $("da-maps").classList.add("hidden"); $("da-scale").classList.add("hidden"); }
+  const v = two ? null : rep.verdict;
   const truth = r.true_error !== undefined ? [stat("隐藏真值误差", fmt(r.true_error), "算例才有：判定之后才拿真值打分")] : [];
   const rounds = `${rep.rounds.length} 轮，${fmt(rep.runtime, 2)} 秒`;
-  if (v) $("da-stats").replaceChildren(
+  if (two) da2Show(r);
+  else if (v) $("da-stats").replaceChildren(
     stat("预测误差", fmt(v.predicted), `后验给出的全时空相对 L2（精度要求 ${fmt(rep.tol)}）`, true),
     stat("留一传感器", v.loso !== null ? fmt(v.loso) : "-", "去掉一个传感器后预测它的读数"),
     stat("读数拟合", `${fmt(v.misfit)}σ`, "≈1 说明拟合到噪声水平"),
@@ -1883,11 +1974,13 @@ function daShow(r) {
       stat("低保真网格", String(rep.lf_n), rounds), ...truth);
   }
   const lines = r.text.split("\n").slice(1).map((line) => line.trim());
-  $("da-rounds").replaceChildren(...lines.filter((l) => l.startsWith("第")).map((l) => el("li", {}, l)));
-  $("da-reasons").replaceChildren(...rep.reasons.map((l) => el("p", { class: "hint" }, l)));
-  const rec = rep.recommendation;
+  if (!two) {
+    $("da-rounds").replaceChildren(...lines.filter((l) => l.startsWith("第")).map((l) => el("li", {}, l)));
+    $("da-reasons").replaceChildren(...rep.reasons.map((l) => el("p", { class: "hint" }, l)));
+  }
+  const rec = two ? null : rep.recommendation;
   const box = $("da-rec");
-  box.classList.toggle("hidden", !rec);
+  if (!two) box.classList.toggle("hidden", !rec);
   if (rec) {
     const parts = [el("span", {}, `建议下一个传感器放在 x = ${fmt(rec.x)}：预测误差 ${fmt(rec.predicted_before)} → ${fmt(rec.predicted_after)}`)];
     if (r.demo) {
@@ -1915,7 +2008,8 @@ async function daRun() {
   } else { body.problem = $("da-problem").value; body.csv = $("da-csv").value; }
   $("da-go").disabled = true;
   $("da-error").classList.add("hidden");
-  $("da-status").textContent = "agent 正在同化、判定……";
+  $("da-status").textContent = $("da-eq").value === "kolmogorov" && da.source === "demo"
+    ? "agent 正在同化、判定（2D：生成 128² 真值约 10 秒，两个窗口的 4D-Var 加三次留出重拟合，一到两分钟）……" : "agent 正在同化、判定……";
   $("da-status").classList.remove("hidden");
   try { daShow(await api("/api/assimilate", body)); }
   catch (e) { $("da-error").textContent = e.message; $("da-error").classList.remove("hidden"); }
@@ -1925,7 +2019,15 @@ async function daRun() {
 function setupAssim() {
   $("da-tab-demo").addEventListener("click", () => daSource("demo"));
   $("da-tab-data").addEventListener("click", () => daSource("data"));
-  $("da-eq").addEventListener("change", () => { $("da-me-row").classList.toggle("hidden", $("da-eq").value !== "burgers"); daReset(); });
+  $("da-eq").addEventListener("change", () => {
+    const eq = $("da-eq").value, two = eq === "kolmogorov";
+    $("da-me-row").classList.toggle("hidden", eq !== "burgers");
+    const n = $("da-sensors");
+    n.min = two ? "9" : "1"; n.max = two ? "400" : "20"; n.value = two ? "144" : "6";
+    $("da-tol").value = two ? "0.5" : "0.1";
+    $("da-tol-note").textContent = two ? "· 末窗涡量相对 L2" : "· 全时空相对 L2";
+    daReset();
+  });
   for (const id of ["da-layout", "da-sensors", "da-seed", "da-me"]) $(id).addEventListener("change", daReset);
   $("da-go").addEventListener("click", () => { if (da.source === "demo") daReset(); daRun(); });
   $("da-frame").addEventListener("input", () => { da.frame = Number($("da-frame").value); daDraw(); });

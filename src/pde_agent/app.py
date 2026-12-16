@@ -56,6 +56,13 @@ def _da_demo(demo: dict):
     layout = demo.get("layout", "uniform")
     if layout not in LAYOUTS:
         raise ValueError("布点只能是 uniform、random、eccentric、occluded")
+    if equation == "kolmogorov":
+        from .da_exam import kolmogorov_case
+
+        sensors, seed = int(demo.get("sensors", 144)), int(demo.get("seed", 0))
+        if not 9 <= sensors <= 400 or not 0 <= seed <= 9999:
+            raise ValueError("2D 传感器 9 到 400 个，种子 0 到 9999")
+        return kolmogorov_case(seed=seed, sensors=sensors, kind=layout, t_final=2.0)
     sensors, seed = int(demo.get("sensors", 6)), int(demo.get("seed", 0))
     if not 1 <= sensors <= 20 or not 0 <= seed <= 9999:
         raise ValueError("传感器 1 到 20 个，种子 0 到 9999")
@@ -65,7 +72,7 @@ def _da_demo(demo: dict):
             raise ValueError("黏性误差在 -0.5 到 0.5 之间")
         return burgers_case(seed=seed, sensors=sensors, kind=layout, model_error=error)
     if equation != "heat":
-        raise ValueError("方程只能是 heat 或 burgers")
+        raise ValueError("方程只能是 heat、burgers 或 kolmogorov")
     return heat_case(seed=seed, sensors=sensors, kind=layout)
 
 
@@ -99,6 +106,43 @@ def da_report_json(report, obs, case=None) -> dict:
            "method": result.method}
     if case is not None:
         out["true_error"] = float(case.score(result)["space_time"])
+    return out
+
+
+DA2_FRAMES = 6  # frames drawn for a 2-D answer: t = 0 and up to 5 reading times
+
+
+def _grid(w: np.ndarray) -> list:
+    return np.round(np.where(np.isfinite(w), w, 0.0), 2).tolist()
+
+
+def da_report_json_2d(report, obs, case=None) -> dict:
+    """What the 稀疏同化 tab draws for 2-D Kolmogorov flow: heat maps of the LF field, the answer and (demo) the
+    hidden truth on the 64 x 64 grid's resolved band, at a few frames; the sensors; the verdict and advice."""
+    from .kolmogorov import Grid
+    from .kolmogorov_da import band
+
+    result = report.result
+    g = Grid(result.n, 1.0)
+    pick = np.unique(np.linspace(0, result.times.size - 1, DA2_FRAMES).round().astype(int))
+    truth = case.truth_at(result.times[pick]) if case is not None else None
+    frames = []
+    for k, f in enumerate(pick):
+        frame = {"t": float(result.times[f]), "w": _grid(result.w[f]), "lf": _grid(result.lf[f])}
+        if truth is not None:
+            frame["truth"] = _grid(band(g, truth[k]))
+        frames.append(frame)
+    v = result.info["verdict"]
+    out = {"dim": 2, "n": result.n, "L": float(2 * math.pi), "frames": frames,
+           "sensors": obs.sensors().tolist(), "readings": len(obs), "text": report.text(), "report": report.to_dict(),
+           "demo": case is not None, "method": result.method, "verdict": v,
+           "windows": result.info["per_window"], "seconds_per_frame": result.info["seconds_per_frame"],
+           "runtime": result.runtime}
+    if case is not None:
+        score = case.score(result)
+        out["true_error"] = float(score["space_time"])
+        out["true_last_window"] = float(score["last_window"])
+        out["true_velocity"] = float(score["velocity"])
     return out
 
 
@@ -522,6 +566,14 @@ class AppState:
             try:
                 case = _da_demo(demo)
                 for x in payload.get("added") or []:
+                    if case.problem.kind == "kolmogorov":
+                        from .da_eval import with_sensor_2d
+
+                        px, py = (float(v) for v in x)
+                        if not (0.0 <= px < 2 * math.pi and 0.0 <= py < 2 * math.pi):
+                            raise ValueError("补测位置要在 [0, 2π) × [0, 2π) 内")
+                        case.obs = with_sensor_2d(case, case.obs, px, py)
+                        continue
                     x = float(x)
                     if not 0.0 < x < 1.0:
                         raise ValueError("补测位置要在 (0, 1) 内")
@@ -552,6 +604,8 @@ class AppState:
                 report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options)
             except ValueError as exc:
                 raise RequestError(f"同化失败：{exc}") from exc
+        if problem.kind == "kolmogorov":
+            return da_report_json_2d(report, obs, case)
         return da_report_json(report, obs, case)
 
     @staticmethod

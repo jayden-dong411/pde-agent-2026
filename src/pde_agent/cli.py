@@ -158,18 +158,27 @@ def cmd_assimilate(args) -> int:
     if args.demo:
         from .da_exam import burgers_case, heat_case
 
-        if args.equation == "burgers":
-            case = burgers_case(seed=args.seed, sensors=args.sensors, kind=args.layout, model_error=args.model_error)
+        if args.equation == "kolmogorov":
+            from .da_exam import kolmogorov_case
+
+            args.sensors = args.sensors or 144
+            print("生成 2D Kolmogorov 演示题：128×128 真值先 spin-up 约 10 秒……")
+            case = kolmogorov_case(seed=args.seed, sensors=args.sensors, kind=args.layout,
+                                   t_final=args.t_final or 2.0)
+        elif args.equation == "burgers":
+            case = burgers_case(seed=args.seed, sensors=args.sensors or 6, kind=args.layout,
+                                model_error=args.model_error)
         else:
-            case = heat_case(seed=args.seed, sensors=args.sensors, kind=args.layout)
+            case = heat_case(seed=args.seed, sensors=args.sensors or 6, kind=args.layout)
         folder = Path(args.demo)
         folder.mkdir(parents=True, exist_ok=True)
         spec = {"problem": case.problem.to_dict(), "lf": {"coefficients": case.lf_coefficients}}
         (folder / "problem.json").write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
         (folder / "sensors.csv").write_text(case.obs.to_csv(), encoding="utf-8")
         args.problem, args.obs = str(folder / "problem.json"), str(folder / "sensors.csv")
-        print(f"演示题（{'黏性 Burgers' if args.equation == 'burgers' else '热方程'}）写到了 {folder}/problem.json 和 "
-              f"sensors.csv（{args.sensors} 个传感器，{args.layout} 布点；真值不写入文件，只用来在最后打分）")
+        names = {"burgers": "黏性 Burgers", "kolmogorov": "2D Kolmogorov 流（Re 1000）"}
+        print(f"演示题（{names.get(args.equation, '热方程')}）写到了 {folder}/problem.json 和 "
+              f"sensors.csv（{len(case.obs.sensors())} 个传感器，{args.layout} 布点；真值不写入文件，只用来在最后打分）")
     if not args.problem or not args.obs:
         print("需要题目文件和传感器文件：pde-agent assimilate problem.json --obs sensors.csv（或用 --demo 目录 生成一组）",
               file=sys.stderr)
@@ -190,6 +199,8 @@ def cmd_assimilate(args) -> int:
         return _assimilate_agent(args, case, problem, obs, lf_spec, options)
     if problem.kind == "burgers":
         return _assimilate_burgers(args, case, problem, obs, lf_spec, options)
+    if problem.kind == "kolmogorov":
+        return _assimilate_kolmogorov(args, case, problem, obs, lf_spec, options)
     methods = list(ASSIMILATORS) if args.compare else [args.method]
     sensors = obs.sensors()[:, 0]
     print(f"{len(obs)} 个读数，{sensors.size} 个传感器，位置 " + ", ".join(f"{v:.3g}" for v in sensors))
@@ -253,13 +264,17 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
             row["true_error"] = case.score(report.result)["space_time"]
             print(f"  （隐藏真值打分：全时空相对误差 {row['true_error']:.3g}）")
         rows.append(row)
-        if case is None or report.recommendation is None or step == args.add:
+        if case is None or report.recommendation is None or step == args.add or problem.kind != "heat":
             break
         from .da_eval import with_sensor
 
         obs = with_sensor(case, obs, report.recommendation.x)
         print(f"  （演示：在 x = {report.recommendation.x:.3g} 从隐藏真值读一组带噪读数，重新交给 agent）")
-    if args.out:
+    if args.out and problem.kind == "kolmogorov":
+        r = report.result
+        np.savez(args.out, x=r.x, t=r.times, w=r.w, lf=r.lf)
+        print(f"结果写到了 {args.out}（x、t、w[帧, y, x]、lf）")
+    elif args.out:
         r = report.result
         std = report.std()
         np.savez(args.out, x=r.x, t=r.times, u=r.u, lf=r.lf, **({"std": std} if std is not None else {}))
@@ -315,6 +330,63 @@ def _assimilate_burgers(args, case, problem, obs, lf_spec, options) -> int:
     if args.out:
         np.savez(args.out, x=main.x, t=main.times, u=main.u, lf=main.lf)
         print(f"结果写到了 {args.out}（x、t、u[时间, 位置]、lf）")
+    if args.json:
+        Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 0
+
+
+def _assimilate_kolmogorov(args, case, problem, obs, lf_spec, options) -> int:
+    """2-D Kolmogorov flow: 4D-Var in rolling windows, the baselines with --compare, the verdict on the last window."""
+    import numpy as np
+
+    from .identifiability import STATE_NAMES
+    from .kolmogorov_da import METHODS, assimilate_kolmogorov
+
+    names = {"lf": "LF（32² 粗网格）", "interp": "传感器插值", "gappy_pod": "LF-Gappy POD", "mfvar": "MF-VarDA（4D-Var）"}
+    tol = None if args.tol == 0.1 else args.tol  # the 1-D default means "the 2-D default" here
+    print(f"{len(obs)} 个读数，{len(obs.sensors())} 个涡量传感器，读数时刻 {len(np.unique(obs.times))} 个")
+    header = f"{'方法':<20}{'观测拟合':>10}{'耗时(秒)':>10}{'每帧(秒)':>10}"
+    if case is not None:
+        header += f"{'涡量误差':>10}{'速度误差':>10}"
+    print(header)
+    rows, main = [], None
+    for method in (METHODS if args.compare else ("mfvar",)):
+        try:
+            result = assimilate_kolmogorov(problem, obs, method, lf_spec.get("coefficients"), options,
+                                           verify=method == "mfvar" and args.loso, tol=tol)
+        except ValueError as exc:
+            print(f"同化失败：{exc}", file=sys.stderr)
+            return 1
+        frames = max(result.times.size - 1, 1)
+        row = {"method": method, "obs_misfit": result.obs_misfit, "runtime": result.runtime,
+               "seconds_per_frame": result.runtime / frames}
+        line = f"{names[method]:<16}{_fmt(result.obs_misfit, '.3g'):>12}{result.runtime:>12.1f}{row['seconds_per_frame']:>11.2f}"
+        if case is not None:
+            score = case.score(result)
+            row["true_error"] = score
+            line += f"{score['space_time']:>12.3g}{score['velocity']:>12.3g}"
+        print(line)
+        rows.append(row)
+        if method == "mfvar":
+            main = result
+    print("误差都按 64² 网格能分辨的尺度算（真值先截到它的 2/3 波段）；观测拟合 = 读数残差 ÷ (噪声 + 网格看不到的小涡) 的均方根")
+    v = main.info.get("verdict")
+    if v is not None:
+        for w in main.info["per_window"]:
+            print(f"  窗口 [{w['t0']:g}, {w['t1']:g}]：L-BFGS {w['iterations']} 步，读数拟合 {_fmt(w['misfit'], '.3g')}σ")
+        print(f"判定（最后一个窗口）：{STATE_NAMES[v['state']]}，容差 {v['tol']:g}；留出估计误差 {_fmt(v['predicted'], '.3g')}，"
+              f"传感器最大空洞 {v['coverage']:.2f}（要求 ≤ {v['coverage_needed']:.2f}）")
+        for reason in v["reasons"]:
+            print(f"  · {reason}")
+        if v["recommend"] is not None and v["state"] != "verified":
+            print(f"  建议补测：在 (x, y) = ({v['recommend'][0]:.2f}, {v['recommend'][1]:.2f}) 加一个传感器（{v['recommend_why']}）")
+        if case is not None and "last_window" in case.score(main):
+            print(f"  （隐藏真值：最后一个窗口的误差 {case.score(main)['last_window']:.3g}）")
+        rows.append({"method": "verdict", **{k: v[k] for k in ("state", "action", "tol", "predicted", "misfit",
+                                                                   "coverage", "recommend")}})
+    if args.out:
+        np.savez(args.out, x=main.x, t=main.times, w=main.w, lf=main.lf)
+        print(f"结果写到了 {args.out}（x、t、w[帧, y, x]、lf）")
     if args.json:
         Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     return 0
@@ -563,7 +635,38 @@ def cmd_eval_da_agent(args) -> int:
     return 0
 
 
+def cmd_eval_da_kolmogorov(args) -> int:
+    from .da_eval import run_kolmogorov_eval
+    from .identifiability import STATE_NAMES
+
+    print("2D Kolmogorov 同化评测（Re 1000，128² 真值，64² 4D-Var，32² LF；各题并行跑，几分钟）")
+    print(f"{'题目':<32}{'判定':<18}{'4D-Var':>8}{'LF':>8}{'插值':>8}{'POD':>8}{'末窗真值':>9}{'留出估计':>9}{'每帧秒':>8}")
+
+    def show(r):
+        print(f"{r['name']:<32}{STATE_NAMES[r['state']]:<18}{r['error']:>8.3f}{r['lf']:>8.3f}{r['interp']:>8.3f}"
+              f"{r['gappy_pod']:>8.3f}{r['last_window']:>9.3f}{_fmt(r['predicted'], '.3f'):>9}{r['seconds_per_frame']:>8.2f}"
+              + ("  ← 假可信" if r["false_verified"] else ""))
+
+    report = run_kolmogorov_eval(progress=show)
+    s = report["summary"]
+    m, mv = s["median"], s["median_velocity"]
+    print(f"涡量误差中位数：4D-Var {m['error']:.3f}，LF {m['lf']:.3f}，插值 {m['interp']:.3f}，LF-Gappy POD {m['gappy_pod']:.3f}")
+    print(f"速度误差中位数：4D-Var {mv['mfvar']:.3f}，LF {mv['lf']:.3f}，插值 {mv['interp']:.3f}，LF-Gappy POD {mv['gappy_pod']:.3f}")
+    print(f"4D-Var 三个基线全赢：{s['beats_all']}/{s['cases']}；假可信：{s['false_verified']}/{s['verified']}；"
+          f"欠观测题被拒：{s['under_flagged']}/{s['under']}；最慢每帧 {s['max_seconds_per_frame']:.2f} 秒")
+    if args.json:
+        Path(args.json).write_text(json.dumps({"kolmogorov": report}, ensure_ascii=False, indent=2, default=float),
+                                   encoding="utf-8")
+    worse = any(m["error"] >= m[b] for b in ("lf", "interp", "gappy_pod"))
+    if args.gate and (s["false_verified"] or worse or s["under_flagged"] < s["under"]):
+        print("门禁：出现假可信、欠观测题被判可信，或 4D-Var 的中位误差没有全赢基线", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_eval_da(args) -> int:
+    if getattr(args, "kolmogorov", False):
+        return cmd_eval_da_kolmogorov(args)
     if getattr(args, "agent", False):
         return cmd_eval_da_agent(args)
     if getattr(args, "inversion", False):
@@ -849,12 +952,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--demo", help="先在这个目录生成一组热方程演示题（真值隐藏），再同化并用真值打分")
     p.add_argument("--layout", choices=["uniform", "random", "eccentric", "occluded"], default="uniform",
                    help="演示题的布点：均匀、随机、偏心、遮挡")
-    p.add_argument("--sensors", type=int, default=6, help="演示题的传感器个数（默认 6）")
+    p.add_argument("--sensors", type=int, help="演示题的传感器个数（默认 6；kolmogorov 默认 144）")
     p.add_argument("--seed", type=int, default=0, help="演示题的随机种子")
-    p.add_argument("--tol", type=float, default=0.1, help="可信判定的精度要求：全时空相对 L2 误差（默认 0.1）")
+    p.add_argument("--tol", type=float, default=0.1,
+                   help="可信判定的精度要求：全时空相对 L2 误差（默认 0.1；kolmogorov 默认 0.5，见 CHANGELOG）")
     p.add_argument("--add", type=int, default=0,
                    help="演示题：判定不可信时，按建议补测几次（从隐藏真值读数），看能否翻成可信")
-    p.add_argument("--equation", choices=["heat", "burgers"], default="heat", help="演示题的方程（默认热方程）")
+    p.add_argument("--equation", choices=["heat", "burgers", "kolmogorov"], default="heat",
+                   help="演示题的方程（默认热方程；kolmogorov = 2D 周期 Kolmogorov 流，Re 1000）")
+    p.add_argument("--t-final", type=float, help="kolmogorov 演示题的时长（默认 2，每个 4D-Var 窗口 1 个时间单位）")
     p.add_argument("--agent", action="store_true",
                    help="交给 agent：自己判断 LF 是否太粗并加密，信息不足时请求补测（记进同化经验）")
     p.add_argument("--budget", type=int, default=3, help="--agent：最多几轮“同化 + 判定”（默认 3）")
@@ -910,6 +1016,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--inversion", action="store_true", help="和 --da 一起：α 反演的 95%% 区间覆盖率、近稳态报告")
     p.add_argument("--burgers", action="store_true", help="和 --da 一起：Burgers 单窗口 vs 滚动窗口")
     p.add_argument("--agent", action="store_true", help="和 --da 一起：agent 自己调度（加密 LF 或请求补测）下的同化评测")
+    p.add_argument("--kolmogorov", action="store_true",
+                   help="和 --da 一起：2D Kolmogorov 流（Re 1000）：4D-Var vs LF / 插值 / Gappy POD，三态判定")
     p.add_argument("--reps", type=int, default=100, help="--inversion 每个真值重复多少次噪声（默认 100）")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")
     p.set_defaults(func=cmd_eval)

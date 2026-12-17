@@ -47,7 +47,7 @@
 
 这一方向直接复用了 `pde-agent` 的三项既有底座：**本地确定性求解器集群**提供真实 LF 先验、**无真值三态契约与交叉验证**升级为逆问题可辨识性裁判、**自主小实验策略**延伸为“加密 LF 还是请求补测”的预算调度。
 
-### 当前已落地的同化能力（截至 v3.2.0，全部纯 numpy / scipy，CPU 可跑）
+### 当前已落地的同化能力（截至 v3.3.0，全部纯 numpy / scipy，CPU 可跑）
 
 | 场景 | 版本 | 方法与机制 | 关键验收结果 |
 | --- | --- | --- | --- |
@@ -55,7 +55,7 @@
 | 1D 稀疏读数参数反演 | v2.9 | 积分掉初值修正，按剖面似然与 Fisher 信息反演热扩散系数 `α`（含夹心修正） | 100 次噪声重复下 95% 区间覆盖率 90%–98%；近稳态采样自动报告“α 不可辨识” |
 | 1D 黏性 Burgers 非线性同化 | v2.9 – v3.0 | Gauss–Newton MF-VarDA + 基于数组初值的滚动短窗同化 | 模型存在黏性误差时，滚动窗口全时段误差显著低于单窗同化 |
 | 2D 周期 Kolmogorov 湍流（Re = 1000） | v3.1.0 – v3.1.1 | 自写 numpy FFT 伪谱求解器（128² 隐藏真值、64² 伴随同化模型、32² 偏 Re LF）+ 强约束 4D-Var 滚动窗 + 2D 留出重拟合与覆盖判定 | 7/7 题全赢纯 LF、插值与 LF-Gappy POD；**0 假可信**；4/4 欠观测题被拦；最慢 4.84 秒/帧（v3.1.1 实测） |
-| Rayleigh–Bénard 对流（The Well 格式，只测浮力） | v3.2.0 | 自写 Boussinesq 求解器（x Fourier、y 加密差分）做 64×33 LF 集合，集合卡尔曼滤波从浮力读数反推速度；留出折 + 集合离散 + 新息一致性的三态判定；The Well HDF5 读取（自动识别 Chebyshev y） | **The Well 真数据**（24 题）：速度误差 21/24 赢纯 LF（中位 Ra 1e6 0.48 vs 1.36、Ra 1e8 0.99 vs 1.23）；**0 假可信**，全部判拒答或候选；欠观测 4/4 被拒。合成数据：10/10 赢纯 LF |
+| Rayleigh–Bénard 对流（The Well 格式，只测浮力） | v3.2.0 – v3.3.0 | 自写 Boussinesq 求解器（x Fourier、y 加密差分）做 64×33 LF 集合（v3.3.0：agent 在传感器覆盖全域但不可信时加密到 128×65），集合卡尔曼滤波从浮力读数反推速度；留出折 + 集合离散 + 新息一致性的三态判定；The Well HDF5 读取（自动识别 Chebyshev y） | **The Well 真数据**（24 题）：速度误差 21/24 赢纯 LF（中位 Ra 1e6 0.48 vs 1.36、Ra 1e8 0.99 vs 1.23）；**0 假可信**，全部判拒答或候选；欠观测 4/4 被拒。合成数据：10/10 赢纯 LF；v3.3.0 agent 加密后 126 传感器题误差 0.28 → 0.06 并判可信 |
 
 快速体验（详见下文“在 Python 里用”与网页版“稀疏同化”标签）：
 
@@ -63,6 +63,7 @@
 pde-agent assimilate --demo d --layout eccentric --seed 1 --agent --add 1   # 1D：LF 加密 → 拒答并建议补测 → 补测后可信
 pde-agent assimilate --demo k --equation kolmogorov --sensors 256 --compare # 2D Kolmogorov：4D-Var 对照三个基线并判定
 pde-agent assimilate --demo rb --equation rayleigh_benard --compare           # 对流：只测浮力，EnKF 对照三个基线并判定
+pde-agent assimilate --demo rb --equation rayleigh_benard --agent             # 对流 agent：不可信时自己把 LF 加密到 128×65
 pde-agent eval --da --agent --gate && pde-agent eval --da --kolmogorov --gate && pde-agent eval --da --convection --gate
 ```
 
@@ -206,6 +207,7 @@ pde-agent eval --da --agent --gate                                          # 1D
 pde-agent eval --da --kolmogorov --gate                                     # 2D Kolmogorov 门禁（7/7 全赢基线、0 假可信）
 pde-agent assimilate --demo rb --equation rayleigh_benard --compare           # 对流（v3.2.0）：只测浮力反推速度
 pde-agent eval --da --convection --gate                                     # 对流门禁：Ra 1e6 / 1e7 合成数据，0 假可信
+pde-agent eval --da --convection --agent                                    # 对流 agent（v3.3.0）：需要时把 LF 加密到 128×65
 
 # 下面这些需要大模型（见“接入大模型”）
 pde-agent ask "在 [0,1] 上解 u_t = 0.01 u_xx，初值 sin(pi x)，两端为 0，算到 t = 1"
@@ -302,7 +304,7 @@ v2.3.0 的结果（激波题改用积分形式残差和熵条件验证后）：
 
 **中文自然语言解析**：`src/pde_agent/parse_fixtures.py` 里有 21 句中文题目描述和它们的正确理解（Poisson、热、对流、波动，二维，非零边界，给出精确解，Burgers 和反应扩散两个新方程，5 句 ODE）。评分看的是意思不是写法：方程类型、区域、终止时间、边界类型、系数要对，源项、初值、初速度、精确解在区域内取点比较，Dirichlet 边界值只比边界上的值；新方程要起新的类型名，并且算子和源项一起在测试函数上比较（改错反应项、丢掉非线性项都查得出来）；ODE 比较右端项、初值、终止时间和精确解，未知量可以换顺序。评分器自己也有测试：把正确答案的每个数学字段逐个改错（114 处），必须全部判错。云端没有 API key，这部分的测试用的是模拟大模型；用你自己的 key 跑 `pde-agent eval --parse` 就是真实成绩。
 
-### 稀疏同化与参数反演评测门禁（v2.8.0 – v3.2.0）
+### 稀疏同化与参数反演评测门禁（v2.8.0 – v3.3.0）
 
 v2.8.0 起新增了一套带隐藏真值的同化评测集（运行期同化入口严禁访问真值），CI 与发布流程全部纳入门禁：
 
@@ -314,6 +316,7 @@ pde-agent eval --da --burgers --gate    # 模型有误差时，滚动窗口优�
 pde-agent eval --da --kolmogorov --gate # 2D Kolmogorov 流（Re=1000）：7 题全赢基线、0 假可信
 pde-agent eval --da --convection --gate # Rayleigh–Bénard（只测浮力）：合成 Ra 1e6 / 1e7，0 假可信、欠观测全拒
 pde-agent eval --da --convection --data ~/pde_data/the_well/rayleigh_benard/data   # The Well 真数据（本机，需 .[well]）
+pde-agent eval --da --convection --agent [--data …]   # v3.3.0：agent 需要时把 LF 加密到 128×65（慢，不进 CI）；--lf-n 128 固定网格
 ```
 
 v3.1.1 全量门禁实测结果：
@@ -327,6 +330,7 @@ v3.1.1 全量门禁实测结果：
 | `pde-agent eval --da --inversion --gate` | 95% 区间覆盖率 **98%**，近稳态判不可辨识 **4/4** |
 | `pde-agent eval --da --kolmogorov --gate` | **7/7** 全赢纯 LF / 插值 / LF-Gappy POD，假可信 **0/1**，欠观测拦下 **4/4**，最慢 **4.84 秒/帧**（中位涡量 0.495 vs LF 0.824 / 插值 0.890 / POD 0.979；中位速度 0.275 vs LF 0.540） |
 | `pde-agent eval --da --convection --gate`（v3.2.0，合成数据，加 `--ra 1e6 1e7 1e8`） | 速度误差 **10/10** 赢纯 LF，假可信 **0/1**，欠观测拦下 **3/3**；中位速度误差 Ra 1e6 **0.44**（LF 1.56）、1e7 0.76（LF 1.04）、1e8 0.78（LF 1.37）；高 Ra 拒答 **100%**；最慢 1.93 秒/帧 |
+| `pde-agent eval --da --convection --agent`（v3.3.0，合成 Ra 1e6，256×129 真值，不进 CI） | 均匀 126 传感器：64×33 误差 0.282（候选）→ 加密到 128×65 后 **0.058（可信）**；均匀 64 传感器：0.469（拒答）→ **0.230（候选）**；4 道有空洞或欠观测的题不加密、直接请求补测；**6/6** 全赢三个基线，假可信 **0/1**；云端 4 核总耗时 971 秒，最慢 15.8 秒/帧 |
 
 **The Well 真数据（v3.2.1，在 Mac 上用原生 arm64 Python 跑，总耗时 180 秒）**：`pde-agent eval --da --convection --data ~/pde_data/the_well/rayleigh_benard/data`。用的是 test 目录下的文件，每个 Ra 取 5 条轨迹，各放 128 和 64 个均匀传感器，另加 2 道欠观测题，共 12 道。
 
@@ -695,7 +699,7 @@ v1.0.0 修复了通读 v0.13.0 代码时发现的错误。完整说明（包括�
 
 ## 路线图
 
-项目主线为**无高保真全场真值的多保真稀疏数据同化**（详见 [docs/ROADMAP.md](docs/ROADMAP.md) 与 [docs/MULTI_FIDELITY_DA_PLAN.md](docs/MULTI_FIDELITY_DA_PLAN.md)）。截至 `v3.2.0`，已完成全部 1D 闭环、2D Kolmogorov 湍流同化、全仓代码审计修复和 The Well Rayleigh–Bénard 考场的代码（云端用合成数据验收，真数据曲线在本机跑）。
+项目主线为**无高保真全场真值的多保真稀疏数据同化**（详见 [docs/ROADMAP.md](docs/ROADMAP.md) 与 [docs/MULTI_FIDELITY_DA_PLAN.md](docs/MULTI_FIDELITY_DA_PLAN.md)）。截至 `v3.3.0`，已完成全部 1D 闭环、2D Kolmogorov 湍流同化、全仓代码审计修复和 The Well Rayleigh–Bénard 考场（云端用合成数据验收，真数据曲线在本机跑；v3.3.0 起 agent 可把对流 LF 加密到 128×65）。
 
 ```mermaid
 flowchart TD
@@ -711,7 +715,8 @@ flowchart TD
     subgraph B["2D 湍流与第三方公开考场"]
         V31["v3.1.0 - v3.1.1 2D Kolmogorov 湍流 + 审计修复（已完成）"]
         V32["v3.2.0 The Well Rayleigh-Benard（已完成）— 只测浮力反推速度，随 Ra 校准曲线"]
-        V31 --> V32
+        V33["v3.3.0 对流 LF 加密到 128x65（已完成）— agent 不可信时自己加密"]
+        V31 --> V32 --> V33
     end
     P --> V26
     V30 --> V31
@@ -724,9 +729,10 @@ flowchart TD
 - **门禁维持零假成功 / 零假可信**：每版都过 `pde-agent eval --gate`、`--da --agent --gate`、`--da --kolmogorov --gate` 与 `--da --convection --gate`。
 - **轻量可复现**：核心全栈纯 numpy / scipy，在普通 CPU 上即可运行。
 
-### 接下来（v3.2.0 之后）
+### 接下来（v3.3.0 之后）
 
-- [x] **The Well 真数据的校准曲线**（2026-12-17，v3.2.1，见下面“稀疏同化与参数反演评测门禁”）。可能的下一步：把对流 LF 加密到 128×65，让真数据上能判出可信；Ra 1e10 没有下载，没有测。
+- [x] **The Well 真数据的校准曲线**（2026-12-17，v3.2.1，见下面“稀疏同化与参数反演评测门禁”）。Ra 1e10 没有下载，没有测。
+- [x] **对流 LF 加密到 128×65**（2026-12-17，v3.3.0）：agent 在传感器覆盖全域但不可信时自己加密。
 - [ ] **后续演进（已排期但暂缓，按需独立发布）**
   - **正向诊断与经验校准**：完整时空双重加密误差诊断（`(n, time_factor)`）与 CFL 减半重试；修复经验记忆 1.57× 工作量校准退化，补齐离线 Oracle 选法对照实验。
   - **数学与平台广度**：Neumann / Robin 混合边界与 Chebyshev 伪谱；CI 缓存与 `ruff` 检查；常驻技能 Worker、原生 Tool Calling 与 OpenAI 兼容接口。
@@ -734,7 +740,7 @@ flowchart TD
 
 ### 已完成里程碑
 
-#### 多保真稀疏数据同化主线（v2.5.1 – v3.1.1）
+#### 多保真稀疏数据同化主线（v2.5.1 – v3.3.0）
 
 - [x] v2.5.1：审计 bug 补丁（PINN 残差尺度和边界检查、ODE BDF2 启动步、试算守时、技能提示词、请求体上限），删掉误提交的 `.whl`，补 MIT 许可证
 - [x] v2.6.0：同化底座：`save_times` 快照、`dt_max` 时间步上限、数组初值；零初速 Burgers 不再一步跨满
@@ -745,6 +751,8 @@ flowchart TD
 - [x] v3.1.0：二维 Kolmogorov 流（Re 1000）：自写 numpy FFT 求解器，4D-Var 稀疏同化全赢 LF / 插值 / Gappy POD，2D 三态判定，网页热图
 - [x] v3.1.1：v3.1.0 代码审计的 bug 补丁（逐条核对 32 条，见 [docs/BUGFIXES-v3.1.1.md](docs/BUGFIXES-v3.1.1.md)）：Kolmogorov 去混叠漏掉 Nyquist 模态、单传感器崩溃和 NaN 放行、试算定价分配超大网格、网页 CSV 框可读本机文件、技能静态检查可绕过、α 区间倒挂等
 - [x] v3.2.0：Rayleigh–Bénard 对流（The Well 格式）：多分量问题类型、自写 Boussinesq 求解器、h5py 读取器（自动识别 Chebyshev y）、只测浮力的集合卡尔曼滤波反推速度、三态判定、Ra 校准曲线（云端合成数据）、网页热图
+- [x] v3.2.1：真数据评测卡住的小修复（步长下限、时间预算、失败记为拒答），第一次 The Well 真数据曲线
+- [x] v3.3.0：对流 agent 按轮加密低保真（64×33 → 128×65，有空洞时请求补测而不加密），`eval --lf-n`，256×129 合成真值，网页列出各轮
 
 #### 正向求解、验证与自学进化（v0.10.0 – v2.5.0）
 

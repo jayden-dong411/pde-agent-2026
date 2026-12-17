@@ -92,8 +92,14 @@ def lf_channel(problem, options: dict | None = None) -> Channel:
     opts = {**DEFAULTS, **(options or {})}
     c = coefficients(problem)
     nx, ny = int(opts["nx"]), int(opts["ny"])
-    cap = float(opts["ra_cap"]) * ((ny - 1) / 32.0) ** 3
-    return Channel(nx, ny, min(c["Ra"], cap), c["Pr"], c["Lx"], c["Ly"], c["bottom"], c["top"])
+    return Channel(nx, ny, lf_ra(problem, opts), c["Pr"], c["Lx"], c["Ly"], c["bottom"], c["top"])
+
+
+def lf_ra(problem, options: dict | None = None) -> float:
+    """The Ra the LF runs at on this grid: min(Ra, ra_cap x ((ny - 1) / 32)^3), 3e6 on 64 x 33, 2.4e7 on 128 x 65."""
+    opts = {**DEFAULTS, **(options or {})}
+    cap = float(opts["ra_cap"]) * ((int(opts["ny"]) - 1) / 32.0) ** 3
+    return min(coefficients(problem)["Ra"], cap)
 
 
 def _check(problem: PDEProblem, obs: ObservationSet) -> PDEProblem:

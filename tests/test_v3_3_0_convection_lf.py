@@ -1,6 +1,8 @@
 """v3.3.0: the convection agent refines the LF grid (64 x 33 -> 128 x 65) when the sensors cover the box but the
 answer is not VERIFIED, asks for a sensor when they leave a hole, and moves past a blown-up coarse LF."""
 
+import json
+
 import numpy as np
 import pytest
 
@@ -73,6 +75,8 @@ def test_a_blown_up_coarse_lf_moves_to_the_finer_grid(monkeypatch):
     report = assimilate_with_agent(PROBLEM, OBS)
     assert calls == [(64, 33), (128, 65)] and report.state == CANDIDATE
     assert "发散" in report.rounds[0].decision
+    json.dumps(report.to_dict(), allow_nan=False)  # the blown-up round has no fit: no NaN in the page's JSON
+    assert "nan" not in report.text()
     run, calls = _fake({64: "blow", 128: "blow"})
     monkeypatch.setattr(cda, "assimilate_convection", run)
     with pytest.raises(cda.AssimilationFailed):
@@ -91,3 +95,28 @@ def test_lf_channel_cap_grows_with_the_grid():
     assert cda.lf_channel(high).Ra == pytest.approx(3e6)
     assert cda.lf_channel(high, {"nx": 128, "ny": 65}).Ra == pytest.approx(2.4e7)
     assert cda.lf_channel(PROBLEM, {"nx": 128, "ny": 65}).Ra == pytest.approx(1e6)
+
+
+def test_no_refinement_when_the_finer_lf_still_runs_a_capped_ra(monkeypatch):
+    """On The Well's Ra 1e8 the 128 x 65 LF still runs at Ra 2.4e7: it was worse than 64 x 33 and blew up on 4 of
+    12 real cases, so the agent stops on 64 x 33 and says why."""
+    high = PDEProblem.from_dict({**PROBLEM.to_dict(), "coefficients": {**PROBLEM.coefficients, "Ra": 1e8}})
+    run, calls = _fake({64: (CANDIDATE, 0.2), 128: (VERIFIED, 0.2)})
+    monkeypatch.setattr(cda, "assimilate_convection", run)
+    report = assimilate_with_agent(high, OBS)
+    assert calls == [(64, 33)] and report.state == CANDIDATE
+    assert "不加密" in report.rounds[0].decision
+    low = PDEProblem.from_dict({**PROBLEM.to_dict(), "coefficients": {**PROBLEM.coefficients, "Ra": 2e7}})
+    run, calls = _fake({64: (CANDIDATE, 0.2), 128: (VERIFIED, 0.2)})
+    monkeypatch.setattr(cda, "assimilate_convection", run)
+    assert assimilate_with_agent(low, OBS).state == VERIFIED and calls == [(64, 33), (128, 65)]
+
+
+def test_a_blown_up_finer_lf_keeps_the_coarse_answer(monkeypatch):
+    run, calls = _fake({64: (CANDIDATE, 0.2), 128: "blow"})
+    monkeypatch.setattr(cda, "assimilate_convection", run)
+    report = assimilate_with_agent(PROBLEM, OBS)
+    assert calls == [(64, 33), (128, 65)]
+    assert report.state == CANDIDATE and report.lf_n == 64 and len(report.rounds) == 2
+    assert "保留上一轮 64×33" in report.rounds[1].decision
+    json.dumps(report.to_dict(), allow_nan=False)

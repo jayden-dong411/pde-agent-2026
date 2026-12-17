@@ -389,9 +389,9 @@ CONVECTION_BUDGET = 1800.0  # seconds per case for the filter and its refits; pa
 def convection_row(spec: tuple, path: str | None = None, tol: float | None = None,
                    window: tuple[float, float] = CONVECTION_WINDOW, budget: float | None = CONVECTION_BUDGET,
                    lf_n: int | None = None, agent: bool = False) -> dict:
-    """``lf_n``: the LF grid (lf_n x lf_n/2+1; default 64). ``agent``: the agent's rounds (v3.3.0): it starts on
-    ``lf_n`` and refines the LF up to 128 x 65 when the sensors cover the box but the answer is not VERIFIED."""
-    """One case: the filter with its verdict, the baselines, then (only then) the hidden truth."""
+    """One case: the filter with its verdict, the baselines, then (only then) the hidden truth. ``lf_n``: the LF
+    grid (lf_n x lf_n/2+1; default 64). ``agent``: the agent's rounds (v3.3.0): it starts on ``lf_n`` and refines
+    the LF up to 128 x 65 when the sensors cover the box but the answer is not VERIFIED."""
     from .convection_da import TOL as CTOL
     from .convection_da import AssimilationFailed, assimilate_convection
     from .da_exam import convection_case

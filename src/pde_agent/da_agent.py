@@ -135,8 +135,11 @@ class DARound:
     decision: str
 
     def to_dict(self) -> dict:
-        return {k: getattr(self, k) for k in ("lf_n", "state", "predicted", "loso", "misfit", "lf_change",
-                                               "decision")}
+        out = {k: getattr(self, k) for k in ("lf_n", "state", "predicted", "loso", "misfit", "lf_change",
+                                              "decision")}
+        if out["misfit"] is not None and not math.isfinite(out["misfit"]):
+            out["misfit"] = None  # a blown-up round has no fit; NaN is not valid JSON
+        return out
 
 
 @dataclass
@@ -167,7 +170,8 @@ class DAReport:
             parts = [f"LF 网格 {r.lf_n}", STATE_NAMES.get(r.state, r.state)]
             if r.predicted is not None:
                 parts.append(f"预测误差 {r.predicted:.3g}")
-            parts.append(f"读数拟合 {r.misfit:.3g}σ")
+            if r.misfit is not None and math.isfinite(r.misfit):
+                parts.append(f"读数拟合 {r.misfit:.3g}σ")
             if r.lf_change is not None:
                 parts.append(f"LF 加密一倍的变化 {r.lf_change:.2g}")
             lines.append(f"  第 {k} 轮：{'，'.join(parts)} → {r.decision}")
@@ -371,7 +375,7 @@ def _convection(view, obs, tol, options, memory, say, started, budget: int = BUD
     ``max_lf_n``, default 128 x 65) and go again. When the sensors leave a hole, ask for a sensor instead: a finer
     model cannot see where nobody measures. A blown-up LF also moves to the finer grid."""
     from .convection_da import TOL as CTOL
-    from .convection_da import AssimilationFailed, assimilate_convection
+    from .convection_da import AssimilationFailed, assimilate_convection, coefficients, lf_ra
     from .kolmogorov_da import SensorAdvice
 
     tol = CTOL if tol is None else float(tol)
@@ -387,6 +391,11 @@ def _convection(view, obs, tol, options, memory, say, started, budget: int = BUD
         try:
             result = assimilate_convection(view, obs, "mf_enkf", {**opts, **grid}, verify=True, tol=tol)
         except AssimilationFailed as exc:
+            if result is not None:  # the finer LF blew up: keep the coarser answer
+                rounds.append(DARound(nx, UNVERIFIED, None, None, math.nan, None,
+                                      f"{grid['nx']}×{grid['ny']} 的低保真发散了，保留上一轮 {nx // 2}×{nx // 4 + 1} 的答案（{exc}）"))
+                nx //= 2
+                break
             if not can_refine:
                 raise
             rounds.append(DARound(nx, UNVERIFIED, None, None, math.nan, None,
@@ -404,13 +413,21 @@ def _convection(view, obs, tol, options, memory, say, started, budget: int = BUD
             rounds.append(DARound(nx, v["state"], v["predicted"], v["held_out_b"], consistency, None,
                                   f"{where}：传感器有空洞，加密模型也看不到没测的地方，请求补测"))
             break
-        if can_refine:
+        # refining only pays when the finer LF can run the true Ra: on The Well's Ra 1e8 a 128 x 65 LF still runs
+        # capped (2.4e7), was worse than 64 x 33 and blew up on 4 of 12 cases (v3.3.0 real-data trial)
+        Ra = coefficients(view)["Ra"]
+        fine_ra = lf_ra(view, {**opts, **_convection_grid(2 * nx)})
+        if can_refine and fine_ra >= Ra:
             rounds.append(DARound(nx, v["state"], v["predicted"], v["held_out_b"], consistency, None,
                                   f"{where}：传感器覆盖了全域但还不可信，怀疑低保真太粗，加密到 {2 * nx}×{nx + 1}"))
             nx *= 2
             continue
-        rounds.append(DARound(nx, v["state"], v["predicted"], v["held_out_b"], consistency, None,
-                              f"{where}：" + ("已是最细的低保真网格" if 2 * nx > max_nx else "轮数用完") + "，停"))
+        if can_refine:
+            why = (f"加密到 {2 * nx}×{nx + 1} 也只能按 Ra = {fine_ra:.1e} 运行（真实 Ra = {Ra:.0e}），"
+                   "换来的仍是有偏的模型，不加密")
+        else:
+            why = "已是最细的低保真网格" if 2 * nx > max_nx else "轮数用完"
+        rounds.append(DARound(nx, v["state"], v["predicted"], v["held_out_b"], consistency, None, f"{where}：{why}，停"))
         break
     rec = None
     if v["state"] != VERIFIED and v["action"] == REQUEST_SENSOR and v["recommend"] is not None:

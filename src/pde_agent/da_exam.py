@@ -403,7 +403,7 @@ def convection_case(path: str | None = None, trajectory: int = 0, start: float =
     from . import the_well
     from .convection_da import operator
 
-    path = path or synthetic_convection_file(Ra)
+    path = path or synthetic_convection_file(Ra, fine=True)  # finer than any LF the agent may refine to (v3.3.0)
     info = the_well.open_file(path)
     if not 0 <= trajectory < info.trajectories:
         raise ValueError(f"the file has trajectories 0..{info.trajectories - 1}")

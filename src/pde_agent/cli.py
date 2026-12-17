@@ -166,7 +166,7 @@ def cmd_assimilate(args) -> int:
 
             args.sensors = 64 if args.sensors is None else args.sensors
             if not args.data:
-                print("没给 --data：用自己的求解器生成一个 Ra 1e6 的合成文件（The Well 同样的格式，第一次约半分钟）……")
+                print("没给 --data：用自己的求解器生成一个 Ra 1e6 的合成文件（The Well 同样的格式，256×129 网格，第一次约两三分钟）……")
             try:
                 case = convection_case(args.data, args.trajectory, args.start, args.end, args.sensors, args.layout,
                                        seed=args.seed)

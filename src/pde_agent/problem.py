@@ -25,7 +25,7 @@ import sympy as sp
 
 X, Y, T = sp.symbols("x y t", real=True)
 
-BOUNDARY_KINDS = ("dirichlet", "periodic")
+BOUNDARY_KINDS = ("dirichlet", "periodic", "channel")  # channel: periodic in x, walls in y (v3.2.0)
 
 # sympify is an eval, so expressions are restricted to arithmetic on numbers
 # and a whitelist of names: no quotes, underscores, attributes or builtins.
@@ -177,6 +177,7 @@ class PDEProblem:
     name: str = ""
     description: str = ""
     initial_x: tuple[float, ...] | None = None
+    components: tuple[str, ...] | None = None  # a multi-field problem's unknowns, e.g. ("b", "u", "v", "p")
     _exprs: dict[str, sp.Expr] = field(default_factory=dict, init=False, repr=False, compare=False)
     _fields: dict[str, Field] = field(default_factory=dict, init=False, repr=False, compare=False)
     _view: PDEProblem | None = field(default=None, init=False, repr=False, compare=False)
@@ -196,6 +197,11 @@ class PDEProblem:
                 raise ValueError("t_final must be positive")
         if self.boundary not in BOUNDARY_KINDS:
             raise ValueError(f"boundary must be one of {BOUNDARY_KINDS}")
+        if self.components is not None:
+            self.components = tuple(str(c) for c in self.components)
+            if not self.components or any(not re.fullmatch(r"[a-z][a-z0-9_]*", c) for c in self.components) \
+                    or len(set(self.components)) != len(self.components):
+                raise ValueError("components must be distinct snake_case names")
         self.coefficients = {str(k): float(v) for k, v in self.coefficients.items()}
         for name, value in self.coefficients.items():
             if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name) or name in _CONSTANTS or name in _FUNCTIONS:
@@ -343,6 +349,10 @@ class PDEProblem:
             data["initial_x"] = list(self.initial_x)
         else:
             data.pop("initial_x")  # keeps the stored form of formula problems as it was
+        if self.components is None:
+            data.pop("components")
+        else:
+            data["components"] = list(self.components)
         return data
 
     @classmethod

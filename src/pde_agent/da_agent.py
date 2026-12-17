@@ -217,6 +217,8 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
     view = problem.for_solver()  # never the exact solution
     if view.kind == "kolmogorov":
         return _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started)
+    if view.kind == "rayleigh_benard":
+        return _convection(view, obs, tol, options, memory, say, started)
     tol = TOL if tol is None else float(tol)  # None: the default of the problem's own kind (2-D has its own)
     if view.kind == "burgers":
         return _burgers(view, obs, tol, lf_coefficients, options, memory, say, started)
@@ -352,4 +354,35 @@ def _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started) 
                     "action": action, "rounds": 1, "method": result.method, "misfit": result.obs_misfit,
                     "sensors": int(obs.sensors().shape[0]), "readings": len(obs),
                     "coverage": float(v["coverage"]) if v["coverage"] is not None and math.isfinite(v["coverage"]) else None})
+    return report
+
+
+def _convection(view, obs, tol, options, memory, say, started) -> DAReport:
+    """Rayleigh-Benard (v3.2.0): only the buoyancy is read; the LF ensemble filter infers the velocity, and the
+    verdict on the last frames is built from held-out sensors (see ``convection_da``)."""
+    from .convection_da import TOL as CTOL
+    from .convection_da import assimilate_convection
+    from .kolmogorov_da import SensorAdvice
+
+    tol = CTOL if tol is None else float(tol)
+    say("assimilate", "Rayleigh–Bénard：只测浮力，用低保真集合卡尔曼滤波反推速度，再做留出传感器重拟合")
+    result = assimilate_convection(view, obs, "mf_enkf", options, verify=True, tol=tol)
+    v = result.info["verdict"]
+    consistency = float(v["consistency"]) if v["consistency"] is not None else math.nan
+    rounds = [DARound(int(result.info["nx"]), v["state"], v["predicted"], v["held_out_b"], consistency, None,
+                      f"{result.info['frames']} 帧滤波，{result.info['nx']}×{result.info['ny']} 低保真集合")]
+    rec = None
+    if v["state"] != VERIFIED and v["action"] == REQUEST_SENSOR and v["recommend"] is not None:
+        rec = SensorAdvice(v["recommend"][0], v["recommend"][1], v["recommend_why"] or "速度集合分歧最大的地方",
+                           v["predicted"])
+    reasons = list(v["reasons"]) or [(f"速度误差估计 {v['predicted']:.3g} ≤ tol/2，留出浮力误差 {v['held_out_b']:.3g}，"
+                                      f"传感器覆盖全域（最大空洞 {v['coverage']:.2f}）")]
+    action = DONE if v["state"] == VERIFIED else v["action"]
+    report = DAReport(view, tol, v["state"], action, result, recommendation=rec, rounds=rounds, reasons=reasons,
+                      lf_n=int(result.info["nx"]), runtime=time.perf_counter() - started)
+    if memory is not None:
+        memory.add({"signature": view.signature(), "tol": tol, "lf_n": report.lf_n, "state": report.state,
+                    "action": action, "rounds": 1, "method": result.method, "misfit": result.obs_misfit,
+                    "sensors": int(obs.sensors().shape[0]), "readings": len(obs),
+                    "Ra": float(result.info["Ra"]), "coverage": float(v["coverage"])})
     return report

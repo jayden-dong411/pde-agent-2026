@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e ".[dev,llm,deepseek]"
+      - run: pip install -e ".[dev,llm,deepseek,well]"
       - run: pytest -q
 
   # The evaluation gate: every answer the agent reports as a success must really meet its tolerance,
@@ -28,13 +28,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install -e .
+      - run: pip install -e ".[well]"
       - run: pde-agent eval --gate --json eval.json
       # the assimilation exam: no reconstruction judged VERIFIED may miss its tolerance
       - run: pde-agent eval --da --gate --json eval-da.json
       - run: pde-agent eval --da --burgers --gate
       - run: pde-agent eval --da --agent --gate
       - run: pde-agent eval --da --kolmogorov --gate
+      # Rayleigh-Benard on a synthetic file in The Well's layout (the real data stay on the user's machine)
+      - run: pde-agent eval --da --convection --gate
       - uses: actions/upload-artifact@v4
         if: always()
         with:

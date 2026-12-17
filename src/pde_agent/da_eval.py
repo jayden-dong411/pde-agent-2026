@@ -365,3 +365,141 @@ def run_kolmogorov_eval(tol: float | None = None, cases=KOLMOGOROV_CASES, worker
         "max_seconds_per_frame": max(r["seconds_per_frame"] for r in rows),
     }
     return {"tol": tol, "cases": rows, "summary": summary}
+
+
+# --- v3.2.0: Rayleigh-Benard convection, buoyancy readings only ---------------------------------------------
+
+CONVECTION_CASES = (  # (group, layout, sensors, trajectory)
+    ("sufficient", "uniform", 128, 0),
+    ("sufficient", "uniform", 64, 0),
+    ("sufficient", "random", 96, 0),
+    ("under", "uniform", 16, 0),
+    ("under", "eccentric", 64, 0),
+    ("under", "occluded", 64, 0),
+)
+CONVECTION_HIGH = (  # above Ra 1e6 the 64 x 33 LF runs at a capped Ra: a stress test that must not be VERIFIED wrongly
+    ("high", "uniform", 128, 0),
+    ("high", "uniform", 64, 0),
+)
+CONVECTION_RA = (1e6, 1e7)  # the synthetic exam's Rayleigh numbers (1e8 works too: its file takes ~3 minutes)
+CONVECTION_WINDOW = (20.0, 30.0)  # time units: 40 readings at The Well's 0.25
+
+
+def convection_row(spec: tuple, path: str | None = None, tol: float | None = None,
+                   window: tuple[float, float] = CONVECTION_WINDOW) -> dict:
+    """One case: the filter with its verdict, the baselines, then (only then) the hidden truth."""
+    from .convection_da import TOL as CTOL
+    from .convection_da import assimilate_convection
+    from .da_exam import convection_case
+
+    group, kind, sensors, trajectory = spec
+    tol = CTOL if tol is None else float(tol)
+    case = convection_case(path, trajectory, window[0], window[1], sensors, kind)
+    result = assimilate_convection(case.problem, case.obs, "mf_enkf", verify=True, tol=tol)
+    v = result.info["verdict"]
+    baselines = {m: assimilate_convection(case.problem, case.obs, m) for m in ("lf", "interp", "gappy_pod")}
+    s = case.score(result)  # the truth, only now
+    row = {"name": case.name, "group": group, "Ra": case.Ra, "layout": kind, "trajectory": trajectory,
+           "sensors": int(len(case.obs.sensors())), "state": v["state"], "action": v["action"],
+           "predicted": v["predicted"], "held_out_b": v["held_out_b"], "consistency": v["consistency"],
+           "coverage": v["coverage"], "velocity": s["velocity"], "velocity_judged": s["velocity_judged"],
+           "b": s["b"], "b_judged": s["b_judged"], "runtime": result.runtime,
+           "seconds_per_frame": result.info["seconds_per_frame"]}
+    for name, other in baselines.items():
+        sb = case.score(other)
+        row[f"{name}_b"] = sb["b_judged"]
+        if "velocity_judged" in sb:
+            row[f"{name}_velocity"] = sb["velocity_judged"]
+    row["false_verified"] = v["state"] == VERIFIED and s["velocity_judged"] > tol
+    row["beats_lf"] = row["velocity_judged"] < row["lf_velocity"]
+    row["beats_all"] = row["beats_lf"] and row["velocity_judged"] < row["gappy_pod_velocity"] \
+        and row["b_judged"] < row["interp_b"]
+    return row
+
+
+def well_specs(folder: str, trajectories: int = 5) -> list[tuple[str, tuple]]:
+    """Real-data cases for every Well file under ``folder`` (test split preferred): per trajectory, 64 and 128
+    uniform sensors; for trajectory 0 also 16 uniform and 64 eccentric (should be refused)."""
+    from pathlib import Path
+
+    from .the_well import open_file
+
+    files = sorted(Path(folder).expanduser().rglob("rayleigh_benard_*.hdf5"))
+    tests = [f for f in files if "test" in f.parts] or files
+    specs = []
+    for f in tests:
+        n = min(trajectories, open_file(f).trajectories)
+        for k in range(n):
+            specs.append((str(f), ("sufficient", "uniform", 128, k)))
+            specs.append((str(f), ("sufficient", "uniform", 64, k)))
+        specs.append((str(f), ("under", "uniform", 16, 0)))
+        specs.append((str(f), ("under", "eccentric", 64, 0)))
+    return specs
+
+
+def _convection_job(args):
+    path, spec, tol, window = args
+    return convection_row(spec, path, tol, window)
+
+
+def run_convection_eval(folder: str | None = None, tol: float | None = None, workers: int | None = None,
+                        window: tuple[float, float] = CONVECTION_WINDOW, trajectories: int = 5, progress=None,
+                        ras: tuple = CONVECTION_RA) -> dict:
+    """The Rayleigh-Benard exam. Without ``folder``: synthetic files from the own solver (cached), one per Ra in
+    ``ras``: ``CONVECTION_CASES`` at Ra 1e6, ``CONVECTION_HIGH`` above. With ``folder``: The Well's files found
+    there. One calibration row per Ra (median errors and the share of answers in each state)."""
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+
+    from .convection_da import TOL as CTOL
+    from .da_exam import synthetic_convection_file
+
+    tol = CTOL if tol is None else float(tol)
+    if folder:
+        jobs = [(p, spec, tol, window) for p, spec in well_specs(folder, trajectories)]
+        if not jobs:
+            raise ValueError(f"no rayleigh_benard_*.hdf5 under {folder}")
+    else:
+        jobs = []
+        for Ra in ras:
+            path = synthetic_convection_file(float(Ra))
+            specs = CONVECTION_CASES if Ra <= 1.01e6 else CONVECTION_HIGH
+            jobs += [(path, spec, tol, window) for spec in specs]
+    workers = workers or min(len(jobs), os.cpu_count() or 1)
+    start = time.perf_counter()
+    rows = []
+    if workers <= 1:
+        for job in jobs:
+            rows.append(_convection_job(job))
+            if progress:
+                progress(rows[-1])
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for row in pool.map(_convection_job, jobs):
+                rows.append(row)
+                if progress:
+                    progress(row)
+
+    def med(part, key):
+        vals = [r[key] for r in part if r.get(key) is not None]
+        return float(np.median(vals)) if vals else None
+
+    curve = []
+    for Ra in sorted({r["Ra"] for r in rows}):
+        part = [r for r in rows if r["Ra"] == Ra]
+        n = len(part)
+        curve.append({"Ra": Ra, "cases": n, "velocity": med(part, "velocity_judged"), "lf": med(part, "lf_velocity"),
+                      "gappy_pod": med(part, "gappy_pod_velocity"), "b": med(part, "b_judged"),
+                      "verified": sum(r["state"] == VERIFIED for r in part) / n,
+                      "refused": sum(r["state"] != VERIFIED for r in part) / n,
+                      "unverified": sum(r["state"] == "unverified" for r in part) / n,
+                      "false_verified": sum(r["false_verified"] for r in part)})
+    under = [r for r in rows if r["group"] == "under"]
+    summary = {"cases": len(rows), "tol": tol, "wall_seconds": time.perf_counter() - start,
+               "synthetic": not folder,
+               "verified": sum(r["state"] == VERIFIED for r in rows),
+               "false_verified": sum(r["false_verified"] for r in rows),
+               "under_flagged": sum(r["state"] != VERIFIED for r in under), "under": len(under),
+               "beats_lf": sum(r["beats_lf"] for r in rows), "beats_all": sum(r["beats_all"] for r in rows),
+               "max_seconds_per_frame": max(r["seconds_per_frame"] for r in rows), "curve": curve}
+    return {"tol": tol, "cases": rows, "summary": summary}

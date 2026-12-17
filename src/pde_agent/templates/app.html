@@ -356,6 +356,8 @@ th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 .da-maps figure { margin: 0; display: flex; flex-direction: column; gap: 6px; }
 .da-maps canvas { width: 100%; aspect-ratio: 1; border-radius: 10px; box-shadow: 0 0 0 1px var(--glass-rim); background: var(--track); }
 .da-maps figcaption { font-size: 13px; color: var(--muted); }
+.da-maps.wide { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.da-maps.wide canvas { aspect-ratio: auto; }
 .da-scale { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); flex-wrap: wrap; }
 .da-scale i { display: inline-block; width: 160px; height: 10px; border-radius: 5px; background: linear-gradient(90deg, #3b4cc0, #8db0fe, #f2f2f2, #f49a7b, #b40426); }
 .da-rounds { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
@@ -707,14 +709,14 @@ y2' = -y1</textarea>
       <h2 id="assim-title">稀疏同化</h2>
       <span id="assim-note">低保真粗解 + 稀疏带噪传感器 + 方程 → 细网格时空场，并判断能不能信</span>
     </div>
-    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。有轮数预算，用完就停。热方程给出可信 / 候选 / 拒答三种判定；Burgers 是非线性方程，暂时没有后验，只给候选答案。2D Kolmogorov 流用 4D-Var 按时间窗滚动同化，靠留出传感器重拟合和传感器覆盖来判定，一次要算一到两分钟。</p>
+    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。有轮数预算，用完就停。热方程给出可信 / 候选 / 拒答三种判定；Burgers 是非线性方程，暂时没有后验，只给候选答案。2D Kolmogorov 流用 4D-Var 按时间窗滚动同化，靠留出传感器重拟合和传感器覆盖来判定，一次要算一到两分钟。Rayleigh–Bénard 对流只测浮力（温度），用低保真集合卡尔曼滤波反推没测的速度，再用留出传感器和集合离散度判定；第一次要先生成合成数据（约半分钟），每次一两分钟。</p>
     <div class="segmented" role="tablist" aria-label="数据来源" style="align-self: flex-start; min-width: 300px">
       <button role="tab" id="da-tab-demo" aria-selected="true">内置算例</button>
       <button role="tab" id="da-tab-data" aria-selected="false">我的数据</button>
     </div>
     <div class="da-controls" id="da-demo">
       <div class="field"><label for="da-eq">方程</label>
-        <select id="da-eq"><option value="heat">热方程</option><option value="burgers">黏性 Burgers</option><option value="kolmogorov">2D Kolmogorov 流（Re 1000）</option></select></div>
+        <select id="da-eq"><option value="heat">热方程</option><option value="burgers">黏性 Burgers</option><option value="kolmogorov">2D Kolmogorov 流（Re 1000）</option><option value="rayleigh_benard">Rayleigh–Bénard 对流（Ra 1e6，只测浮力）</option></select></div>
       <div class="field"><label for="da-layout">布点</label>
         <select id="da-layout"><option value="uniform">均匀</option><option value="random">随机</option><option value="eccentric">偏心（挤在前 30%）</option><option value="occluded">中间有缺口</option></select></div>
       <div class="field"><label for="da-sensors">传感器</label><input type="number" id="da-sensors" value="6" min="1" max="20"></div>
@@ -1910,9 +1912,79 @@ function da2Draw() {
     el("span", { class: "hint" }, r.report.recommendation ? "橙色圈：建议补测的位置" : ""));
 }
 
+function rectMap(field, ys, Ly, scale, r, title, marks, offset = 0) {
+  // field[j][i]: row j = height ys[j] (bottom first), column i = x; cells drawn to the midpoints between nodes
+  const ny = field.length, nx = field[0].length, W = 440, H = Math.round(W * Ly / r.Lx);
+  const canvas = el("canvas", { width: W, height: H, role: "img", "aria-label": title });
+  const ctx = canvas.getContext("2d");
+  const edge = (j) => j <= 0 ? 0 : j >= ny ? Ly : (ys[j - 1] + ys[j]) / 2;
+  const cw = W / nx;
+  for (let j = 0; j < ny; j++) {
+    const top = H - edge(j + 1) / Ly * H, h = (edge(j + 1) - edge(j)) / Ly * H;
+    for (let i = 0; i < nx; i++) {
+      const [cr, cg, cb] = coolwarm((field[j][i] - offset) / scale);
+      ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
+      ctx.fillRect(Math.floor(i * cw), Math.floor(top), Math.ceil(cw) + 1, Math.ceil(h) + 1);
+    }
+  }
+  const px = (x) => x / r.Lx * W, py = (y) => H - y / Ly * H;
+  if (marks) {
+    ctx.fillStyle = "rgba(20, 24, 31, .85)";
+    for (const [sx, sy] of r.sensors) { ctx.beginPath(); ctx.arc(px(sx), py(sy), 2.2, 0, 2 * Math.PI); ctx.fill(); }
+    const rec = r.report.recommendation;
+    if (rec && rec.y !== null && rec.y !== undefined) {
+      ctx.strokeStyle = "#e8a33d"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(px(rec.x), py(rec.y), 9, 0, 2 * Math.PI); ctx.stroke();
+    }
+  }
+  return el("figure", {}, el("figcaption", {}, title), canvas);
+}
+
+function rbDraw() {
+  const r = da.data, f = r.frames[da.frame];
+  $("da-t").textContent = `t = ${fmt(f.t)}`;
+  const ref = f.truth_v || f.v;
+  const flat = ref.flat().map(Math.abs).sort((a, b) => a - b);
+  const scale = Math.max(flat[Math.floor(flat.length * 0.99)] || 1, 1e-6);
+  const [bot, top] = r.plates, mid = (bot + top) / 2, half = Math.max(Math.abs(bot - top) / 2, 1e-6);
+  const maps = [];
+  if (f.truth_v) maps.push(rectMap(f.truth_v, r.y, r.Ly, scale, r, "隐藏真值：竖直速度 v（挪到 64×33 网格）", false));
+  if (f.lf_v) maps.push(rectMap(f.lf_v, r.y, r.Ly, scale, r, "低保真自由运行：v（没用读数）", false));
+  maps.push(rectMap(f.v, r.y, r.Ly, scale, r, "同化结果：v（速度没测，从浮力反推）· 点 = 浮力传感器", true));
+  maps.push(rectMap(f.b, r.y, r.Ly, half, r, "同化结果：浮力 b", false, mid));
+  if (f.truth_b) maps.push(rectMap(f.truth_b, r.y, r.Ly, half, r, "隐藏真值：浮力 b", false, mid));
+  $("da-maps").replaceChildren(...maps);
+  $("da-scale").replaceChildren(el("span", {}, `速度 v：${fmt(-scale)}`), el("i"), el("span", {}, fmt(scale)),
+    el("span", { class: "hint" }, `浮力从 ${fmt(top)}（顶板）到 ${fmt(bot)}（底板）用同一色带` +
+      (r.report.recommendation ? "；橙色圈：建议补测的位置" : "")));
+}
+
+function rbShow(r) {
+  const rep = r.report, v = r.verdict;
+  $("da-plot").replaceChildren();
+  $("da-maps").classList.add("wide");
+  $("da-maps").classList.remove("hidden");
+  $("da-scale").classList.remove("hidden");
+  const truth = r.true_error !== undefined ? [stat("隐藏真值误差", fmt(r.true_error),
+    `判定帧上的速度相对 L2；浮力 ${fmt(r.true_b)}（判定之后才拿真值打分）`)] : [];
+  $("da-stats").replaceChildren(
+    stat("速度误差估计", v.predicted !== null ? fmt(v.predicted) : "-", `最后 25% 帧的速度相对 L2；可信要 ≤ tol/2 = ${fmt(v.tol / 2)}`, true),
+    stat("留出浮力误差", v.held_out_b !== null ? fmt(v.held_out_b) : "-", "去掉三分之一传感器重跑，预测它们的读数"),
+    stat("新息一致性", fmt(v.consistency), "读数与集合预报之差 ÷ 预报离散度；> 3 说明模型跟不上"),
+    stat("最大空洞", fmt(v.coverage), `离最近传感器的最远距离，可信要 ≤ ${fmt(v.coverage_needed)}`),
+    stat("每帧耗时", `${fmt(r.seconds_per_frame, 2)} 秒`, `共 ${fmt(r.runtime, 1)} 秒，Ra ${r.Ra.toExponential(0)}`), ...truth);
+  $("da-rounds").replaceChildren();
+  $("da-reasons").replaceChildren(...rep.reasons.map((l) => el("p", { class: "hint" }, l)));
+  const rec = rep.recommendation, box = $("da-rec");
+  box.classList.toggle("hidden", !rec);
+  if (rec) box.replaceChildren(el("span", {}, `建议下一个浮力传感器放在 (x, y) = (${fmt(rec.x)}, ${fmt(rec.y)})：${v.recommend_why || ""}`),
+    el("span", { class: "hint" }, "演示里可以多给几个传感器再算一次"));
+}
+
 function da2Show(r) {
   const rep = r.report, v = r.verdict;
   $("da-plot").replaceChildren();
+  $("da-maps").classList.remove("wide");
   $("da-maps").classList.remove("hidden");
   $("da-scale").classList.remove("hidden");
   const truth = r.true_error !== undefined ? [stat("隐藏真值误差", `${fmt(r.true_last_window)}`,
@@ -1941,6 +2013,7 @@ function da2Show(r) {
 function daDraw() {
   const r = da.data;
   if (!r) return;
+  if (r.kind === "rayleigh_benard") { rbDraw(); return; }
   if (r.dim === 2) { da2Draw(); return; }
   const f = r.frames[da.frame];
   $("da-t").textContent = `t = ${fmt(f.t)}`;
@@ -1960,7 +2033,8 @@ function daShow(r) {
   const v = two ? null : rep.verdict;
   const truth = r.true_error !== undefined ? [stat("隐藏真值误差", fmt(r.true_error), "算例才有：判定之后才拿真值打分")] : [];
   const rounds = `${rep.rounds.length} 轮，${fmt(rep.runtime, 2)} 秒`;
-  if (two) da2Show(r);
+  if (r.kind === "rayleigh_benard") rbShow(r);
+  else if (two) da2Show(r);
   else if (v) $("da-stats").replaceChildren(
     stat("预测误差", fmt(v.predicted), `后验给出的全时空相对 L2（精度要求 ${fmt(rep.tol)}）`, true),
     stat("留一传感器", v.loso !== null ? fmt(v.loso) : "-", "去掉一个传感器后预测它的读数"),
@@ -2011,8 +2085,11 @@ async function daRun(added = false) {
   $("da-go").disabled = true;
   $("da-rec").querySelectorAll("button").forEach((b) => { b.disabled = true; });
   $("da-error").classList.add("hidden");
-  $("da-status").textContent = $("da-eq").value === "kolmogorov" && da.source === "demo"
-    ? "agent 正在同化、判定（2D：生成 128² 真值约 10 秒，两个窗口的 4D-Var 加三次留出重拟合，一到两分钟）……" : "agent 正在同化、判定……";
+  const eqNow = $("da-eq").value;
+  $("da-status").textContent = da.source !== "demo" ? "agent 正在同化、判定……"
+    : eqNow === "kolmogorov" ? "agent 正在同化、判定（2D：生成 128² 真值约 10 秒，两个窗口的 4D-Var 加三次留出重拟合，一到两分钟）……"
+    : eqNow === "rayleigh_benard" ? "agent 正在同化、判定（对流：第一次先生成合成数据约半分钟；集合滤波 40 帧加三次留出重跑，一两分钟）……"
+    : "agent 正在同化、判定……";
   $("da-status").classList.remove("hidden");
   try { daShow(await api("/api/assimilate", body)); }
   catch (e) {
@@ -2027,12 +2104,12 @@ function setupAssim() {
   $("da-tab-demo").addEventListener("click", () => daSource("demo"));
   $("da-tab-data").addEventListener("click", () => daSource("data"));
   $("da-eq").addEventListener("change", () => {
-    const eq = $("da-eq").value, two = eq === "kolmogorov";
+    const eq = $("da-eq").value, rb = eq === "rayleigh_benard", two = eq === "kolmogorov" || rb;
     $("da-me-row").classList.toggle("hidden", eq !== "burgers");
     const n = $("da-sensors");
-    n.min = two ? "9" : "1"; n.max = two ? "400" : "20"; n.value = two ? "144" : "6";
+    n.min = rb ? "8" : two ? "9" : "1"; n.max = rb ? "256" : two ? "400" : "20"; n.value = rb ? "64" : two ? "144" : "6";
     $("da-tol").value = two ? "0.5" : "0.1";
-    $("da-tol-note").textContent = two ? "· 末窗涡量相对 L2" : "· 全时空相对 L2";
+    $("da-tol-note").textContent = rb ? "· 末段速度相对 L2" : two ? "· 末窗涡量相对 L2" : "· 全时空相对 L2";
     daReset();
   });
   for (const id of ["da-layout", "da-sensors", "da-seed", "da-me"]) $(id).addEventListener("change", daReset);

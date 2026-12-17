@@ -45,6 +45,7 @@ import numpy as np
 
 from .assimilate import DEFAULTS, AssimilationResult, grid, low_fidelity
 from .identifiability import (
+    CANDIDATE,
     MISFIT_BAD,
     MISFIT_OK,
     RESIDUAL_OK,
@@ -384,6 +385,7 @@ def _convection(view, obs, tol, options, memory, say, started, budget: int = BUD
     max_nx = int(opts.pop("max_lf_n", 0) or 128)
     budget = max(1, int(budget))
     rounds, result, v = [], None, None
+    answers = []  # (result, verdict) of every round that produced an answer
     for k in range(budget):
         grid = _convection_grid(nx)
         say("assimilate", f"第 {k + 1} 轮：Rayleigh–Bénard，只测浮力，{grid['nx']}×{grid['ny']} 低保真集合卡尔曼滤波反推速度")
@@ -397,12 +399,17 @@ def _convection(view, obs, tol, options, memory, say, started, budget: int = BUD
                 nx //= 2
                 break
             if not can_refine:
-                raise
+                if rounds:  # every grid tried blew up: say which, for the exam's row
+                    exc = AssimilationFailed(f"{'、'.join(f'{r.lf_n}×{r.lf_n // 2 + 1}' for r in rounds)} 和 "
+                                             f"{grid['nx']}×{grid['ny']} 的低保真都发散了（{exc}）")
+                exc.lf_n, exc.rounds = nx, len(rounds) + 1
+                raise exc
             rounds.append(DARound(nx, UNVERIFIED, None, None, math.nan, None,
                                   f"{grid['nx']}×{grid['ny']} 的低保真发散了，加密到 {2 * nx}×{nx + 1}（{exc}）"))
             nx *= 2
             continue
         v = result.info["verdict"]
+        answers.append((result, v))
         consistency = float(v["consistency"]) if v["consistency"] is not None else math.nan
         where = f"{result.info['frames']} 帧滤波，{grid['nx']}×{grid['ny']} 低保真"
         covered = v["coverage"] is not None and v["coverage"] <= v["coverage_needed"]
@@ -429,12 +436,23 @@ def _convection(view, obs, tol, options, memory, say, started, budget: int = BUD
             why = "已是最细的低保真网格" if 2 * nx > max_nx else "轮数用完"
         rounds.append(DARound(nx, v["state"], v["predicted"], v["held_out_b"], consistency, None, f"{where}：{why}，停"))
         break
+    # hand back the answer the agent's own verdict rates best (state first, then the smaller error estimate): a
+    # finer LF is not better by itself (on The Well's Ra 1e6 some 128 x 65 answers were worse than 64 x 33)
+    rank = {VERIFIED: 2, CANDIDATE: 1}
+    best = max(answers, key=lambda a: (rank.get(a[1]["state"], 0),
+                                       -(a[1]["predicted"] if a[1]["predicted"] is not None else math.inf)))
+    picked = None
+    if best[0] is not result:
+        result, v = best
+        picked = f"细网格的答案按判定反而更差，交回 {result.info['nx']}×{result.info['ny']} 的答案"
     rec = None
     if v["state"] != VERIFIED and v["action"] == REQUEST_SENSOR and v["recommend"] is not None:
         rec = SensorAdvice(v["recommend"][0], v["recommend"][1], v["recommend_why"] or "速度集合分歧最大的地方",
                            v["predicted"])
     reasons = list(v["reasons"]) or [(f"速度误差估计 {v['predicted']:.3g} ≤ tol/2，留出浮力误差 {v['held_out_b']:.3g}，"
                                       f"传感器覆盖全域（最大空洞 {v['coverage']:.2f}）")]
+    if picked:
+        reasons.insert(0, picked)
     action = DONE if v["state"] == VERIFIED else v["action"]
     report = DAReport(view, tol, v["state"], action, result, recommendation=rec, rounds=rounds, reasons=reasons,
                       lf_n=int(result.info["nx"]), runtime=time.perf_counter() - started)

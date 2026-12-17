@@ -416,6 +416,7 @@ def convection_row(spec: tuple, path: str | None = None, tol: float | None = Non
                                            {**options, **_convection_grid(lf_n or 64)}, verify=True, tol=tol)
     except AssimilationFailed as exc:  # v3.2.1: the LF blew up or the time ran out: no answer, so refused
         result = None
+        row.update(lf_n=int(getattr(exc, "lf_n", row["lf_n"])), rounds=int(getattr(exc, "rounds", 1)))
         row.update(failed=str(exc), state=UNVERIFIED, action="model_mismatch", predicted=None, held_out_b=None,
                    consistency=None, coverage=None, velocity=None, velocity_judged=None, b=None, b_judged=None,
                    runtime=time.perf_counter() - started, seconds_per_frame=None)

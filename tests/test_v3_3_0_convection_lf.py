@@ -79,8 +79,11 @@ def test_a_blown_up_coarse_lf_moves_to_the_finer_grid(monkeypatch):
     assert "nan" not in report.text()
     run, calls = _fake({64: "blow", 128: "blow"})
     monkeypatch.setattr(cda, "assimilate_convection", run)
-    with pytest.raises(cda.AssimilationFailed):
+    with pytest.raises(cda.AssimilationFailed) as info:
         assimilate_with_agent(PROBLEM, OBS)
+    # the exam's row names the grid that failed last (the Mac run printed "LF 64" for a case that ran 128 x 65)
+    assert info.value.lf_n == 128 and info.value.rounds == 2
+    assert "64×33 和 128×65 的低保真都发散了" in str(info.value)
 
 
 def test_lf_n_option_sets_the_grid(monkeypatch):
@@ -120,3 +123,13 @@ def test_a_blown_up_finer_lf_keeps_the_coarse_answer(monkeypatch):
     assert report.state == CANDIDATE and report.lf_n == 64 and len(report.rounds) == 2
     assert "保留上一轮 64×33" in report.rounds[1].decision
     json.dumps(report.to_dict(), allow_nan=False)
+
+
+def test_hands_back_the_round_its_verdict_rates_best(monkeypatch):
+    """A finer LF is not better by itself: when the 128 x 65 answer is rated worse, the 64 x 33 one comes back."""
+    run, calls = _fake({64: (CANDIDATE, 0.2), 128: (UNVERIFIED, 0.2)})
+    monkeypatch.setattr(cda, "assimilate_convection", run)
+    report = assimilate_with_agent(PROBLEM, OBS)
+    assert calls == [(64, 33), (128, 65)] and len(report.rounds) == 2
+    assert report.state == CANDIDATE and report.lf_n == 64
+    assert "交回 64×33" in report.reasons[0]

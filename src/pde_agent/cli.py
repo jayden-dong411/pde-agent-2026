@@ -166,7 +166,7 @@ def cmd_assimilate(args) -> int:
 
             args.sensors = 64 if args.sensors is None else args.sensors
             if not args.data:
-                print("没给 --data：用自己的求解器生成一个 Ra 1e6 的合成文件（The Well 同样的格式，第一次约半分钟）……")
+                print("没给 --data：用自己的求解器生成一个 Ra 1e6 的合成文件（The Well 同样的格式，256×129 网格，第一次约两三分钟）……")
             try:
                 case = convection_case(args.data, args.trajectory, args.start, args.end, args.sensors, args.layout,
                                        seed=args.seed)
@@ -757,19 +757,23 @@ def cmd_eval_da_convection(args) -> int:
     from .identifiability import STATE_NAMES
 
     where = f"The Well 文件（{args.data}）" if args.data else "自己求解器生成的合成文件（The Well 同样格式）"
-    print(f"Rayleigh–Bénard 同化评测：只测浮力，反推速度；数据 = {where}；各题并行跑")
+    lf_n = args.lf_n or 64
+    mode = (f"agent 从 {lf_n}×{lf_n // 2 + 1} 起步，覆盖够但不可信时加密到 128×65" if args.agent
+            else f"低保真 {lf_n}×{lf_n // 2 + 1}")
+    print(f"Rayleigh–Bénard 同化评测：只测浮力，反推速度；数据 = {where}；{mode}；各题并行跑")
     print(f"{'题目':<36}{'判定':<18}{'EnKF速度':>9}{'LF速度':>8}{'POD速度':>8}{'浮力':>7}{'插值浮力':>9}{'速度估计':>9}{'每帧秒':>7}")
 
     def show(r):
         print(f"{r['name']:<36}{STATE_NAMES[r['state']]:<18}{_fmt(r['velocity_judged'], '.3f'):>9}"
               f"{_fmt(r['lf_velocity'], '.3f'):>8}{_fmt(r['gappy_pod_velocity'], '.3f'):>8}{_fmt(r['b_judged'], '.3f'):>7}"
               f"{_fmt(r['interp_b'], '.3f'):>9}{_fmt(r['predicted'], '.3f'):>9}{_fmt(r['seconds_per_frame'], '.2f'):>7}"
+              + (f"  LF {r['lf_n']}，{r['rounds']} 轮" if args.agent else "")
               + ("  ← 假可信" if r["false_verified"] else "") + (f"  ← 没算完：{r['failed']}" if r["failed"] else ""),
               flush=True)
 
     try:
-        report = run_convection_eval(args.data, progress=show, trajectories=args.trajectories,
-                                     **({"ras": tuple(args.ra)} if args.ra else {}))
+        report = run_convection_eval(args.data, progress=show, trajectories=args.trajectories, lf_n=args.lf_n,
+                                     agent=bool(args.agent), **({"ras": tuple(args.ra)} if args.ra else {}))
     except (ImportError, OSError, ValueError) as exc:
         print(f"评测跑不了：{exc}（读 HDF5 需要 pip install -e \".[well]\"）", file=sys.stderr)
         return 1
@@ -1167,6 +1171,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="和 --da 一起：Rayleigh–Bénard 对流（只测浮力反推速度），误差和拒答率随 Ra 的校准曲线")
     p.add_argument("--data", help="--convection：The Well rayleigh_benard 数据目录（不给就用合成文件）")
     p.add_argument("--trajectories", type=_positive_int, default=5, help="--convection --data：每个文件用几条轨迹（默认 5）")
+    p.add_argument("--lf-n", type=_positive_int, help="--convection：低保真网格 n×(n/2+1)（默认 64；128 更准但慢约 5 倍）")
     p.add_argument("--ra", type=float, nargs="+", help="--convection 不给 --data 时：合成数据的 Ra（默认 1e6 1e7；1e8 要先算约 3 分钟）")
     p.add_argument("--reps", type=_positive_int, default=100, help="--inversion 每个真值重复多少次噪声（默认 100）")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")

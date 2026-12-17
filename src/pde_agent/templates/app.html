@@ -709,7 +709,7 @@ y2' = -y1</textarea>
       <h2 id="assim-title">稀疏同化</h2>
       <span id="assim-note">低保真粗解 + 稀疏带噪传感器 + 方程 → 细网格时空场，并判断能不能信</span>
     </div>
-    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。有轮数预算，用完就停。热方程给出可信 / 候选 / 拒答三种判定；Burgers 是非线性方程，暂时没有后验，只给候选答案。2D Kolmogorov 流用 4D-Var 按时间窗滚动同化，靠留出传感器重拟合和传感器覆盖来判定，一次要算一到两分钟。Rayleigh–Bénard 对流只测浮力（温度），用低保真集合卡尔曼滤波反推没测的速度，再用留出传感器和集合离散度判定；第一次要先生成合成数据（约半分钟），每次一两分钟。</p>
+    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。有轮数预算，用完就停。热方程给出可信 / 候选 / 拒答三种判定；Burgers 是非线性方程，暂时没有后验，只给候选答案。2D Kolmogorov 流用 4D-Var 按时间窗滚动同化，靠留出传感器重拟合和传感器覆盖来判定，一次要算一到两分钟。Rayleigh–Bénard 对流只测浮力（温度），用低保真集合卡尔曼滤波反推没测的速度，再用留出传感器和集合离散度判定；传感器够但还不可信时，agent 会把低保真从 64×33 加密到 128×65 再算一轮。第一次要先生成合成数据（约两三分钟），每次几分钟。</p>
     <div class="segmented" role="tablist" aria-label="数据来源" style="align-self: flex-start; min-width: 300px">
       <button role="tab" id="da-tab-demo" aria-selected="true">内置算例</button>
       <button role="tab" id="da-tab-data" aria-selected="false">我的数据</button>
@@ -1948,7 +1948,7 @@ function rbDraw() {
   const scale = Math.max(flat[Math.floor(flat.length * 0.99)] || 1, 1e-6);
   const [bot, top] = r.plates, mid = (bot + top) / 2, half = Math.max(Math.abs(bot - top) / 2, 1e-6);
   const maps = [];
-  if (f.truth_v) maps.push(rectMap(f.truth_v, r.y, r.Ly, scale, r, "隐藏真值：竖直速度 v（挪到 64×33 网格）", false));
+  if (f.truth_v) maps.push(rectMap(f.truth_v, r.y, r.Ly, scale, r, `隐藏真值：竖直速度 v（挪到 ${r.nx}×${r.ny} 网格）`, false));
   if (f.lf_v) maps.push(rectMap(f.lf_v, r.y, r.Ly, scale, r, "低保真自由运行：v（没用读数）", false));
   maps.push(rectMap(f.v, r.y, r.Ly, scale, r, "同化结果：v（速度没测，从浮力反推）· 点 = 浮力传感器", true));
   maps.push(rectMap(f.b, r.y, r.Ly, half, r, "同化结果：浮力 b", false, mid));
@@ -1972,8 +1972,10 @@ function rbShow(r) {
     stat("留出浮力误差", v.held_out_b !== null ? fmt(v.held_out_b) : "-", "去掉三分之一传感器重跑，预测它们的读数"),
     stat("新息一致性", fmt(v.consistency), "读数与集合预报之差 ÷ 预报离散度；> 3 说明模型跟不上"),
     stat("最大空洞", fmt(v.coverage), `离最近传感器的最远距离，可信要 ≤ ${fmt(v.coverage_needed)}`),
-    stat("每帧耗时", `${fmt(r.seconds_per_frame, 2)} 秒`, `共 ${fmt(r.runtime, 1)} 秒，Ra ${r.Ra.toExponential(0)}`), ...truth);
-  $("da-rounds").replaceChildren();
+    stat("每帧耗时", `${fmt(r.seconds_per_frame, 2)} 秒`, `最后一轮 ${r.nx}×${r.ny} 共 ${fmt(r.runtime, 1)} 秒，Ra ${r.Ra.toExponential(0)}`), ...truth);
+  $("da-rounds").replaceChildren(...rep.rounds.map((w, k) => el("li", {},
+    `第 ${k + 1} 轮：低保真 ${w.lf_n}×${w.lf_n / 2 + 1}，${(DA_STATES[w.state] || [w.state])[0]}` +
+    (w.predicted !== null ? `，速度误差估计 ${fmt(w.predicted)}` : "") + ` → ${w.decision}`)));
   $("da-reasons").replaceChildren(...rep.reasons.map((l) => el("p", { class: "hint" }, l)));
   const rec = rep.recommendation, box = $("da-rec");
   box.classList.toggle("hidden", !rec);
@@ -2088,7 +2090,7 @@ async function daRun(added = false) {
   const eqNow = $("da-eq").value;
   $("da-status").textContent = da.source !== "demo" ? "agent 正在同化、判定……"
     : eqNow === "kolmogorov" ? "agent 正在同化、判定（2D：生成 128² 真值约 10 秒，两个窗口的 4D-Var 加三次留出重拟合，一到两分钟）……"
-    : eqNow === "rayleigh_benard" ? "agent 正在同化、判定（对流：第一次先生成合成数据约半分钟；集合滤波 40 帧加三次留出重跑，一两分钟）……"
+    : eqNow === "rayleigh_benard" ? "agent 正在同化、判定（对流：第一次先生成合成数据约两三分钟；集合滤波 40 帧加三次留出重跑，需要加密低保真时再算一轮，共几分钟）……"
     : "agent 正在同化、判定……";
   $("da-status").classList.remove("hidden");
   try { daShow(await api("/api/assimilate", body)); }

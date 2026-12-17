@@ -45,11 +45,13 @@ import numpy as np
 
 from .assimilate import DEFAULTS, AssimilationResult, grid, low_fidelity
 from .identifiability import (
+    CANDIDATE,
     MISFIT_BAD,
     MISFIT_OK,
     RESIDUAL_OK,
     STATE_NAMES,
     TOL,
+    UNVERIFIED,
     VERIFIED,
     Posterior,
     Verdict,
@@ -134,8 +136,11 @@ class DARound:
     decision: str
 
     def to_dict(self) -> dict:
-        return {k: getattr(self, k) for k in ("lf_n", "state", "predicted", "loso", "misfit", "lf_change",
-                                               "decision")}
+        out = {k: getattr(self, k) for k in ("lf_n", "state", "predicted", "loso", "misfit", "lf_change",
+                                              "decision")}
+        if out["misfit"] is not None and not math.isfinite(out["misfit"]):
+            out["misfit"] = None  # a blown-up round has no fit; NaN is not valid JSON
+        return out
 
 
 @dataclass
@@ -166,7 +171,8 @@ class DAReport:
             parts = [f"LF 网格 {r.lf_n}", STATE_NAMES.get(r.state, r.state)]
             if r.predicted is not None:
                 parts.append(f"预测误差 {r.predicted:.3g}")
-            parts.append(f"读数拟合 {r.misfit:.3g}σ")
+            if r.misfit is not None and math.isfinite(r.misfit):
+                parts.append(f"读数拟合 {r.misfit:.3g}σ")
             if r.lf_change is not None:
                 parts.append(f"LF 加密一倍的变化 {r.lf_change:.2g}")
             lines.append(f"  第 {k} 轮：{'，'.join(parts)} → {r.decision}")
@@ -218,7 +224,7 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
     if view.kind == "kolmogorov":
         return _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started)
     if view.kind == "rayleigh_benard":
-        return _convection(view, obs, tol, options, memory, say, started)
+        return _convection(view, obs, tol, options, memory, say, started, budget)
     tol = TOL if tol is None else float(tol)  # None: the default of the problem's own kind (2-D has its own)
     if view.kind == "burgers":
         return _burgers(view, obs, tol, lf_coefficients, options, memory, say, started)
@@ -357,32 +363,102 @@ def _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started) 
     return report
 
 
-def _convection(view, obs, tol, options, memory, say, started) -> DAReport:
-    """Rayleigh-Benard (v3.2.0): only the buoyancy is read; the LF ensemble filter infers the velocity, and the
-    verdict on the last frames is built from held-out sensors (see ``convection_da``)."""
+def _convection_grid(nx: int) -> dict:
+    return {"nx": int(nx), "ny": int(nx) // 2 + 1}
+
+
+def _convection(view, obs, tol, options, memory, say, started, budget: int = BUDGET) -> DAReport:
+    """Rayleigh-Benard: only the buoyancy is read; the LF ensemble filter infers the velocity, and the verdict on
+    the last frames is built from held-out sensors (see ``convection_da``).
+
+    v3.3.0: rounds over the LF grid, like the 1-D agent. Start on 64 x 33 (or ``lf_n``); when the answer is not
+    VERIFIED although the sensors cover the box, the LF model is the suspect: refine to twice the grid (up to
+    ``max_lf_n``, default 128 x 65) and go again. When the sensors leave a hole, ask for a sensor instead: a finer
+    model cannot see where nobody measures. A blown-up LF also moves to the finer grid."""
     from .convection_da import TOL as CTOL
-    from .convection_da import assimilate_convection
+    from .convection_da import AssimilationFailed, assimilate_convection, coefficients, lf_ra
     from .kolmogorov_da import SensorAdvice
 
     tol = CTOL if tol is None else float(tol)
-    say("assimilate", "Rayleigh–Bénard：只测浮力，用低保真集合卡尔曼滤波反推速度，再做留出传感器重拟合")
-    result = assimilate_convection(view, obs, "mf_enkf", options, verify=True, tol=tol)
-    v = result.info["verdict"]
-    consistency = float(v["consistency"]) if v["consistency"] is not None else math.nan
-    rounds = [DARound(int(result.info["nx"]), v["state"], v["predicted"], v["held_out_b"], consistency, None,
-                      f"{result.info['frames']} 帧滤波，{result.info['nx']}×{result.info['ny']} 低保真集合")]
+    opts = dict(options or {})
+    nx = int(opts.pop("lf_n", 0) or opts.get("nx") or 64)
+    max_nx = int(opts.pop("max_lf_n", 0) or 128)
+    budget = max(1, int(budget))
+    rounds, result, v = [], None, None
+    answers = []  # (result, verdict) of every round that produced an answer
+    for k in range(budget):
+        grid = _convection_grid(nx)
+        say("assimilate", f"第 {k + 1} 轮：Rayleigh–Bénard，只测浮力，{grid['nx']}×{grid['ny']} 低保真集合卡尔曼滤波反推速度")
+        can_refine = 2 * nx <= max_nx and k + 1 < budget
+        try:
+            result = assimilate_convection(view, obs, "mf_enkf", {**opts, **grid}, verify=True, tol=tol)
+        except AssimilationFailed as exc:
+            if result is not None:  # the finer LF blew up: keep the coarser answer
+                rounds.append(DARound(nx, UNVERIFIED, None, None, math.nan, None,
+                                      f"{grid['nx']}×{grid['ny']} 的低保真发散了，保留上一轮 {nx // 2}×{nx // 4 + 1} 的答案（{exc}）"))
+                nx //= 2
+                break
+            if not can_refine:
+                if rounds:  # every grid tried blew up: say which, for the exam's row
+                    exc = AssimilationFailed(f"{'、'.join(f'{r.lf_n}×{r.lf_n // 2 + 1}' for r in rounds)} 和 "
+                                             f"{grid['nx']}×{grid['ny']} 的低保真都发散了（{exc}）")
+                exc.lf_n, exc.rounds = nx, len(rounds) + 1
+                raise exc
+            rounds.append(DARound(nx, UNVERIFIED, None, None, math.nan, None,
+                                  f"{grid['nx']}×{grid['ny']} 的低保真发散了，加密到 {2 * nx}×{nx + 1}（{exc}）"))
+            nx *= 2
+            continue
+        v = result.info["verdict"]
+        answers.append((result, v))
+        consistency = float(v["consistency"]) if v["consistency"] is not None else math.nan
+        where = f"{result.info['frames']} 帧滤波，{grid['nx']}×{grid['ny']} 低保真"
+        covered = v["coverage"] is not None and v["coverage"] <= v["coverage_needed"]
+        if v["state"] == VERIFIED:
+            rounds.append(DARound(nx, v["state"], v["predicted"], v["held_out_b"], consistency, None, f"{where}：可信，停"))
+            break
+        if not covered:
+            rounds.append(DARound(nx, v["state"], v["predicted"], v["held_out_b"], consistency, None,
+                                  f"{where}：传感器有空洞，加密模型也看不到没测的地方，请求补测"))
+            break
+        # refining only pays when the finer LF can run the true Ra: on The Well's Ra 1e8 a 128 x 65 LF still runs
+        # capped (2.4e7), was worse than 64 x 33 and blew up on 4 of 12 cases (v3.3.0 real-data trial)
+        Ra = coefficients(view)["Ra"]
+        fine_ra = lf_ra(view, {**opts, **_convection_grid(2 * nx)})
+        if can_refine and fine_ra >= Ra:
+            rounds.append(DARound(nx, v["state"], v["predicted"], v["held_out_b"], consistency, None,
+                                  f"{where}：传感器覆盖了全域但还不可信，怀疑低保真太粗，加密到 {2 * nx}×{nx + 1}"))
+            nx *= 2
+            continue
+        if can_refine:
+            why = (f"加密到 {2 * nx}×{nx + 1} 也只能按 Ra = {fine_ra:.1e} 运行（真实 Ra = {Ra:.0e}），"
+                   "换来的仍是有偏的模型，不加密")
+        else:
+            why = "已是最细的低保真网格" if 2 * nx > max_nx else "轮数用完"
+        rounds.append(DARound(nx, v["state"], v["predicted"], v["held_out_b"], consistency, None, f"{where}：{why}，停"))
+        break
+    # hand back the answer the agent's own verdict rates best (state first, then the smaller error estimate): a
+    # finer LF is not better by itself (on The Well's Ra 1e6 some 128 x 65 answers were worse than 64 x 33)
+    rank = {VERIFIED: 2, CANDIDATE: 1}
+    best = max(answers, key=lambda a: (rank.get(a[1]["state"], 0),
+                                       -(a[1]["predicted"] if a[1]["predicted"] is not None else math.inf)))
+    picked = None
+    if best[0] is not result:
+        result, v = best
+        picked = f"细网格的答案按判定反而更差，交回 {result.info['nx']}×{result.info['ny']} 的答案"
     rec = None
     if v["state"] != VERIFIED and v["action"] == REQUEST_SENSOR and v["recommend"] is not None:
         rec = SensorAdvice(v["recommend"][0], v["recommend"][1], v["recommend_why"] or "速度集合分歧最大的地方",
                            v["predicted"])
     reasons = list(v["reasons"]) or [(f"速度误差估计 {v['predicted']:.3g} ≤ tol/2，留出浮力误差 {v['held_out_b']:.3g}，"
                                       f"传感器覆盖全域（最大空洞 {v['coverage']:.2f}）")]
+    if picked:
+        reasons.insert(0, picked)
     action = DONE if v["state"] == VERIFIED else v["action"]
     report = DAReport(view, tol, v["state"], action, result, recommendation=rec, rounds=rounds, reasons=reasons,
                       lf_n=int(result.info["nx"]), runtime=time.perf_counter() - started)
     if memory is not None:
         memory.add({"signature": view.signature(), "tol": tol, "lf_n": report.lf_n, "state": report.state,
-                    "action": action, "rounds": 1, "method": result.method, "misfit": result.obs_misfit,
+                    "action": action, "rounds": len(rounds), "method": result.method, "misfit": result.obs_misfit,
                     "sensors": int(obs.sensors().shape[0]), "readings": len(obs),
                     "Ra": float(result.info["Ra"]), "coverage": float(v["coverage"])})
     return report

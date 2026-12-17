@@ -52,7 +52,11 @@ DEFAULTS = {
     "pod_modes": 24,
     "seed": 0,
     "time_budget": None,  # seconds for one assimilation (filter + refits); None = no limit (v3.2.1)
-    "ra_cap": 3e6,  # the highest Ra the 64 x 33 LF model runs at (scaled by ((ny - 1) / 32)^3 for other grids)
+    "ra_cap": 3e6,  # the highest Ra a plain 64 x 33 LF model holds (scaled by ((ny - 1) / 32)^3 for other grids)
+    # above it: "cap" runs at the capped Ra (v3.2.0, default); "smagorinsky" (v3.4.0) runs the true Ra with an eddy
+    # viscosity: stable, but less accurate than "cap" in every synthetic comparison (see CHANGELOG v3.4.0)
+    "closure": "cap",
+    "smagorinsky": 0.17,  # the Smagorinsky constant C
 }
 TOL = 0.5  # relative L2 of the velocity over the judged frames (v3.2.0 default, set from measurements)
 CONSISTENCY_OK = 3.0  # rms of innovation / sqrt(forecast spread^2 + noise^2) up to which the LF model keeps up
@@ -92,14 +96,31 @@ def lf_channel(problem, options: dict | None = None) -> Channel:
     opts = {**DEFAULTS, **(options or {})}
     c = coefficients(problem)
     nx, ny = int(opts["nx"]), int(opts["ny"])
-    return Channel(nx, ny, lf_ra(problem, opts), c["Pr"], c["Lx"], c["Ly"], c["bottom"], c["top"])
+    cs = float(opts["smagorinsky"]) if lf_closure(problem, opts) == "smagorinsky" else 0.0
+    return Channel(nx, ny, lf_ra(problem, opts), c["Pr"], c["Lx"], c["Ly"], c["bottom"], c["top"], smagorinsky=cs)
+
+
+def ra_cap(options: dict | None = None) -> float:
+    """The highest Ra a plain LF holds on this grid: ra_cap x ((ny - 1) / 32)^3, 3e6 on 64 x 33, 2.4e7 on 128 x 65."""
+    opts = {**DEFAULTS, **(options or {})}
+    return float(opts["ra_cap"]) * ((int(opts["ny"]) - 1) / 32.0) ** 3
+
+
+def lf_closure(problem, options: dict | None = None) -> str | None:
+    """None when the grid holds the problem's Ra; else the closure option ("smagorinsky" or "cap")."""
+    opts = {**DEFAULTS, **(options or {})}
+    if coefficients(problem)["Ra"] <= ra_cap(opts):
+        return None
+    closure = str(opts["closure"])
+    if closure not in ("smagorinsky", "cap"):
+        raise ValueError("closure must be 'smagorinsky' or 'cap'")
+    return closure
 
 
 def lf_ra(problem, options: dict | None = None) -> float:
-    """The Ra the LF runs at on this grid: min(Ra, ra_cap x ((ny - 1) / 32)^3), 3e6 on 64 x 33, 2.4e7 on 128 x 65."""
-    opts = {**DEFAULTS, **(options or {})}
-    cap = float(opts["ra_cap"]) * ((int(opts["ny"]) - 1) / 32.0) ** 3
-    return min(coefficients(problem)["Ra"], cap)
+    """The Ra the LF runs at: the true Ra, except with the "cap" closure above the grid's cap (v3.2.0)."""
+    Ra = coefficients(problem)["Ra"]
+    return min(Ra, ra_cap(options)) if lf_closure(problem, options) == "cap" else Ra
 
 
 def _check(problem: PDEProblem, obs: ObservationSet) -> PDEProblem:
@@ -417,7 +438,8 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
         raise ValueError("readings need a noise level (sigma > 0)")
     times = _frames(obs)
     Ra = coefficients(view)["Ra"]
-    info = {"nx": ch.nx, "ny": ch.ny, "frames": int(times.size), "Ra": Ra, "Ra_lf": ch.Ra, "Pr": ch.Pr}
+    info = {"nx": ch.nx, "ny": ch.ny, "frames": int(times.size), "Ra": Ra, "Ra_lf": ch.Ra, "Pr": ch.Pr,
+            "closure": lf_closure(view, opts), "smagorinsky": ch.cs}
     u = v = None
     try:
         if method == "lf":
@@ -545,6 +567,9 @@ def convection_verdict(result: ConvectionResult, tol: float | None = None) -> di
     if info.get("Ra_lf") is not None and info["Ra_lf"] < info.get("Ra", info["Ra_lf"]):
         reasons.append(f"粗网格 LF 分辨不了 Ra = {info['Ra']:.0e} 的边界层，只能按 Ra = {info['Ra_lf']:.0e} 运行"
                        "（相当于加了涡扩散）：模型本身有偏差，判定只看留出读数和集合的证据")
+    if info.get("closure") == "smagorinsky":
+        reasons.append(f"粗网格分辨不了 Ra = {info['Ra']:.0e} 的边界层和细羽流，按真实 Ra 运行并加 Smagorinsky 涡粘"
+                       f"（C = {info['smagorinsky']:g}）代替看不到的小尺度：模型本身有偏差，判定只看留出读数和集合的证据")
     if predicted is None:
         reasons.append("传感器太少，做不了留出检查")
     else:

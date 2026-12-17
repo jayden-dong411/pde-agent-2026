@@ -388,10 +388,11 @@ CONVECTION_BUDGET = 1800.0  # seconds per case for the filter and its refits; pa
 
 def convection_row(spec: tuple, path: str | None = None, tol: float | None = None,
                    window: tuple[float, float] = CONVECTION_WINDOW, budget: float | None = CONVECTION_BUDGET,
-                   lf_n: int | None = None, agent: bool = False) -> dict:
+                   lf_n: int | None = None, agent: bool = False, closure: str | None = None) -> dict:
     """One case: the filter with its verdict, the baselines, then (only then) the hidden truth. ``lf_n``: the LF
     grid (lf_n x lf_n/2+1; default 64). ``agent``: the agent's rounds (v3.3.0): it starts on ``lf_n`` and refines
-    the LF up to 128 x 65 when the sensors cover the box but the answer is not VERIFIED."""
+    the LF up to 128 x 65 when the sensors cover the box but the answer is not VERIFIED. ``closure``: the LF above
+    its grid's Ra cap ("cap" or "smagorinsky", v3.4.0; default the assimilator's)."""
     from .convection_da import TOL as CTOL
     from .convection_da import AssimilationFailed, assimilate_convection
     from .da_exam import convection_case
@@ -404,7 +405,7 @@ def convection_row(spec: tuple, path: str | None = None, tol: float | None = Non
     started = time.perf_counter()
     row = {"name": case.name, "group": group, "Ra": case.Ra, "layout": kind, "trajectory": trajectory,
            "sensors": int(len(case.obs.sensors())), "failed": None, "lf_n": int(lf_n or 64), "rounds": 1}
-    options = {"time_budget": budget}
+    options = {"time_budget": budget, **({"closure": closure} if closure else {})}
     try:
         if agent:
             report = assimilate_with_agent(case.problem, case.obs, tol, 3, None,
@@ -429,7 +430,8 @@ def convection_row(spec: tuple, path: str | None = None, tol: float | None = Non
                    seconds_per_frame=result.info["seconds_per_frame"])
     for name in ("lf", "interp", "gappy_pod"):  # on the answer's own LF grid
         try:
-            sb = case.score(assimilate_convection(case.problem, case.obs, name, _convection_grid(row["lf_n"])))
+            sb = case.score(assimilate_convection(case.problem, case.obs, name,
+                                                 {**options, **_convection_grid(row["lf_n"])}))
         except AssimilationFailed:
             sb = {"b_judged": None, "velocity_judged": None}
         row[f"{name}_b"] = sb["b_judged"]
@@ -467,13 +469,14 @@ def well_specs(folder: str, trajectories: int = 5) -> list[tuple[str, tuple]]:
 
 
 def _convection_job(args):
-    path, spec, tol, window, lf_n, agent = args
-    return convection_row(spec, path, tol, window, lf_n=lf_n, agent=agent)
+    path, spec, tol, window, lf_n, agent, closure = args
+    return convection_row(spec, path, tol, window, lf_n=lf_n, agent=agent, closure=closure)
 
 
 def run_convection_eval(folder: str | None = None, tol: float | None = None, workers: int | None = None,
                         window: tuple[float, float] = CONVECTION_WINDOW, trajectories: int = 5, progress=None,
-                        ras: tuple = CONVECTION_RA, lf_n: int | None = None, agent: bool = False) -> dict:
+                        ras: tuple = CONVECTION_RA, lf_n: int | None = None, agent: bool = False,
+                        closure: str | None = None) -> dict:
     """The Rayleigh-Benard exam. Without ``folder``: synthetic files from the own solver (cached), one per Ra in
     ``ras``: ``CONVECTION_CASES`` at Ra 1e6, ``CONVECTION_HIGH`` above. With ``folder``: The Well's files found
     there. One calibration row per Ra (median errors and the share of answers in each state)."""
@@ -485,7 +488,7 @@ def run_convection_eval(folder: str | None = None, tol: float | None = None, wor
 
     tol = CTOL if tol is None else float(tol)
     if folder:
-        jobs = [(p, spec, tol, window, lf_n, agent) for p, spec in well_specs(folder, trajectories)]
+        jobs = [(p, spec, tol, window, lf_n, agent, closure) for p, spec in well_specs(folder, trajectories)]
         if not jobs:
             raise ValueError(f"no rayleigh_benard_*.hdf5 under {folder}")
     else:
@@ -494,7 +497,7 @@ def run_convection_eval(folder: str | None = None, tol: float | None = None, wor
             # a 128 x 65 LF needs a truth finer than itself
             path = synthetic_convection_file(float(Ra), fine=True if agent or (lf_n or 64) > 64 else None)
             specs = CONVECTION_CASES if Ra <= 1.01e6 else CONVECTION_HIGH
-            jobs += [(path, spec, tol, window, lf_n, agent) for spec in specs]
+            jobs += [(path, spec, tol, window, lf_n, agent, closure) for spec in specs]
     workers = workers or min(len(jobs), os.cpu_count() or 1)
     start = time.perf_counter()
     rows = []
@@ -540,6 +543,7 @@ def run_convection_eval(folder: str | None = None, tol: float | None = None, wor
                "beats_lf": sum(r["beats_lf"] for r in rows), "beats_all": sum(r["beats_all"] for r in rows),
                "failed": sum(r["failed"] is not None for r in rows),
                "refined": sum(r["lf_n"] > 64 for r in rows), "lf_n": lf_n or 64, "agent": agent,
+               "closure": closure or "cap",
                "max_seconds_per_frame": max((r["seconds_per_frame"] for r in rows if r["seconds_per_frame"] is not None),
                                             default=None), "curve": curve}
     return {"tol": tol, "cases": rows, "summary": summary}

@@ -761,9 +761,11 @@ def cmd_eval_da_convection(args) -> int:
     print(f"{'题目':<36}{'判定':<18}{'EnKF速度':>9}{'LF速度':>8}{'POD速度':>8}{'浮力':>7}{'插值浮力':>9}{'速度估计':>9}{'每帧秒':>7}")
 
     def show(r):
-        print(f"{r['name']:<36}{STATE_NAMES[r['state']]:<18}{r['velocity_judged']:>9.3f}{r['lf_velocity']:>8.3f}"
-              f"{r['gappy_pod_velocity']:>8.3f}{r['b_judged']:>7.3f}{r['interp_b']:>9.3f}{_fmt(r['predicted'], '.3f'):>9}"
-              f"{r['seconds_per_frame']:>7.2f}" + ("  ← 假可信" if r["false_verified"] else ""))
+        print(f"{r['name']:<36}{STATE_NAMES[r['state']]:<18}{_fmt(r['velocity_judged'], '.3f'):>9}"
+              f"{_fmt(r['lf_velocity'], '.3f'):>8}{_fmt(r['gappy_pod_velocity'], '.3f'):>8}{_fmt(r['b_judged'], '.3f'):>7}"
+              f"{_fmt(r['interp_b'], '.3f'):>9}{_fmt(r['predicted'], '.3f'):>9}{_fmt(r['seconds_per_frame'], '.2f'):>7}"
+              + ("  ← 假可信" if r["false_verified"] else "") + (f"  ← 没算完：{r['failed']}" if r["failed"] else ""),
+              flush=True)
 
     try:
         report = run_convection_eval(args.data, progress=show, trajectories=args.trajectories,
@@ -773,14 +775,15 @@ def cmd_eval_da_convection(args) -> int:
         return 1
     s = report["summary"]
     print("校准曲线（每个 Ra：判定帧速度误差中位数，和各判定所占比例）")
-    print(f"{'Ra':>8}{'题数':>5}{'EnKF':>8}{'LF':>8}{'POD':>8}{'可信':>7}{'拒答(非可信)':>13}{'不可信':>8}{'假可信':>7}")
+    print(f"{'Ra':>8}{'题数':>5}{'EnKF':>8}{'LF':>8}{'POD':>8}{'可信':>7}{'拒答(非可信)':>13}{'不可信':>8}{'假可信':>7}{'没算完':>7}")
     for c in s["curve"]:
         print(f"{c['Ra']:>8.0e}{c['cases']:>5}{_fmt(c['velocity'], '.3f'):>8}{_fmt(c['lf'], '.3f'):>8}"
               f"{_fmt(c['gappy_pod'], '.3f'):>8}{c['verified']:>7.0%}{c['refused']:>13.0%}{c['unverified']:>8.0%}"
-              f"{c['false_verified']:>7}")
+              f"{c['false_verified']:>7}{c['failed']:>7}")
     print(f"EnKF 速度赢 LF：{s['beats_lf']}/{s['cases']}；三个基线全赢：{s['beats_all']}/{s['cases']}；"
           f"假可信：{s['false_verified']}/{s['verified']}；欠观测题被拒：{s['under_flagged']}/{s['under']}；"
-          f"最慢每帧 {s['max_seconds_per_frame']:.2f} 秒；总耗时 {s['wall_seconds']:.0f} 秒")
+          f"最慢每帧 {_fmt(s['max_seconds_per_frame'], '.2f')} 秒；总耗时 {s['wall_seconds']:.0f} 秒"
+          + (f"；{s['failed']} 道没算完（低保真发散或超时，按拒答计）" if s["failed"] else ""))
     if args.json:
         Path(args.json).write_text(json.dumps({"convection": report}, ensure_ascii=False, indent=2, default=float),
                                    encoding="utf-8")

@@ -51,6 +51,7 @@ DEFAULTS = {
     "coverage": 0.3,  # every grid point within this distance of a sensor, for VERIFIED
     "pod_modes": 24,
     "seed": 0,
+    "time_budget": None,  # seconds for one assimilation (filter + refits); None = no limit (v3.2.1)
     "ra_cap": 3e6,  # the highest Ra the 64 x 33 LF model runs at (scaled by ((ny - 1) / 32)^3 for other grids)
 }
 TOL = 0.5  # relative L2 of the velocity over the judged frames (v3.2.0 default, set from measurements)
@@ -76,6 +77,11 @@ class ConvectionResult:
 
 
 # --- set-up ---------------------------------------------------------------------------------------------
+
+
+class AssimilationFailed(ValueError):
+    """The LF model blew up (most of the ensemble at once) or the run passed its time budget. A ValueError, so
+    callers that report bad input report this too; the exam records the case as UNVERIFIED (v3.2.1)."""
 
 
 def lf_channel(problem, options: dict | None = None) -> Channel:
@@ -299,7 +305,10 @@ def _filter(view, obs: ObservationSet, ch: Channel, opts: dict, seed: int, sigma
     c = float(opts["localization"])
     out = {"b": [], "u": [], "v": [], "spread_u": [], "spread_b": [], "consistency": [], "members_end": None}
     times = _frames(obs)
+    deadline = opts.get("_deadline")
     for t in times:
+        if deadline is not None and time.perf_counter() > deadline:
+            raise TimeoutError(f"the assimilation ran past its time budget ({opts['time_budget']:g} s)")
         ens.advance(float(t))
         keep = np.abs(obs.times - t) <= 1e-12
         coords = obs.coords[keep]
@@ -391,6 +400,8 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
         raise ValueError(f"method must be one of {METHODS}")
     start = time.perf_counter()
     opts = {**DEFAULTS, **(options or {})}
+    if opts.get("time_budget"):
+        opts["_deadline"] = start + float(opts["time_budget"])
     view = _check(problem, obs)
     ch = lf_channel(view, opts)
     sigma = obs.sigma()
@@ -400,23 +411,28 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
     Ra = coefficients(view)["Ra"]
     info = {"nx": ch.nx, "ny": ch.ny, "frames": int(times.size), "Ra": Ra, "Ra_lf": ch.Ra, "Pr": ch.Pr}
     u = v = None
-    if method == "lf":
-        r = _lf_run(view, ch, times, int(opts["seed"]))
-        b, u, v = r["b"], r["u"], r["v"]
-    elif method == "interp":
-        b = _interp(obs, ch, times, (ch.bottom, ch.top))
-    elif method == "gappy_pod":
-        r = _gappy_pod(obs, ch, times, opts, sigma)
-        b, u, v = r["b"], r["u"], r["v"]
-    else:
-        r = _filter(view, obs, ch, opts, int(opts["seed"]), sigma, keep_members=True)
-        b, u, v = r["b"], r["u"], r["v"]
-        info.update(spread_u=r["spread_u"], spread_b=r["spread_b"], consistency=r["consistency"])
-        members = r["members_end"]
-        if verify:
-            info.update(_verdict_evidence(view, obs, ch, opts, r, sigma))
-            if members is not None and info.get("recommend") is None:
-                info["recommend"] = _disagreement(ch, members, obs)
+    try:
+        if method == "lf":
+            r = _lf_run(view, ch, times, int(opts["seed"]))
+            b, u, v = r["b"], r["u"], r["v"]
+        elif method == "interp":
+            b = _interp(obs, ch, times, (ch.bottom, ch.top))
+        elif method == "gappy_pod":
+            r = _gappy_pod(obs, ch, times, opts, sigma)
+            b, u, v = r["b"], r["u"], r["v"]
+        else:
+            r = _filter(view, obs, ch, opts, int(opts["seed"]), sigma, keep_members=True)
+            b, u, v = r["b"], r["u"], r["v"]
+            info.update(spread_u=r["spread_u"], spread_b=r["spread_b"], consistency=r["consistency"])
+            members = r["members_end"]
+            if verify:
+                info.update(_verdict_evidence(view, obs, ch, opts, r, sigma))
+                if members is not None and info.get("recommend") is None:
+                    info["recommend"] = _disagreement(ch, members, obs)
+    except FloatingPointError as exc:
+        raise AssimilationFailed(f"低保真模型在 {ch.nx}×{ch.ny}、Ra {ch.Ra:.0e} 上发散了（{method}）：{exc}") from exc
+    except TimeoutError as exc:
+        raise AssimilationFailed(f"超出时间预算（{method}）：{exc}") from exc
     result = ConvectionResult(method, ch.x, ch.y, times, b, u, v, 0.0, None, info)
     H = operator(ch.x, ch.y, ch.Lx, obs.coords)
     index = np.searchsorted(times, obs.times - 1e-9)
@@ -560,5 +576,5 @@ def score(result: ConvectionResult, truth: dict, judged_share: float = DEFAULTS[
     return out
 
 
-__all__ = ["METHODS", "DEFAULTS", "TOL", "ConvectionResult", "assimilate_convection", "convection_verdict", "lf_channel",
+__all__ = ["METHODS", "DEFAULTS", "TOL", "AssimilationFailed", "ConvectionResult", "assimilate_convection", "convection_verdict", "lf_channel",
            "operator", "to_grid", "coverage_gap", "score", "wall_nodes", "coefficients"]

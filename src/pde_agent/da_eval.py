@@ -23,7 +23,7 @@ import numpy as np
 from .active_sensing import DEFAULT_STRATEGY, random_positions, recommend
 from .assimilate import assimilate
 from .da_exam import heat_case
-from .identifiability import TOL, VERIFIED, assess, posterior
+from .identifiability import TOL, UNVERIFIED, VERIFIED, assess, posterior
 from .observation import ObservationSet, sample
 
 SUFFICIENT = (("uniform", 6), ("random", 8), ("occluded", 6))
@@ -383,37 +383,53 @@ CONVECTION_HIGH = (  # above Ra 1e6 the 64 x 33 LF runs at a capped Ra: a stress
 )
 CONVECTION_RA = (1e6, 1e7)  # the synthetic exam's Rayleigh numbers (1e8 works too: its file takes ~3 minutes)
 CONVECTION_WINDOW = (20.0, 30.0)  # time units: 40 readings at The Well's 0.25
+CONVECTION_BUDGET = 1800.0  # seconds per case for the filter and its refits; past it the case counts as refused
 
 
 def convection_row(spec: tuple, path: str | None = None, tol: float | None = None,
-                   window: tuple[float, float] = CONVECTION_WINDOW) -> dict:
+                   window: tuple[float, float] = CONVECTION_WINDOW, budget: float | None = CONVECTION_BUDGET) -> dict:
     """One case: the filter with its verdict, the baselines, then (only then) the hidden truth."""
     from .convection_da import TOL as CTOL
-    from .convection_da import assimilate_convection
+    from .convection_da import AssimilationFailed, assimilate_convection
     from .da_exam import convection_case
 
     group, kind, sensors, trajectory = spec
     tol = CTOL if tol is None else float(tol)
     case = convection_case(path, trajectory, window[0], window[1], sensors, kind)
-    result = assimilate_convection(case.problem, case.obs, "mf_enkf", verify=True, tol=tol)
-    v = result.info["verdict"]
-    baselines = {m: assimilate_convection(case.problem, case.obs, m) for m in ("lf", "interp", "gappy_pod")}
-    s = case.score(result)  # the truth, only now
+    started = time.perf_counter()
     row = {"name": case.name, "group": group, "Ra": case.Ra, "layout": kind, "trajectory": trajectory,
-           "sensors": int(len(case.obs.sensors())), "state": v["state"], "action": v["action"],
-           "predicted": v["predicted"], "held_out_b": v["held_out_b"], "consistency": v["consistency"],
-           "coverage": v["coverage"], "velocity": s["velocity"], "velocity_judged": s["velocity_judged"],
-           "b": s["b"], "b_judged": s["b_judged"], "runtime": result.runtime,
-           "seconds_per_frame": result.info["seconds_per_frame"]}
-    for name, other in baselines.items():
-        sb = case.score(other)
+           "sensors": int(len(case.obs.sensors())), "failed": None}
+    try:
+        result = assimilate_convection(case.problem, case.obs, "mf_enkf", {"time_budget": budget}, verify=True,
+                                       tol=tol)
+    except AssimilationFailed as exc:  # v3.2.1: the LF blew up or the time ran out: no answer, so refused
+        result = None
+        row.update(failed=str(exc), state=UNVERIFIED, action="model_mismatch", predicted=None, held_out_b=None,
+                   consistency=None, coverage=None, velocity=None, velocity_judged=None, b=None, b_judged=None,
+                   runtime=time.perf_counter() - started, seconds_per_frame=None)
+    if result is not None:
+        v = result.info["verdict"]
+        s = case.score(result)  # the truth, only after the verdict
+        row.update(state=v["state"], action=v["action"], predicted=v["predicted"], held_out_b=v["held_out_b"],
+                   consistency=v["consistency"], coverage=v["coverage"], velocity=s["velocity"],
+                   velocity_judged=s["velocity_judged"], b=s["b"], b_judged=s["b_judged"], runtime=result.runtime,
+                   seconds_per_frame=result.info["seconds_per_frame"])
+    for name in ("lf", "interp", "gappy_pod"):
+        try:
+            sb = case.score(assimilate_convection(case.problem, case.obs, name))
+        except AssimilationFailed:
+            sb = {"b_judged": None, "velocity_judged": None}
         row[f"{name}_b"] = sb["b_judged"]
-        if "velocity_judged" in sb:
-            row[f"{name}_velocity"] = sb["velocity_judged"]
-    row["false_verified"] = v["state"] == VERIFIED and s["velocity_judged"] > tol
-    row["beats_lf"] = row["velocity_judged"] < row["lf_velocity"]
-    row["beats_all"] = row["beats_lf"] and row["velocity_judged"] < row["gappy_pod_velocity"] \
-        and row["b_judged"] < row["interp_b"]
+        if name != "interp":
+            row[f"{name}_velocity"] = sb.get("velocity_judged")
+
+    def less(a, b):
+        return a is not None and (b is None or a < b)
+
+    row["false_verified"] = row["state"] == VERIFIED and row["velocity_judged"] > tol
+    row["beats_lf"] = less(row["velocity_judged"], row["lf_velocity"])
+    row["beats_all"] = row["beats_lf"] and less(row["velocity_judged"], row["gappy_pod_velocity"]) \
+        and less(row["b_judged"], row["interp_b"])
     return row
 
 
@@ -474,11 +490,16 @@ def run_convection_eval(folder: str | None = None, tol: float | None = None, wor
             if progress:
                 progress(rows[-1])
     else:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            for row in pool.map(_convection_job, jobs):
-                rows.append(row)
+        from concurrent.futures import as_completed
+
+        with ProcessPoolExecutor(max_workers=workers) as pool:  # shown as they finish, kept in job order
+            futures = {pool.submit(_convection_job, job): k for k, job in enumerate(jobs)}
+            done = {}
+            for fut in as_completed(futures):
+                done[futures[fut]] = fut.result()
                 if progress:
-                    progress(row)
+                    progress(done[futures[fut]])
+            rows = [done[k] for k in range(len(jobs))]
 
     def med(part, key):
         vals = [r[key] for r in part if r.get(key) is not None]
@@ -493,7 +514,8 @@ def run_convection_eval(folder: str | None = None, tol: float | None = None, wor
                       "verified": sum(r["state"] == VERIFIED for r in part) / n,
                       "refused": sum(r["state"] != VERIFIED for r in part) / n,
                       "unverified": sum(r["state"] == "unverified" for r in part) / n,
-                      "false_verified": sum(r["false_verified"] for r in part)})
+                      "false_verified": sum(r["false_verified"] for r in part),
+                      "failed": sum(r["failed"] is not None for r in part)})
     under = [r for r in rows if r["group"] == "under"]
     summary = {"cases": len(rows), "tol": tol, "wall_seconds": time.perf_counter() - start,
                "synthetic": not folder,
@@ -501,5 +523,7 @@ def run_convection_eval(folder: str | None = None, tol: float | None = None, wor
                "false_verified": sum(r["false_verified"] for r in rows),
                "under_flagged": sum(r["state"] != VERIFIED for r in under), "under": len(under),
                "beats_lf": sum(r["beats_lf"] for r in rows), "beats_all": sum(r["beats_all"] for r in rows),
-               "max_seconds_per_frame": max(r["seconds_per_frame"] for r in rows), "curve": curve}
+               "failed": sum(r["failed"] is not None for r in rows),
+               "max_seconds_per_frame": max((r["seconds_per_frame"] for r in rows if r["seconds_per_frame"] is not None),
+                                            default=None), "curve": curve}
     return {"tol": tol, "cases": rows, "summary": summary}

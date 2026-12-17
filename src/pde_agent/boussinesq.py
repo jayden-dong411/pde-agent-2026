@@ -276,10 +276,15 @@ class Channel:
         w_new = (wp + w0[..., None] * wa + w1[..., None] * wb) * mask
         return State(b_new, w_new, s.t + dt, (NB, NW, dt))
 
-    def run(self, state: State, times, cfl: float = 0.35, dt_max: float = 0.02, check: int = 8) -> list[State]:
+    def run(self, state: State, times, cfl: float = 0.35, dt_max: float = 0.02, check: int = 8,
+            min_ratio: float = 2.0**-8) -> list[State]:
         """Advance to every one of ``times`` (ascending, >= state.t). The step is re-set from the CFL number
         every ``check`` steps, from a ladder of values (dt_max / 2^(m/4)) so that the tridiagonal factors are
-        reused; the last step of an interval lands on its time."""
+        reused; the last step of an interval lands on its time.
+
+        A run whose CFL step falls below ``min_ratio * dt_max`` is blowing up (its velocity grows without bound
+        while still finite) and raises FloatingPointError at once (v3.2.1): before, the step shrank towards zero
+        and a batched ensemble with one such member never finished."""
         out, s = [], state
         count = 0
         dt = None
@@ -287,6 +292,8 @@ class Channel:
             while target - s.t > 1e-12:
                 if dt is None or count % check == 0:
                     limit = min(dt_max, self.cfl_dt(s, cfl))
+                    if not limit >= min_ratio * dt_max:  # also catches NaN
+                        raise FloatingPointError("the Boussinesq run is blowing up (its time step collapsed)")
                     m = max(0, math.ceil(4 * math.log2(dt_max / limit) - 1e-9))
                     dt = dt_max / 2 ** (m / 4)
                 step = min(dt, target - s.t)

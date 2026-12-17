@@ -760,6 +760,8 @@ def cmd_eval_da_convection(args) -> int:
     lf_n = args.lf_n or 64
     mode = (f"agent 从 {lf_n}×{lf_n // 2 + 1} 起步，覆盖够但不可信时加密到 128×65" if args.agent
             else f"低保真 {lf_n}×{lf_n // 2 + 1}")
+    if args.closure == "smagorinsky":
+        mode += "；超过网格 Ra 上限时按真实 Ra 跑并加 Smagorinsky 涡粘"
     print(f"Rayleigh–Bénard 同化评测：只测浮力，反推速度；数据 = {where}；{mode}；各题并行跑")
     print(f"{'题目':<36}{'判定':<18}{'EnKF速度':>9}{'LF速度':>8}{'POD速度':>8}{'浮力':>7}{'插值浮力':>9}{'速度估计':>9}{'每帧秒':>7}")
 
@@ -773,7 +775,7 @@ def cmd_eval_da_convection(args) -> int:
 
     try:
         report = run_convection_eval(args.data, progress=show, trajectories=args.trajectories, lf_n=args.lf_n,
-                                     agent=bool(args.agent), **({"ras": tuple(args.ra)} if args.ra else {}))
+                                     agent=bool(args.agent), closure=args.closure, **({"ras": tuple(args.ra)} if args.ra else {}))
     except (ImportError, OSError, ValueError) as exc:
         print(f"评测跑不了：{exc}（读 HDF5 需要 pip install -e \".[well]\"）", file=sys.stderr)
         return 1
@@ -1172,6 +1174,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--data", help="--convection：The Well rayleigh_benard 数据目录（不给就用合成文件）")
     p.add_argument("--trajectories", type=_positive_int, default=5, help="--convection --data：每个文件用几条轨迹（默认 5）")
     p.add_argument("--lf-n", type=_positive_int, help="--convection：低保真网格 n×(n/2+1)（默认 64；128 更准但慢约 5 倍）")
+    p.add_argument("--closure", choices=("cap", "smagorinsky"),
+                   help="--convection：Ra 超过网格上限时的低保真（默认 cap = 降 Ra；smagorinsky = 真实 Ra 加涡粘，v3.4.0）")
     p.add_argument("--ra", type=float, nargs="+", help="--convection 不给 --data 时：合成数据的 Ra（默认 1e6 1e7；1e8 要先算约 3 分钟）")
     p.add_argument("--reps", type=_positive_int, default=100, help="--inversion 每个真值重复多少次噪声（默认 100）")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")

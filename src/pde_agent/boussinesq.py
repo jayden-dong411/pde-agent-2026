@@ -71,7 +71,8 @@ class Channel:
     """The grid, the operators and the time stepper."""
 
     def __init__(self, nx: int, ny: int, Ra: float = DEFAULT["Ra"], Pr: float = DEFAULT["Pr"], Lx: float = 4.0,
-                 Ly: float = 1.0, bottom: float | None = None, top: float = 0.0, cluster: float = 0.6):
+                 Ly: float = 1.0, bottom: float | None = None, top: float = 0.0, cluster: float = 0.6,
+                 smagorinsky: float = 0.0, prandtl_t: float = 1.0):
         if nx < 8 or nx % 2 or ny < 8:
             raise ValueError("need an even nx >= 8 and ny >= 8")
         self.nx, self.ny, self.Lx, self.Ly = int(nx), int(ny), float(Lx), float(Ly)
@@ -90,6 +91,17 @@ class Channel:
         self.d1 = np.stack([-hp / (hm * (hm + hp)), (hp - hm) / (hm * hp), hm / (hp * (hm + hp))])
         self.h_wall = (h[0], h[-1])
         self._factors: dict = {}
+        # v3.4.0: Smagorinsky eddy viscosity nu_t = (C delta)^2 |S| (eddy diffusivity nu_t / prandtl_t), explicit,
+        # for a coarse grid at a Ra whose boundary layers and plumes it cannot hold. 0 = off (a plain DNS model).
+        self.cs, self.prandtl_t = float(smagorinsky), float(prandtl_t)
+        if self.cs < 0 or self.prandtl_t <= 0:
+            raise ValueError("smagorinsky must be >= 0 and prandtl_t > 0")
+        self.h = h
+        self.vol = np.zeros(ny)
+        self.vol[1:-1] = 0.5 * (hm + hp)
+        rows = self.vol.copy()
+        rows[0], rows[-1] = h[0], h[-1]
+        self.delta = np.sqrt(self.Lx / self.nx * rows)  # filter width of every row: sqrt(dx dy)
 
     @classmethod
     def for_problem(cls, nx: int, ny: int, problem_or_dict) -> Channel:
@@ -202,12 +214,34 @@ class Channel:
         return State(self.spectral(np.asarray(b, dtype=float)) * self.dealias[:, None],
                      self.spectral(np.asarray(w, dtype=float)) * self.dealias[:, None], t)
 
+    def eddy_viscosity(self, P: np.ndarray, u: np.ndarray | None = None, v: np.ndarray | None = None) -> np.ndarray:
+        """nu_t = (C delta)^2 |S| in physical space, |S| = sqrt(2 S_ij S_ij) from the stream function."""
+        if u is None:
+            u, v = self.dy_wall(self.physical(P)), -self.dx(P)
+        ux = self.dx(self.spectral(u))
+        S = np.sqrt(4 * ux**2 + (self.dy_wall(u) + self.dx(self.spectral(v))) ** 2)  # v_y = -u_x
+        return (self.cs * self.delta) ** 2 * S
+
+    def _eddy(self, nut: np.ndarray, f: np.ndarray, F: np.ndarray) -> np.ndarray:
+        """div(nut grad f): spectral in x, conservative fluxes between the y nodes (zero rows at the plates)."""
+        tx = self.dx(self.spectral(nut * self.dx(F)))
+        flux = 0.5 * (nut[..., 1:] + nut[..., :-1]) * (f[..., 1:] - f[..., :-1]) / self.h
+        ty = np.zeros_like(f)
+        ty[..., 1:-1] = (flux[..., 1:] - flux[..., :-1]) / self.vol[1:-1]
+        return tx + ty
+
     def _advection(self, B, W, P):
         u = self.dy_wall(self.physical(P))
         v = -self.dx(P)
         b, w = self.physical(B), self.physical(W)
         nb = -(u * self.dx(B) + v * self.dy(b))
         nw = -(u * self.dx(W) + v * self.dy(w)) + self.dx(B)
+        self.nut_max = 0.0
+        if self.cs > 0:
+            nut = self.eddy_viscosity(P, u, v)
+            self.nut_max = float(np.max(nut))
+            nb = nb + self._eddy(nut / self.prandtl_t, b, B)
+            nw = nw + self._eddy(nut, w, W)
         mask = self.dealias[:, None]
         NB, NW = self.spectral(nb) * mask, self.spectral(nw) * mask
         NB[..., 0] = NB[..., -1] = 0
@@ -219,7 +253,10 @@ class Channel:
         _, _, umax, vmax = self._advection(state.b, state.w, P)
         dx = self.Lx / self.nx
         dy = float(np.min(np.diff(self.y)))
-        return cfl / (umax / dx + vmax / dy)
+        dt = cfl / (umax / dx + vmax / dy)
+        if self.cs > 0 and self.nut_max > 0:  # the explicit eddy terms: diffusion number <= 0.2
+            dt = min(dt, 0.2 * min(dx, dy) ** 2 / (self.nut_max * max(1.0, 1.0 / self.prandtl_t)))
+        return dt
 
     def _wall_basis(self, dt: float):
         """Influence solutions for the implicit Thom condition: the vorticity with wall values (1, 0) and (0, 1)

@@ -374,20 +374,22 @@ def layout_box(kind: str, m: int, seed: int = 0, Lx: float = 4.0, Ly: float = 1.
     return np.c_[np.mod(grid[:, 0], 1.0) * Lx, margin + grid[:, 1] * (Ly - 2 * margin)]
 
 
-def synthetic_convection_file(Ra: float = 1e6, folder: str | None = None) -> str:
+def synthetic_convection_file(Ra: float = 1e6, folder: str | None = None, fine: bool | None = None) -> str:
     """A cached file in The Well's layout from the own solver: 128 x 65 up to Ra 1e7 (about half a minute the
     first time), 256 x 129 above (128 x 65 blows up at Ra 1e8; about three minutes). 40 time units. Stands in
-    for The Well where its files cannot be downloaded (the cloud CI)."""
+    for The Well where its files cannot be downloaded (the cloud CI). ``fine=True`` forces 256 x 129: the truth
+    for a 128 x 65 LF must be finer than the LF itself (v3.3.0)."""
     import os
     from pathlib import Path
 
     from .the_well import write_synthetic
 
     base = Path(folder or os.environ.get("PDE_AGENT_CACHE") or Path.home() / ".pde_agent" / "cache")
-    path = base / f"rayleigh_benard_synthetic_Rayleigh_{Ra:g}_Prandtl_1.hdf5"
+    fine = Ra > 1.01e7 if fine is None else bool(fine)
+    tag = "fine_" if fine and Ra <= 1.01e7 else ""
+    path = base / f"rayleigh_benard_synthetic_{tag}Rayleigh_{Ra:g}_Prandtl_1.hdf5"
     if not path.exists():
         tmp = path.with_suffix(".part")
-        fine = Ra > 1.01e7
         write_synthetic(tmp, Ra=Ra, frames=161, nx=256 if fine else 128, ny=129 if fine else 65)
         tmp.replace(path)
     return str(path)

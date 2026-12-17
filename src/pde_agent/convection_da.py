@@ -400,6 +400,8 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
         raise ValueError(f"method must be one of {METHODS}")
     start = time.perf_counter()
     opts = {**DEFAULTS, **(options or {})}
+    if opts.get("lf_n"):  # the 1-D spelling of the LF grid (problem.json "lf": {"n": 128}): n x (n/2 + 1)
+        opts.update(nx=int(opts["lf_n"]), ny=int(opts["lf_n"]) // 2 + 1)
     if opts.get("time_budget"):
         opts["_deadline"] = start + float(opts["time_budget"])
     view = _check(problem, obs)

@@ -1,6 +1,6 @@
 # pde-agent：会学习进化的偏微分方程求解与稀疏同化 agent
 
-![pde-agent 全版本演进路线图（v0.1.0 → v3.2.0+）](docs/roadmap.png)
+![pde-agent 全版本演进路线图（v0.1.0 → v3.3.0+）](docs/roadmap.png)
 
 从最基础的偏微分方程与常微分方程开始，agent 自己选方法、自己验证结果（盲测零假成功）、记住每次的经验；遇到不会的方程时请大模型（Claude 或 DeepSeek）写新的求解器，新求解器考试通过才收进技能库。
 
@@ -55,7 +55,7 @@
 | 1D 稀疏读数参数反演 | v2.9 | 积分掉初值修正，按剖面似然与 Fisher 信息反演热扩散系数 `α`（含夹心修正） | 100 次噪声重复下 95% 区间覆盖率 90%–98%；近稳态采样自动报告“α 不可辨识” |
 | 1D 黏性 Burgers 非线性同化 | v2.9 – v3.0 | Gauss–Newton MF-VarDA + 基于数组初值的滚动短窗同化 | 模型存在黏性误差时，滚动窗口全时段误差显著低于单窗同化 |
 | 2D 周期 Kolmogorov 湍流（Re = 1000） | v3.1.0 – v3.1.1 | 自写 numpy FFT 伪谱求解器（128² 隐藏真值、64² 伴随同化模型、32² 偏 Re LF）+ 强约束 4D-Var 滚动窗 + 2D 留出重拟合与覆盖判定 | 7/7 题全赢纯 LF、插值与 LF-Gappy POD；**0 假可信**；4/4 欠观测题被拦；最慢 4.84 秒/帧（v3.1.1 实测） |
-| Rayleigh–Bénard 对流（The Well 格式，只测浮力） | v3.2.0 – v3.4.0 | 自写 Boussinesq 求解器（x Fourier、y 加密差分）做 64×33 LF 集合（v3.3.0：agent 在传感器覆盖全域但不可信时加密到 128×65；v3.4.0：可选 Smagorinsky 涡粘，让低保真按真实 Ra 运行），集合卡尔曼滤波从浮力读数反推速度；留出折 + 集合离散 + 新息一致性的三态判定；The Well HDF5 读取（自动识别 Chebyshev y） | **The Well 真数据**（24 题）：速度误差 21/24 赢纯 LF（中位 Ra 1e6 0.48 vs 1.36、Ra 1e8 0.99 vs 1.23）；**0 假可信**，全部判拒答或候选；欠观测 4/4 被拒。合成数据：10/10 赢纯 LF；v3.3.0 agent 按需加密到 128×65 后，真数据 Ra 1e6 第一次判出 2 道可信（真实误差 0.036、0.064），0 假可信 |
+| Rayleigh–Bénard 对流（The Well 公开 DNS，只测浮力） | v3.2.0 – v3.4.0 | 自写 2D Boussinesq 求解器（x Fourier、y 非均匀差分）跑 64×33 LF-EnKF 跨变量反推速度；v3.3.0 起 agent 在全域覆盖但不可信时按轮加密至 128×65（有空洞直接请求补测，高 Ra 智能止步）；v3.4.0 可选 Smagorinsky 涡粘让 LF 按真实 Ra 运行；The Well HDF5 读取器自动识别 Chebyshev y 节点 | **The Well 24 题真数据**：速度误差 **21/24 赢纯 LF**（中位 Ra 1e6 0.48 vs 1.23–1.36、Ra 1e8 0.99 vs 1.23），**0 假可信**、欠观测 **4/4 被拒**；v3.3.0 agent 按需加密到 128×65 后在真数据 Ra 1e6 **首次判出 2 道可信**（真实速度误差 0.036 / 0.064）；合成 Ra 1e6 误差 0.282 → **0.058（可信）** |
 
 快速体验（详见下文“在 Python 里用”与网页版“稀疏同化”标签）：
 
@@ -79,6 +79,7 @@ pde-agent eval --da --agent --gate && pde-agent eval --da --kolmogorov --gate &&
 | 无黏 Burgers（1D，周期或 Dirichlet） | `u_t + (u²/2)_x = f` | 有限体积激波捕捉：`burgers_inviscid.rusanov`（1）、`burgers_inviscid.muscl`（2，minmod 限制器）、`burgers_inviscid.weno5`（3）；时间步按每一步的当前波速定（v2.3.0）；激波题先在 n = 32、64 上试算，按实测误差挑最省的格式（v2.4.0） |
 | 波动方程（1D，Dirichlet） | `u_tt = c² u_xx + f` | `wave.leapfrog`（2） |
 | 2D 周期 Kolmogorov 流（涡量形式，v3.1.0） | `ω_t + u·∇ω = νΔω − drag·ω − k_f cos(k_f y)` | 纯 numpy FFT 伪谱求解（积分因子 RK4 + 2/3 去混叠；同化模型用 IF-SSP-RK3 与精确离散伴随），用于 2D 稀疏同化 |
+| 2D Rayleigh–Bénard 对流（Boussinesq，v3.2.0 – v3.4.0） | 涡量–流函数–浮力耦合方程（x 周期、y 无滑移壁） | 纯 numpy 伪谱–差分混合求解（x 方向 Fourier 2/3 去混叠、y 方向两壁加密二阶差分、CN + 变步长 AB2，支持成批集合推进；v3.4.0 可选 Smagorinsky 涡粘），用于只测浮力反推速度的 LF-EnKF 同化 |
 | 常微分方程组（初值问题） | `y' = f(t, y)` | 显式：`ode.euler`（1）、`ode.heun`（2）、`ode.rk4`（4）、`ode.verlet`（2，辛方法）、`ode.rk45`（自适应）；隐式：`ode.backward_euler`（1）、`ode.trapezoid`（2）、`ode.bdf2`（2）、`ode.radau`、`ode.bdf`（自适应） |
 
 另外 Poisson（1D、2D）、热方程、对流、波动方程各有一个 **PINN**（物理信息神经网络，v1.7.0）：`poisson.pinn`、`heat.pinn`、`advection.pinn`、`wave.pinn`，纯 numpy 实现，见下面“PINN”。
@@ -183,6 +184,7 @@ pde-agent curriculum --pde --exam --regret
 pip install -e ".[dev]"            # 只用内置方法
 pip install -e ".[dev,llm]"        # 加上 Claude（需要 ANTHROPIC_API_KEY）
 pip install -e ".[dev,deepseek]"   # 加上 DeepSeek（需要 DEEPSEEK_API_KEY）
+pip install -e ".[well]"           # 可选：读取 The Well HDF5 真数据（h5py）
 
 pde-agent app                      # 打开网页版（含求解、自我探索与“稀疏同化”标签）
 pde-agent curriculum --rounds 2    # 从基础方程开始练习
@@ -198,7 +200,7 @@ pde-agent curriculum --pde         # 偏微分方程第 2–4 阶段：抛物型
 pde-agent curriculum --pde --exam --regret   # 第 2–4 阶段期末考，并算后悔度
 pde-agent solve examples/stiff_ode.json   # 刚性的 Van der Pol 振子
 
-# 稀疏数据同化与参数反演（v2.7 – v3.2.0，纯 numpy/scipy）
+# 稀疏数据同化与参数反演（v2.7 – v3.3.0，纯 numpy/scipy）
 pde-agent assimilate --demo d --layout eccentric --seed 1 --agent --add 1   # 1D 诚实同化 agent：加密 LF → 建议补测 → 补测翻绿
 pde-agent invert --demo inv                                                 # 稀疏读数反演热扩散系数 α 与 95% 区间
 pde-agent assimilate --demo b --equation burgers --model-error 0.3 --compare # Burgers 单窗 vs 4 段滚动窗口
@@ -223,7 +225,7 @@ pde-agent app        # 打开 http://127.0.0.1:8765/
 
 在浏览器里选一道课程题或自己填写题目，点“求解”就能看到解的图像、误差和 agent 试过的方法；也可以切到“用文字描述”，让大模型理解题目后再解（需要先设置好大模型，见“接入大模型”）。页面中间的“数学问答”可以问各种数学问题（用设置好的大模型回答，对话保存在浏览器里）；说“数值求解……”并给出方程和条件，大模型会把题目交给求解器，结果显示在上面的“求解”面板，之后还可以接着说“把精度提高到 1e-5 再解一次”（v1.5.0）。右边会先画出题目给的函数（精确解、初值或源项），改题目时跟着变。切到“常微分方程（组）”可以解 ODE：每行写一个方程（如 `y1' = y2`），填初值、终止时间、系数和可选的精确解；结果画出各分量的 y(t) 曲线（曲线用 scipy LSODA 画，圆点是 agent 的答案），下面列出终点的数值。课程里的 ODE 题也能直接选。“用一句话描述”也能写 ODE，例如“单摆 θ'' + sin θ = 0，θ(0) = 1，求 t = 10 时的角度”，大模型会把它化成一阶方程组。“方程类型”可以直接输入新名字，新方程要在“方程”一栏写出来（例如 `u_t = D*u_xx - r*u + f`），勾选“让大模型学一个新方法”后就能在网页上学。页面下方是自我探索（v2.5.0：选做几道题、要不要让大模型学新方法和出新题，点“开始探索”，表格是方法笔记）、经验记忆和已知方法。网页只在本机能打开，按 Ctrl+C 退出。
 
-**“稀疏同化”标签（v3.0.0 – v3.2.0）**：顶部导航切到“稀疏同化”即可交互体验无真值多保真同化。支持内置算例（1D 热方程、1D 黏性 Burgers、2D Kolmogorov 流、Rayleigh–Bénard 对流）或直接贴入题目 JSON 与传感器 CSV 文本；1D 画出低保真先验、同化重构、±2σ 不确定度带、传感器与推荐补测点，2D 并排展示隐藏真值、LF、4D-Var 同化结果与误差四张热图，支持时间滑块切换时刻，内置算例可直接点击“模拟补测并重算”验证补点后的三态翻绿。同化接口使用独立锁（v3.1.1），运行 2D 同化时不阻塞其他页面操作。对流算例（v3.2.0）画隐藏真值、LF 自由运行和同化结果的竖直速度，以及同化和真值的浮力（宽 4 高 1 的热图），第一次要先生成合成数据，约半分钟。
+**“稀疏同化”标签（v3.0.0 – v3.3.0）**：顶部导航切到“稀疏同化”即可交互体验无真值多保真同化。支持内置算例（1D 热方程、1D 黏性 Burgers、2D Kolmogorov 流、Rayleigh–Bénard 对流）或直接贴入题目 JSON 与传感器 CSV 文本；1D 画出低保真先验、同化重构、±2σ 不确定度带、传感器与推荐补测点，2D 并排展示隐藏真值、LF、4D-Var 同化结果与误差四张热图，支持时间滑块切换时刻，内置算例可直接点击“模拟补测并重算”验证补点后的三态翻绿。同化接口使用独立锁（v3.1.1），运行 2D 同化时不阻塞其他页面操作。对流算例（v3.2.0 – v3.3.0）画隐藏真值、LF 自由运行和同化结果的竖直速度以及浮力热图（宽 4 高 1），并在结果里列出 agent 每一轮的网格（64×33 → 128×65）、判定、加密或停下原因与最终采用网格。
 
 **求解在单独的进程里跑（v2.2.0）**：点“求解”后，按钮下面会列出 agent 正在做的步骤（在哪个网格上解、误差估计多少、在验证什么）和已用时间，随时可以点“取消”。一次求解超过时间上限（默认 600 秒，`pde-agent app --timeout 秒数` 可改）会被强制停止，连同它启动的技能进程一起结束；求解期间网页的其他功能照常可用，刷新页面也能接着看进度。结果旁边写着时间花在哪里：特征分析、求解（其中没成功的方法）、验证、学习新方法。
 
@@ -304,7 +306,7 @@ v2.3.0 的结果（激波题改用积分形式残差和熵条件验证后）：
 
 **中文自然语言解析**：`src/pde_agent/parse_fixtures.py` 里有 21 句中文题目描述和它们的正确理解（Poisson、热、对流、波动，二维，非零边界，给出精确解，Burgers 和反应扩散两个新方程，5 句 ODE）。评分看的是意思不是写法：方程类型、区域、终止时间、边界类型、系数要对，源项、初值、初速度、精确解在区域内取点比较，Dirichlet 边界值只比边界上的值；新方程要起新的类型名，并且算子和源项一起在测试函数上比较（改错反应项、丢掉非线性项都查得出来）；ODE 比较右端项、初值、终止时间和精确解，未知量可以换顺序。评分器自己也有测试：把正确答案的每个数学字段逐个改错（114 处），必须全部判错。云端没有 API key，这部分的测试用的是模拟大模型；用你自己的 key 跑 `pde-agent eval --parse` 就是真实成绩。
 
-### 稀疏同化与参数反演评测门禁（v2.8.0 – v3.3.0）
+### 稀疏同化与参数反演评测门禁（v2.8.0 – v3.4.0）
 
 v2.8.0 起新增了一套带隐藏真值的同化评测集（运行期同化入口严禁访问真值），CI 与发布流程全部纳入门禁：
 
@@ -320,9 +322,9 @@ pde-agent eval --da --convection --agent [--data …]   # v3.3.0：agent 需要�
 pde-agent eval --da --convection --closure smagorinsky --ra 1e8   # v3.4.0：高 Ra 时按真实 Ra 跑并加涡粘（默认 cap = 降 Ra）
 ```
 
-v3.1.1 全量门禁实测结果：
+全量门禁实测结果（截至 v3.3.0）：
 
-| 门禁命令 | v3.1.1 实测结果 |
+| 门禁命令 | 最新实测结果 |
 | --- | --- |
 | `pde-agent eval --gate` | **26/27**，假成功 **0** |
 | `pde-agent eval --da --gate` | 假可信 **0/9**，欠观测被拒 **12/12**，推荐传感器胜随机 **13/15** |
@@ -492,6 +494,22 @@ pde-agent eval --da --kolmogorov --gate                                        #
 from pde_agent.kolmogorov_da import assimilate_kolmogorov
 r = assimilate_kolmogorov(problem, obs, "mfvar", {"Re": 666.7}, verify=True)
 r.w, r.info["verdict"]      # 每帧涡量场 w[帧, y, x]；末窗三态判定、留出估计误差、补测建议 (x, y)
+```
+
+Rayleigh–Bénard 对流（v3.2.0 – v3.3.0）：只给稀疏带噪浮力读数，LF-EnKF 跨变量反推速度场；`v3.3.0` 起 agent 覆盖全域但不可信时按轮把 LF 加密到 128×65，并交回判定最优的一轮：
+
+```bash
+pde-agent assimilate --demo rb --equation rayleigh_benard --compare   # 只测浮力，EnKF 对照纯 LF / 插值 / Gappy POD
+pde-agent assimilate --demo rb --equation rayleigh_benard --agent     # agent 按需加密 LF（64×33 → 128×65）
+pde-agent eval --da --convection --data ~/pde_data/the_well/rayleigh_benard/data --agent   # The Well 真数据
+```
+
+```python
+from pde_agent.convection_da import assimilate_convection
+r = assimilate_convection(rb_problem, obs, "mf_enkf", {"lf_n": 128}, verify=True)
+r.b, r.u, r.v, r.info["verdict"]   # 每帧浮力与速度场 (nx, ny)；末段三态判定与补测建议 (x, y)
+# 或交给 agent 自动决定是否加密 LF：
+report = PDEAgent().assimilate(rb_problem, obs, budget=3)
 ```
 
 参数反演、Burgers 和滚动窗口（v2.9.0）：

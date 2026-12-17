@@ -56,6 +56,14 @@ def _da_demo(demo: dict):
     layout = demo.get("layout", "uniform")
     if layout not in LAYOUTS:
         raise ValueError("布点只能是 uniform、random、eccentric、occluded")
+    if equation == "rayleigh_benard":
+        from .da_exam import convection_case
+
+        sensors, seed = int(demo.get("sensors", 64)), int(demo.get("seed", 0))
+        if not 8 <= sensors <= 256 or not 0 <= seed <= 9999:
+            raise ValueError("对流传感器 8 到 256 个，种子 0 到 9999")
+        # the synthetic Ra 1e6 file (own solver, The Well's layout; cached after the first time)
+        return convection_case(None, 0, 20.0, 30.0, sensors, layout, seed=seed)
     if equation == "kolmogorov":
         from .da_exam import kolmogorov_case
 
@@ -72,7 +80,7 @@ def _da_demo(demo: dict):
             raise ValueError("黏性误差在 -0.5 到 0.5 之间")
         return burgers_case(seed=seed, sensors=sensors, kind=layout, model_error=error)
     if equation != "heat":
-        raise ValueError("方程只能是 heat、burgers 或 kolmogorov")
+        raise ValueError("方程只能是 heat、burgers、kolmogorov 或 rayleigh_benard")
     return heat_case(seed=seed, sensors=sensors, kind=layout)
 
 
@@ -143,6 +151,46 @@ def da_report_json_2d(report, obs, case=None) -> dict:
         out["true_error"] = float(score["space_time"])
         out["true_last_window"] = float(score["last_window"])
         out["true_velocity"] = float(score["velocity"])
+    return out
+
+
+def da_report_json_convection(report, obs, case=None) -> dict:
+    """The 稀疏同化 tab for Rayleigh-Benard: heat maps (x wide, y tall) of the LF and assimilated vertical velocity
+    and buoyancy, and (demo) the hidden truth on the LF grid, at a few frames; the sensors; the verdict."""
+    from .convection_da import _lf_run, lf_channel
+
+    result = report.result
+    pick = np.unique(np.linspace(0, result.times.size - 1, DA2_FRAMES).round().astype(int))
+    truth = case.truth_on(result) if case is not None else None
+    lf = None
+    try:  # the free LF run for comparison (seed of the filter's own spin-up; a few seconds)
+        ch = lf_channel(report.problem, {"nx": result.x.size, "ny": result.y.size})
+        lf = _lf_run(report.problem, ch, result.times, 0)
+    except (ValueError, FloatingPointError):
+        lf = None
+    frames = []
+    for f in pick:
+        # rows = y (bottom first), columns = x: the page draws row 0 at the bottom
+        frame = {"t": float(result.times[f]), "v": _grid(result.v[f].T), "b": _grid(result.b[f].T)}
+        if lf is not None:
+            frame["lf_v"] = _grid(lf["v"][f].T)
+        if truth is not None:
+            frame["truth_v"] = _grid(truth["v"][f].T)
+            frame["truth_b"] = _grid(truth["b"][f].T)
+        frames.append(frame)
+    v = result.info["verdict"]
+    out = {"dim": 2, "kind": "rayleigh_benard", "nx": int(result.x.size), "ny": int(result.y.size),
+           "Lx": float(result.x[-1] + result.x[1] - result.x[0]), "Ly": float(result.y[-1]), "y": _list(result.y),
+           "frames": frames, "sensors": obs.sensors().tolist(), "readings": len(obs), "text": report.text(),
+           "report": report.to_dict(), "demo": case is not None, "method": result.method, "verdict": v,
+           "seconds_per_frame": result.info["seconds_per_frame"], "runtime": result.runtime,
+           "Ra": float(result.info["Ra"]),
+           "plates": [round(float(report.problem.coefficients.get("bottom", 1.0)), 4),
+                      round(float(report.problem.coefficients.get("top", 0.0)), 4)]}
+    if case is not None:
+        score = case.score(result)
+        out["true_error"] = float(score["velocity_judged"])
+        out["true_b"] = float(score["b_judged"])
     return out
 
 
@@ -572,6 +620,8 @@ class AppState:
                 raise RequestError("演示最多补测 8 次")
             try:
                 case = _da_demo(demo)
+                if added and case.problem.kind == "rayleigh_benard":
+                    raise ValueError("对流演示还不支持模拟补测：按建议加传感器个数重跑")
                 for k, x in enumerate(added):
                     if case.problem.kind == "kolmogorov":
                         from .da_eval import with_sensor_2d
@@ -614,6 +664,8 @@ class AppState:
             raise RequestError(f"同化失败：{exc}") from exc
         finally:
             self._da_lock.release()
+        if problem.kind == "rayleigh_benard":
+            return da_report_json_convection(report, obs, case)
         if problem.kind == "kolmogorov":
             return da_report_json_2d(report, obs, case)
         return da_report_json(report, obs, case)

@@ -161,7 +161,19 @@ def cmd_assimilate(args) -> int:
     if args.demo:
         from .da_exam import burgers_case, heat_case
 
-        if args.equation == "kolmogorov":
+        if args.equation == "rayleigh_benard":
+            from .da_exam import convection_case
+
+            args.sensors = 64 if args.sensors is None else args.sensors
+            if not args.data:
+                print("没给 --data：用自己的求解器生成一个 Ra 1e6 的合成文件（The Well 同样的格式，第一次约半分钟）……")
+            try:
+                case = convection_case(args.data, args.trajectory, args.start, args.end, args.sensors, args.layout,
+                                       seed=args.seed)
+            except (ImportError, OSError, ValueError) as exc:
+                print(f"读不了数据：{exc}（读 HDF5 需要 pip install -e \".[well]\"）", file=sys.stderr)
+                return 1
+        elif args.equation == "kolmogorov":
             from .da_exam import kolmogorov_case
 
             args.sensors = 144 if args.sensors is None else args.sensors
@@ -179,7 +191,8 @@ def cmd_assimilate(args) -> int:
         (folder / "problem.json").write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
         (folder / "sensors.csv").write_text(case.obs.to_csv(), encoding="utf-8")
         args.problem, args.obs = str(folder / "problem.json"), str(folder / "sensors.csv")
-        names = {"burgers": "黏性 Burgers", "kolmogorov": "2D Kolmogorov 流（Re 1000）"}
+        names = {"burgers": "黏性 Burgers", "kolmogorov": "2D Kolmogorov 流（Re 1000）",
+                 "rayleigh_benard": "Rayleigh–Bénard 对流（只测浮力）"}
         print(f"演示题（{names.get(args.equation, '热方程')}）写到了 {folder}/problem.json 和 "
               f"sensors.csv（{len(case.obs.sensors())} 个传感器，{args.layout} 布点；真值不写入文件，只用来在最后打分）")
     if not args.problem or not args.obs:
@@ -198,14 +211,19 @@ def cmd_assimilate(args) -> int:
     except (OSError, TypeError, ValueError, KeyError) as exc:
         print(f"读不了输入：{exc}", file=sys.stderr)
         return 1
-    if args.tol is None and problem.kind != "kolmogorov":
-        args.tol = 0.1  # the 1-D default; kolmogorov keeps None, which means its own default (0.5)
+    if args.tol is None and problem.kind not in ("kolmogorov", "rayleigh_benard"):
+        args.tol = 0.1  # the 1-D default; the 2-D kinds keep None, which means their own default (0.5)
+    if args.method == "mf_enkf" and problem.kind != "rayleigh_benard":
+        print("mf_enkf（集合滤波）只用于 rayleigh_benard；其他方程用 mfvar", file=sys.stderr)
+        return 2
     if args.agent:
         return _assimilate_agent(args, case, problem, obs, lf_spec, options)
     if problem.kind == "burgers":
         return _assimilate_burgers(args, case, problem, obs, lf_spec, options)
     if problem.kind == "kolmogorov":
         return _assimilate_kolmogorov(args, case, problem, obs, lf_spec, options)
+    if problem.kind == "rayleigh_benard":
+        return _assimilate_convection(args, case, problem, obs, options)
     methods = list(ASSIMILATORS) if args.compare else [args.method]
     sensors = obs.sensors()[:, 0]
     print(f"{len(obs)} 个读数，{sensors.size} 个传感器，位置 " + ", ".join(f"{v:.3g}" for v in sensors))
@@ -265,7 +283,10 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
             return 1
         print(report.text())
         row = report.to_dict()
-        if case is not None:
+        if case is not None and problem.kind == "rayleigh_benard":
+            row["true_error"] = case.score(report.result)["velocity_judged"]
+            print(f"  （隐藏真值打分：判定帧上的速度相对误差 {row['true_error']:.3g}）")
+        elif case is not None:
             row["true_error"] = case.score(report.result)["space_time"]
             print(f"  （隐藏真值打分：全时空相对误差 {row['true_error']:.3g}）")
         rows.append(row)
@@ -275,7 +296,11 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
 
         obs = with_sensor(case, obs, report.recommendation.x, added=step)
         print(f"  （演示：在 x = {report.recommendation.x:.3g} 从隐藏真值读一组带噪读数，重新交给 agent）")
-    if args.out and problem.kind == "kolmogorov":
+    if args.out and problem.kind == "rayleigh_benard":
+        r = report.result
+        np.savez(args.out, x=r.x, y=r.y, t=r.times, b=r.b, u=r.u, v=r.v)
+        print(f"结果写到了 {args.out}（x、y、t、b/u/v[帧, x, y]）")
+    elif args.out and problem.kind == "kolmogorov":
         r = report.result
         np.savez(args.out, x=r.x, t=r.times, w=r.w, lf=r.lf)
         print(f"结果写到了 {args.out}（x、t、w[帧, y, x]、lf）")
@@ -392,6 +417,64 @@ def _assimilate_kolmogorov(args, case, problem, obs, lf_spec, options) -> int:
     if args.out:
         np.savez(args.out, x=main.x, t=main.times, w=main.w, lf=main.lf)
         print(f"结果写到了 {args.out}（x、t、w[帧, y, x]、lf）")
+    if args.json:
+        Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 0
+
+
+def _assimilate_convection(args, case, problem, obs, options) -> int:
+    """Rayleigh-Benard: buoyancy readings only; the LF ensemble filter infers the velocity, baselines with --compare."""
+    import numpy as np
+
+    from .convection_da import METHODS, assimilate_convection
+    from .identifiability import STATE_NAMES
+
+    names = {"lf": "LF（64×33 粗网格）", "interp": "浮力插值", "gappy_pod": "LF-Gappy POD", "mf_enkf": "MF-EnKF（集合滤波）"}
+    method = "mf_enkf" if args.method == "mfvar" else args.method  # mfvar is the 1-D name of the main method
+    if method not in METHODS:
+        print(f"Rayleigh–Bénard 的方法：{', '.join(METHODS)}", file=sys.stderr)
+        return 2
+    print(f"{len(obs)} 个浮力读数，{len(obs.sensors())} 个传感器，读数时刻 {len(np.unique(obs.times))} 个；速度不测")
+    header = f"{'方法':<20}{'观测拟合':>10}{'耗时(秒)':>10}{'每帧(秒)':>10}"
+    if case is not None:
+        header += f"{'浮力误差':>10}{'速度误差':>10}"
+    print(header)
+    rows, main = [], None
+    for m in (METHODS if args.compare else (method,)):
+        try:
+            result = assimilate_convection(problem, obs, m, options, verify=m == "mf_enkf" and args.loso, tol=args.tol)
+        except ValueError as exc:
+            print(f"同化失败：{exc}", file=sys.stderr)
+            return 1
+        row = {"method": m, "obs_misfit": result.obs_misfit, "runtime": result.runtime,
+               "seconds_per_frame": result.info["seconds_per_frame"]}
+        line = f"{names[m]:<16}{_fmt(result.obs_misfit, '.3g'):>12}{result.runtime:>12.1f}{row['seconds_per_frame']:>11.2f}"
+        if case is not None:
+            score = case.score(result)
+            row["true_error"] = score
+            line += f"{score['b_judged']:>12.3g}{_fmt(score.get('velocity_judged'), '.3g'):>12}"
+        print(line)
+        rows.append(row)
+        if m == method or main is None:
+            main = result
+    if case is not None:
+        print("误差：最后 25% 的帧上的相对 L2（浮力按偏离导热剖面算；真值先挪到 64×33 网格）；插值只给浮力，没有速度")
+    v = main.info.get("verdict")
+    if v is not None:
+        print(f"判定（最后 {100 * main.info.get('judge_share', 0.25):.0f}% 的帧）：{STATE_NAMES[v['state']]}，容差 {v['tol']:g}；"
+              f"速度误差估计 {_fmt(v['predicted'], '.3g')}，留出浮力误差 {_fmt(v['held_out_b'], '.3g')}，"
+              f"新息一致性 {_fmt(v['consistency'], '.2f')}，传感器最大空洞 {_fmt(v['coverage'], '.2f')}")
+        for reason in v["reasons"]:
+            print(f"  · {reason}")
+        if v["recommend"] is not None and v["state"] != "verified":
+            print(f"  建议补测：在 (x, y) = ({v['recommend'][0]:.2f}, {v['recommend'][1]:.2f}) 加一个浮力传感器"
+                  f"（{v['recommend_why'] or '速度集合分歧最大的地方'}）")
+        rows.append({"method": "verdict", **{k: v[k] for k in ("state", "action", "tol", "predicted", "held_out_b",
+                                                                   "consistency", "coverage", "recommend")}})
+    if args.out:
+        np.savez(args.out, x=main.x, y=main.y, t=main.times, b=main.b,
+                 **({"u": main.u, "v": main.v} if main.u is not None else {}))
+        print(f"结果写到了 {args.out}（x、y、t、b/u/v[帧, x, y]）")
     if args.json:
         Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     return 0
@@ -669,7 +752,49 @@ def cmd_eval_da_kolmogorov(args) -> int:
     return 0
 
 
+def cmd_eval_da_convection(args) -> int:
+    from .da_eval import run_convection_eval
+    from .identifiability import STATE_NAMES
+
+    where = f"The Well 文件（{args.data}）" if args.data else "自己求解器生成的合成文件（The Well 同样格式）"
+    print(f"Rayleigh–Bénard 同化评测：只测浮力，反推速度；数据 = {where}；各题并行跑")
+    print(f"{'题目':<36}{'判定':<18}{'EnKF速度':>9}{'LF速度':>8}{'POD速度':>8}{'浮力':>7}{'插值浮力':>9}{'速度估计':>9}{'每帧秒':>7}")
+
+    def show(r):
+        print(f"{r['name']:<36}{STATE_NAMES[r['state']]:<18}{r['velocity_judged']:>9.3f}{r['lf_velocity']:>8.3f}"
+              f"{r['gappy_pod_velocity']:>8.3f}{r['b_judged']:>7.3f}{r['interp_b']:>9.3f}{_fmt(r['predicted'], '.3f'):>9}"
+              f"{r['seconds_per_frame']:>7.2f}" + ("  ← 假可信" if r["false_verified"] else ""))
+
+    try:
+        report = run_convection_eval(args.data, progress=show, trajectories=args.trajectories,
+                                     **({"ras": tuple(args.ra)} if args.ra else {}))
+    except (ImportError, OSError, ValueError) as exc:
+        print(f"评测跑不了：{exc}（读 HDF5 需要 pip install -e \".[well]\"）", file=sys.stderr)
+        return 1
+    s = report["summary"]
+    print("校准曲线（每个 Ra：判定帧速度误差中位数，和各判定所占比例）")
+    print(f"{'Ra':>8}{'题数':>5}{'EnKF':>8}{'LF':>8}{'POD':>8}{'可信':>7}{'拒答(非可信)':>13}{'不可信':>8}{'假可信':>7}")
+    for c in s["curve"]:
+        print(f"{c['Ra']:>8.0e}{c['cases']:>5}{_fmt(c['velocity'], '.3f'):>8}{_fmt(c['lf'], '.3f'):>8}"
+              f"{_fmt(c['gappy_pod'], '.3f'):>8}{c['verified']:>7.0%}{c['refused']:>13.0%}{c['unverified']:>8.0%}"
+              f"{c['false_verified']:>7}")
+    print(f"EnKF 速度赢 LF：{s['beats_lf']}/{s['cases']}；三个基线全赢：{s['beats_all']}/{s['cases']}；"
+          f"假可信：{s['false_verified']}/{s['verified']}；欠观测题被拒：{s['under_flagged']}/{s['under']}；"
+          f"最慢每帧 {s['max_seconds_per_frame']:.2f} 秒；总耗时 {s['wall_seconds']:.0f} 秒")
+    if args.json:
+        Path(args.json).write_text(json.dumps({"convection": report}, ensure_ascii=False, indent=2, default=float),
+                                   encoding="utf-8")
+    low = [c for c in s["curve"] if c["Ra"] <= 1e6 * 1.01]
+    worse = any(c["velocity"] is None or c["lf"] is None or c["velocity"] >= c["lf"] for c in low)
+    if args.gate and (s["false_verified"] or s["under_flagged"] < s["under"] or worse):
+        print("门禁：出现假可信、欠观测题被判可信，或 Ra ≤ 1e6 时 EnKF 的速度误差中位数没赢 LF", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_eval_da(args) -> int:
+    if getattr(args, "convection", False):
+        return cmd_eval_da_convection(args)
     if getattr(args, "kolmogorov", False):
         return cmd_eval_da_kolmogorov(args)
     if getattr(args, "agent", False):
@@ -954,8 +1079,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("assimilate", help="稀疏数据同化：低保真粗解 + 稀疏带噪传感器 + 方程，重构高分辨率时空场")
     p.add_argument("problem", nargs="?", help="题目 JSON：问题本身，或 {\"problem\": …, \"lf\": {\"coefficients\": …, \"n\": 16}}")
     p.add_argument("--obs", help="传感器读数：CSV（表头 x,t,value[,sigma]）或 JSON")
-    p.add_argument("--method", choices=["mfvar", "gappy_pod", "interp", "lf"], default="mfvar",
-                   help="同化方法（默认 mfvar：多保真变分同化）")
+    p.add_argument("--method", choices=["mfvar", "mf_enkf", "gappy_pod", "interp", "lf"], default="mfvar",
+                   help="同化方法（默认 mfvar：多保真变分同化；rayleigh_benard 用 mf_enkf 集合滤波，mfvar 等同于它）")
     p.add_argument("--compare", action="store_true", help="四种方法都跑一遍对照")
     p.add_argument("--noise", type=float, help="读数的噪声标准差（文件里没有 sigma 列时用）")
     p.add_argument("--no-loso", dest="loso", action="store_false", help="不算留一传感器误差")
@@ -964,14 +1089,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--demo", help="先在这个目录生成一组热方程演示题（真值隐藏），再同化并用真值打分")
     p.add_argument("--layout", choices=["uniform", "random", "eccentric", "occluded"], default="uniform",
                    help="演示题的布点：均匀、随机、偏心、遮挡")
-    p.add_argument("--sensors", type=int, help="演示题的传感器个数（默认 6；kolmogorov 默认 144）")
+    p.add_argument("--sensors", type=int, help="演示题的传感器个数（默认 6；kolmogorov 默认 144；rayleigh_benard 默认 64）")
     p.add_argument("--seed", type=int, default=0, help="演示题的随机种子")
     p.add_argument("--tol", type=float, default=None,
                    help="可信判定的精度要求：全时空相对 L2 误差（默认 0.1；kolmogorov 默认 0.5，见 CHANGELOG）")
     p.add_argument("--add", type=int, default=0,
                    help="演示题：判定不可信时，按建议补测几次（从隐藏真值读数），看能否翻成可信")
-    p.add_argument("--equation", choices=["heat", "burgers", "kolmogorov"], default="heat",
-                   help="演示题的方程（默认热方程；kolmogorov = 2D 周期 Kolmogorov 流，Re 1000）")
+    p.add_argument("--equation", choices=["heat", "burgers", "kolmogorov", "rayleigh_benard"], default="heat",
+                   help="演示题的方程（默认热方程；kolmogorov = 2D 周期 Kolmogorov 流，Re 1000；"
+                        "rayleigh_benard = 对流，只测浮力，默认 64 个传感器）")
+    p.add_argument("--data", help="rayleigh_benard 演示题：The Well 的 HDF5 文件（不给就用自己求解器生成的合成文件）")
+    p.add_argument("--trajectory", type=int, default=0, help="rayleigh_benard：文件里第几条轨迹（默认 0）")
+    p.add_argument("--start", type=float, default=20.0, help="rayleigh_benard：读数从这个时刻之后开始（默认 20）")
+    p.add_argument("--end", type=float, default=30.0, help="rayleigh_benard：读数到这个时刻为止（默认 30，每 0.25 一帧）")
     p.add_argument("--t-final", type=float, help="kolmogorov 演示题的时长（默认 2，每个 4D-Var 窗口 1 个时间单位）")
     p.add_argument("--agent", action="store_true",
                    help="交给 agent：自己判断 LF 是否太粗并加密，信息不足时请求补测（记进同化经验）")
@@ -1030,6 +1160,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", action="store_true", help="和 --da 一起：agent 自己调度（加密 LF 或请求补测）下的同化评测")
     p.add_argument("--kolmogorov", action="store_true",
                    help="和 --da 一起：2D Kolmogorov 流（Re 1000）：4D-Var vs LF / 插值 / Gappy POD，三态判定")
+    p.add_argument("--convection", action="store_true",
+                   help="和 --da 一起：Rayleigh–Bénard 对流（只测浮力反推速度），误差和拒答率随 Ra 的校准曲线")
+    p.add_argument("--data", help="--convection：The Well rayleigh_benard 数据目录（不给就用合成文件）")
+    p.add_argument("--trajectories", type=_positive_int, default=5, help="--convection --data：每个文件用几条轨迹（默认 5）")
+    p.add_argument("--ra", type=float, nargs="+", help="--convection 不给 --data 时：合成数据的 Ra（默认 1e6 1e7；1e8 要先算约 3 分钟）")
     p.add_argument("--reps", type=_positive_int, default=100, help="--inversion 每个真值重复多少次噪声（默认 100）")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")
     p.set_defaults(func=cmd_eval)

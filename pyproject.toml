@@ -14,6 +14,7 @@ dependencies = ["numpy>=1.24", "scipy>=1.10", "sympy>=1.12"]
 llm = ["anthropic>=1.13"]
 deepseek = ["openai>=3.0"]
 dev = ["pytest>=7"]
+well = ["h5py>=3"]  # reading The Well (rayleigh_benard) HDF5 files
 
 [project.scripts]
 pde-agent = "pde_agent.cli:main"

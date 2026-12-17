@@ -309,3 +309,127 @@ def kolmogorov_case(seed: int = 0, sensors: int = 144, kind: str = "uniform", Re
     obs = ObservationSet(np.tile(positions, (read.size, 1)), clean + noise_rng.normal(0.0, sigma, clean.size),
                          np.repeat(read, positions.shape[0]), sigma)
     return KolmogorovCase(problem.name, problem, obs, {"Re": Re / (1 + bias)}, times, frames, Re, kind)
+
+
+# --- Rayleigh-Benard convection: The Well's DNS (or a small file of the same layout) as the hidden truth ------
+
+
+@dataclass
+class ConvectionCase:
+    """Buoyancy readings from a Rayleigh-Benard trajectory; velocity and pressure stay hidden."""
+
+    name: str
+    problem: PDEProblem
+    obs: ObservationSet
+    source: str
+    times: np.ndarray = field(repr=False)  # hidden: the frames' times
+    frames: dict = field(repr=False)  # hidden: b, u, v (frames, nx, ny) on the data grid
+    y: np.ndarray = field(repr=False)  # the data's y nodes
+    Ra: float = 1e6
+    layout: str = "uniform"
+    lf_coefficients: dict = field(default_factory=dict)  # the LF model is told the problem's own Ra, Pr
+
+    def truth_on(self, result) -> dict:
+        """The hidden truth at ``result.times`` on the result's (LF) grid."""
+        from .boussinesq import Channel
+        from .convection_da import to_grid
+
+        index = [int(np.argmin(np.abs(self.times - t))) for t in result.times]
+        if any(abs(self.times[i] - t) > 1e-9 for i, t in zip(index, result.times)):
+            raise ValueError("the truth is kept at the reading times only")
+        ch = Channel.for_problem(result.x.size, result.y.size, self.problem)
+        nx = self.frames["b"].shape[1]
+        bottom, top = ch.bottom, ch.top
+        return {"b": to_grid(self.frames["b"][index], nx, self.y, ch, (bottom, top)),
+                "u": to_grid(self.frames["u"][index], nx, self.y, ch, (0.0, 0.0)),
+                "v": to_grid(self.frames["v"][index], nx, self.y, ch, (0.0, 0.0))}
+
+    def score(self, result) -> dict:
+        from .convection_da import score
+
+        return score(result, self.truth_on(result))
+
+
+def layout_box(kind: str, m: int, seed: int = 0, Lx: float = 4.0, Ly: float = 1.0, margin: float = 0.04) -> np.ndarray:
+    """Sensor positions in [0, Lx) x [margin, Ly - margin]. ``uniform``: a jittered grid about Lx/Ly times wider
+    than tall; ``random``; ``eccentric``: the grid squeezed into the left quarter; ``occluded``: the grid without
+    the band 0.35 Lx < x < 0.75 Lx."""
+    if kind not in LAYOUTS:
+        raise ValueError(f"layout must be one of {LAYOUTS}")
+    if m < 1:
+        raise ValueError("need at least one sensor")
+    rng = np.random.default_rng(seed + 61)
+    rows = max(1, int(round(math.sqrt(m * Ly / Lx))))
+    cols = max(1, int(round(m / rows)))
+    gx, gy = np.meshgrid((np.arange(cols) + 0.5) / cols, (np.arange(rows) + 0.5) / rows, indexing="ij")
+    grid = np.c_[gx.ravel(), gy.ravel()]
+    grid = grid + rng.uniform(-0.3, 0.3, grid.shape) / np.array([cols, rows])
+    if kind == "random":
+        grid = rng.uniform(0.0, 1.0, (m, 2))
+    elif kind == "eccentric":
+        grid = np.c_[0.25 * grid[:, 0], grid[:, 1]]
+    elif kind == "occluded":
+        grid = grid[(grid[:, 0] < 0.35) | (grid[:, 0] > 0.75)]
+    grid[:, 1] = np.clip(grid[:, 1], 0.0, 1.0)
+    return np.c_[np.mod(grid[:, 0], 1.0) * Lx, margin + grid[:, 1] * (Ly - 2 * margin)]
+
+
+def synthetic_convection_file(Ra: float = 1e6, folder: str | None = None) -> str:
+    """A cached file in The Well's layout from the own solver: 128 x 65 up to Ra 1e7 (about half a minute the
+    first time), 256 x 129 above (128 x 65 blows up at Ra 1e8; about three minutes). 40 time units. Stands in
+    for The Well where its files cannot be downloaded (the cloud CI)."""
+    import os
+    from pathlib import Path
+
+    from .the_well import write_synthetic
+
+    base = Path(folder or os.environ.get("PDE_AGENT_CACHE") or Path.home() / ".pde_agent" / "cache")
+    path = base / f"rayleigh_benard_synthetic_Rayleigh_{Ra:g}_Prandtl_1.hdf5"
+    if not path.exists():
+        tmp = path.with_suffix(".part")
+        fine = Ra > 1.01e7
+        write_synthetic(tmp, Ra=Ra, frames=161, nx=256 if fine else 128, ny=129 if fine else 65)
+        tmp.replace(path)
+    return str(path)
+
+
+def convection_case(path: str | None = None, trajectory: int = 0, start: float = 20.0, end: float = 30.0,
+                    sensors: int = 64, kind: str = "uniform", noise: float = 0.01, seed: int = 0,
+                    y_kind: str | None = None, Ra: float = 1e6) -> ConvectionCase:
+    """One exam: buoyancy readings at every frame in (start, end] (The Well: every 0.25), noise std ``noise`` x
+    the plate difference. ``path`` is a Well file; without it, a synthetic file from the own solver (``Ra``)."""
+    from . import the_well
+    from .convection_da import operator
+
+    path = path or synthetic_convection_file(Ra)
+    info = the_well.open_file(path)
+    if not 0 <= trajectory < info.trajectories:
+        raise ValueError(f"the file has trajectories 0..{info.trajectories - 1}")
+    sel = np.nonzero((info.times > start + 1e-9) & (info.times <= end + 1e-9))[0]
+    if sel.size == 0:
+        raise ValueError(f"no frames in ({start}, {end}]; the file covers {info.times[0]}..{info.times[-1]}")
+    y, _, _ = the_well.y_nodes(path, trajectory, int(sel[-1]), y_kind)
+    first = the_well.read(path, trajectory, [0], velocity=False)["b"][0]
+    bottom, top = the_well.plates(first, y)
+    data = the_well.read(path, trajectory, sel)
+    x = np.arange(info.nx) * the_well.LX / info.nx
+    positions = layout_box(kind, sensors, seed)
+    ys = np.r_[0.0, y, the_well.LY]
+    H = operator(x, ys, the_well.LX, positions)
+    readings = []
+    for f in data["b"]:
+        padded = np.concatenate([np.full((info.nx, 1), bottom), f, np.full((info.nx, 1), top)], axis=1)
+        readings.append(H @ padded.ravel())
+    clean = np.concatenate(readings)
+    sigma = noise * abs(bottom - top)
+    rng = np.random.default_rng(seed + 7919)
+    times = info.times[sel]
+    obs = ObservationSet(np.tile(positions, (times.size, 1)), clean + rng.normal(0.0, sigma, clean.size),
+                         np.repeat(times, positions.shape[0]), sigma, ("b",))
+    problem = PDEProblem(kind="rayleigh_benard", domain=[(0.0, the_well.LX), (0.0, the_well.LY)], boundary="channel",
+                         t_final=float(times[-1]), components=("b", "u", "v", "p"),
+                         coefficients={"Ra": info.Ra, "Pr": info.Pr, "bottom": bottom, "top": top},
+                         equation="b_t + u.grad b = lap(b)/sqrt(Ra Pr); u_t + u.grad u + grad p = lap(u)/sqrt(Ra/Pr) + b e_y",
+                         name=f"rb-Ra{info.Ra:g}-{kind}-{len(positions)}-traj{trajectory}")
+    return ConvectionCase(problem.name, problem, obs, str(path), times, {k: data[k] for k in ("b", "u", "v")}, y,
+                          info.Ra, kind)

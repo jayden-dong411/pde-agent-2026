@@ -41,13 +41,14 @@ jobs:
       - name: Test
         if: steps.version.outputs.exists == 'false'
         run: |
-          pip install -e ".[dev,llm,deepseek]" build
+          pip install -e ".[dev,llm,deepseek,well]" build
           pytest -q
           pde-agent eval --gate
           pde-agent eval --da --gate
           pde-agent eval --da --burgers --gate
           pde-agent eval --da --agent --gate
           pde-agent eval --da --kolmogorov --gate
+          pde-agent eval --da --convection --gate
       - name: Build
         if: steps.version.outputs.exists == 'false'
         run: python -m build

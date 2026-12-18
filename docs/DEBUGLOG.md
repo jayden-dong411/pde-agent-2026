@@ -16,7 +16,7 @@
 | 6 | v2.5.1 | 2026-12-10 | 整体审计 | 开始数据同化前的代码审计 | 8 + 仓库清理 | [#34](https://github.com/jayden-dong411/pde-agent-2026/pull/34) | `tests/test_v2_5_1_fixes.py` |
 | 7 | v3.1.1 | 2026-12-16 | 整体审计 | 外部审计 v3.1.0 列出 32 条 | 26 成立、5 部分成立、1 不成立 | [#41](https://github.com/jayden-dong411/pde-agent-2026/pull/41) | `tests/test_v3_1_1_audit_fixes.py`（54 个） |
 | 8 | v3.2.1 | 2026-12-17 | 小修复 | The Well 真数据评测在 Ra 1e8 欠观测题上卡住 | 1（加时间预算和失败记录） | [#44](https://github.com/jayden-dong411/pde-agent-2026/pull/44) | `tests/test_v3_2_1_convection_hang.py`（5 个） |
-| 9 | v3.4.1 | 2026-12-18 | 外部审阅 | astra 复核 v0.1.0–v3.4.0 | 5 | PR_LINK | `tests/test_v3_4_1_audit_fixes.py`（6 个） |
+| 9 | v3.4.1 | 2026-12-18 | 外部审阅 | astra 复核 v0.1.0–v3.4.0 | 5 | [#48](https://github.com/jayden-dong411/pde-agent-2026/pull/48) | `tests/test_v3_4_1_audit_fixes.py`（6 个） |
 
 ---
 
@@ -152,7 +152,7 @@
 - **反演评测不在发布门禁里**：太慢（BLAS 多线程让每次反演慢 5 倍）。改成多进程单线程，约 1 分钟，加进 Release 和 CI。
 - **`exam-advection-long` 经验退化**：按标签筛选后 Lax–Wendroff 看起来“没试过”，被优先探索，压过预测便宜 4 倍的已知方法。现在没试过的方法要预测比所有已知可靠方法都便宜才优先。
 
-**怎么确认修好**：`tests/test_v3_4_1_audit_fixes.py` 6 个测试；`eval --only pde` 冻结经验工作量 1.57 → 1.04 倍，假成功 0；CONFIRM_PLACEHOLDER
+**怎么确认修好**：`tests/test_v3_4_1_audit_fixes.py` 6 个测试；`eval --only pde` 冻结经验工作量 1.57 → 1.04 倍，假成功 0；861 个测试通过；反演门禁覆盖率 98%、近稳态 4/4；其余同化门禁结果和 v3.4.0 相同（对流假可信 0、欠观测 3/3 被拒）。
 
 **没修的**：`test/advection-long` 冻结经验仍多花约 2.5 倍，原因是代价模型在长时间对流上低估约 100 倍，留到 v3.9.0。
 

@@ -79,8 +79,12 @@ def _da_demo(demo: dict):
         if not -0.5 <= error <= 0.5:
             raise ValueError("黏性误差在 -0.5 到 0.5 之间")
         return burgers_case(seed=seed, sensors=sensors, kind=layout, model_error=error)
+    if equation == "inversion":  # v3.6.0: find alpha; the agent is told 0.1, the truth is 0.05
+        steady = bool(demo.get("steady", False))
+        return heat_case(seed=seed, sensors=sensors, kind=layout, t_final=12.0 if steady else 0.5,
+                         read_from=10.0 if steady else 0.0, alpha_guess=0.1)
     if equation != "heat":
-        raise ValueError("方程只能是 heat、burgers、kolmogorov 或 rayleigh_benard")
+        raise ValueError("方程只能是 heat、burgers、kolmogorov、rayleigh_benard 或 inversion")
     return heat_case(seed=seed, sensors=sensors, kind=layout)
 
 
@@ -114,7 +118,42 @@ def da_report_json(report, obs, case=None) -> dict:
            "method": result.method}
     if case is not None:
         out["true_error"] = float(case.score(result)["space_time"])
+    out.update(_space_time(report, obs, case))
     return out
+
+
+ST_LEVELS = 80  # time rows of the 1-D space-time map
+
+
+def _space_time(report, obs, case=None) -> dict:
+    """v3.6.0, 1-D: the space-time map (rows = time levels, at most ``ST_LEVELS``) of the answer, the LF field, the
+    posterior std (heat) and (demo, hidden until revealed) the truth; every reading as (x, t, value); per level
+    the errors against the truth (demo) and the mean std; per reading time the readings' rms misfit in sigmas."""
+    result = report.result
+    levels = np.unique(np.linspace(0, result.times.size - 1, min(ST_LEVELS, result.times.size)).round().astype(int))
+    std = report.std()
+    st = {"t": [float(t) for t in result.times[levels]], "u": _round_rows(result.u[levels]),
+          "lf": None if result.lf is None else _round_rows(result.lf[levels]),
+          "std": None if std is None else _round_rows(std[levels])}
+    curves = {"t": st["t"], "std": None if std is None else [float(np.sqrt(np.mean(std[k] ** 2))) for k in levels]}
+    if case is not None:
+        truth = case.truth_on(result.x, result.times)
+        st["truth"] = _round_rows(truth[levels])
+        curves["error"] = [_rel(result.u[k], truth[k]) for k in levels]
+        if result.lf is not None:
+            curves["error_lf"] = [_rel(result.lf[k], truth[k]) for k in levels]
+    fit = result.at(obs.coords[:, 0], obs.times)
+    sigma = obs.sigma()
+    rt = np.unique(np.round(obs.times, 12))
+    curves["misfit_t"] = [float(t) for t in rt]
+    curves["misfit"] = [float(np.sqrt(np.mean(((fit - obs.values) / sigma)[np.abs(obs.times - t) <= 1e-9] ** 2)))
+                        for t in rt]
+    return {"st": st, "curves": curves,
+            "points": np.round(np.c_[obs.coords[:, 0], obs.times, obs.values], 4).tolist()}
+
+
+def _round_rows(a: np.ndarray) -> list:
+    return np.round(np.where(np.isfinite(a), a, 0.0), 4).tolist()
 
 
 DA2_FRAMES = 6  # frames drawn for a 2-D answer: t = 0 and up to 5 reading times
@@ -146,51 +185,137 @@ def da_report_json_2d(report, obs, case=None) -> dict:
            "demo": case is not None, "method": result.method, "verdict": v,
            "windows": result.info["per_window"], "seconds_per_frame": result.info["seconds_per_frame"],
            "runtime": result.runtime}
+    curves = {"t": [float(t) for t in result.times]}
     if case is not None:
         score = case.score(result)
         out["true_error"] = float(score["space_time"])
         out["true_last_window"] = float(score["last_window"])
         out["true_velocity"] = float(score["velocity"])
+        every = case.truth_at(result.times)  # v3.6.0: the error at every frame, for the curves (revealed only)
+        curves["error"] = [_rel(result.w[k], band(g, every[k])) for k in range(result.times.size)]
+        if result.lf is not None:
+            curves["error_lf"] = [_rel(result.lf[k], band(g, every[k])) for k in range(result.times.size)]
+    out["curves"] = curves
     return out
 
 
+def _likelihood_zoom(problem, obs, inv, points: int = 41) -> dict | None:
+    """-2 log L on a fine grid around the estimate (2.5 interval half-widths each side): a sharp curve is one
+    spike on the searched range, so the page shows this close-up too. None when an end of the interval is open."""
+    from .inversion import CHI2_95, DEFAULTS as IDEF, NT, _check, _Model
+
+    if not all(inv.closed):
+        return None
+    t_hat, t_lo, t_hi = (math.log(v) for v in (inv.alpha, *inv.interval))
+    theta = np.linspace(t_hat - 2.5 * (t_hat - t_lo), t_hat + 2.5 * (t_hi - t_hat), points)
+    model = _Model(_check(problem, obs), obs, {**IDEF, "nt": NT})
+    values = np.array([model.nll(math.exp(t))[0] for t in theta])
+    best = min(float(values.min()), model.nll(inv.alpha)[0])
+    return {"grid": [float(a) for a in np.exp(theta)], "curve": [float(v - best) for v in values],
+            "level": float(CHI2_95 * inv.inflate)}
+
+
+def inversion_json(inv, obs, case=None, problem=None) -> dict:
+    """v3.6.0: the alpha inversion in the 稀疏同化 tab: the profile likelihood curve with both 95% intervals, the
+    space-time field at the estimate with the readings, and (demo, hidden until revealed) the true alpha."""
+    from .inversion import STATE_NAMES as INV_NAMES
+
+    out = {"kind": "inversion", "dim": 1, "demo": case is not None, "inversion": inv.to_dict(),
+           "state_name": INV_NAMES.get(inv.state, inv.state), "text": inv.text(),
+           "grid": [float(a) for a in inv.grid], "curve": [float(c) for c in inv.curve],
+           "points": np.round(np.c_[obs.coords[:, 0], obs.times, obs.values], 4).tolist(), "readings": len(obs),
+           "sensors": [float(v) for v in obs.sensors()[:, 0]]}
+    if inv.u is not None and inv.x is not None:
+        levels = np.unique(np.linspace(0, inv.times.size - 1, min(ST_LEVELS, inv.times.size)).round().astype(int))
+        out["st"] = {"x": _list(inv.x), "t": [float(t) for t in inv.times[levels]], "u": _round_rows(inv.u[levels])}
+        if case is not None:
+            out["st"]["truth"] = _round_rows(case.truth_on(inv.x, inv.times)[levels])
+    if problem is not None:
+        out["zoom"] = _likelihood_zoom(problem, obs, inv)
+    if case is not None:
+        out["true_alpha"] = float(case.alpha)
+        out["covers_truth"] = bool(inv.covers(case.alpha))
+        out["covers_truth_fisher"] = bool(inv.covers(case.alpha, "fisher"))
+    return out
+
+
+def _grid3(w: np.ndarray, step: int = 1) -> list:
+    """A field for the page: rows = y (bottom first), columns = x, every ``step``-th x column, 3 decimals."""
+    w = np.asarray(w)[::step].T
+    return np.round(np.where(np.isfinite(w), w, 0.0), 3).tolist()
+
+
+def _rel(a: np.ndarray, b: np.ndarray) -> float | None:
+    den = float(np.sqrt(np.sum(b**2)))
+    return None if den <= 0 else float(np.sqrt(np.sum((a - b) ** 2)) / den)
+
+
 def da_report_json_convection(report, obs, case=None) -> dict:
-    """The 稀疏同化 tab for Rayleigh-Benard: heat maps (x wide, y tall) of the LF and assimilated vertical velocity
-    and buoyancy, and (demo) the hidden truth on the LF grid, at a few frames; the sensors; the verdict."""
-    from .convection_da import _lf_run, lf_channel
+    """The 稀疏同化 tab for Rayleigh-Benard. v3.6.0: every frame, for the replay: the readings of that frame, the
+    filter's forecast (before the readings), the increment the readings made and the analysis, for b and v; the
+    velocity ensemble spread; the free LF run; per frame the innovation consistency and the spreads; the
+    distance to the nearest sensor. With a hidden truth (demo): the truth fields and the per-frame errors, which
+    the page keeps hidden until the user reveals them. A grid finer than 64 columns is sent every other column."""
+    from .convection_da import DEFAULTS as CDEF
+    from .convection_da import MIN_SPACING, PLATE_MARGIN, _distance, _judged, _lf_run, lf_channel
 
     result = report.result
-    pick = np.unique(np.linspace(0, result.times.size - 1, DA2_FRAMES).round().astype(int))
+    nx, ny = int(result.x.size), int(result.y.size)
+    step = max(1, nx // 64)
     truth = case.truth_on(result) if case is not None else None
     lf = None
     try:  # the free LF run for comparison (seed of the filter's own spin-up; a few seconds)
-        ch = lf_channel(report.problem, {"nx": result.x.size, "ny": result.y.size})
+        ch = lf_channel(report.problem, {"nx": nx, "ny": ny})
         lf = _lf_run(report.problem, ch, result.times, 0)
     except (ValueError, FloatingPointError):
         lf = None
+    tr = result.trace or {}
     frames = []
-    for f in pick:
-        # rows = y (bottom first), columns = x: the page draws row 0 at the bottom
-        frame = {"t": float(result.times[f]), "v": _grid(result.v[f].T), "b": _grid(result.b[f].T)}
+    for f, t in enumerate(result.times):
+        near = np.abs(obs.times - t) <= 1e-9 * max(1.0, abs(t))
+        frame = {"t": float(t), "b": _grid3(result.b[f], step), "v": _grid3(result.v[f], step),
+                 "readings": np.round(np.c_[obs.coords[near], obs.values[near]], 4).tolist()}
+        if tr:
+            frame.update(fb=_grid3(tr["forecast_b"][f], step), fv=_grid3(tr["forecast_v"][f], step),
+                         db=_grid3(result.b[f] - tr["forecast_b"][f], step),
+                         dv=_grid3(result.v[f] - tr["forecast_v"][f], step),
+                         spread=_grid3(tr["spread_field"][f], step))
         if lf is not None:
-            frame["lf_v"] = _grid(lf["v"][f].T)
+            frame.update(lf_v=_grid3(lf["v"][f], step), lf_b=_grid3(lf["b"][f], step))
         if truth is not None:
-            frame["truth_v"] = _grid(truth["v"][f].T)
-            frame["truth_b"] = _grid(truth["b"][f].T)
+            frame.update(truth_v=_grid3(truth["v"][f], step), truth_b=_grid3(truth["b"][f], step))
         frames.append(frame)
+    X, Y = np.meshgrid(result.x, result.y, indexing="ij")
+    dist = _distance(np.c_[X.ravel(), Y.ravel()], obs.sensors(), float(result.x[-1] + result.x[1] - result.x[0])).min(axis=1)
     v = result.info["verdict"]
-    out = {"dim": 2, "kind": "rayleigh_benard", "nx": int(result.x.size), "ny": int(result.y.size),
+    judged = _judged(result.times, CDEF["judge_share"])
+    curves = {"t": [float(t) for t in result.times], "judged_from": int(judged[0]),
+              "consistency": [round(float(c), 4) for c in tr.get("consistency", [])],
+              "spread_forecast": [round(float(c), 5) for c in tr.get("spread_u_forecast", [])],
+              "spread_analysis": [round(float(c), 5) for c in tr.get("spread_u", [])]}
+    if truth is not None:
+        vel = lambda a, b, k: _rel(np.stack([a["u"][k], a["v"][k]]), np.stack([b["u"][k], b["v"][k]]))  # noqa: E731
+        answer = {"u": result.u, "v": result.v}
+        curves["error"] = [vel(answer, truth, k) for k in range(result.times.size)]
+        if lf is not None:
+            curves["error_lf"] = [vel(lf, truth, k) for k in range(result.times.size)]
+    out = {"dim": 2, "kind": "rayleigh_benard", "nx": nx, "ny": ny, "step": step,
            "Lx": float(result.x[-1] + result.x[1] - result.x[0]), "Ly": float(result.y[-1]), "y": _list(result.y),
-           "frames": frames, "sensors": obs.sensors().tolist(), "readings": len(obs), "text": report.text(),
+           "frames": frames, "curves": curves, "dist": _grid3(dist.reshape(nx, ny), step),
+           "sensors": obs.sensors().tolist(), "readings": len(obs), "text": report.text(),
            "report": report.to_dict(), "demo": case is not None, "method": result.method, "verdict": v,
            "seconds_per_frame": result.info["seconds_per_frame"], "runtime": result.runtime,
-           "Ra": float(result.info["Ra"]),
+           "Ra": float(result.info["Ra"]), "noise": float(np.median(obs.sigma())),
            "plates": [round(float(report.problem.coefficients.get("bottom", 1.0)), 4),
-                      round(float(report.problem.coefficients.get("top", 0.0)), 4)]}
+                      round(float(report.problem.coefficients.get("top", 0.0)), 4)],
+           "margin": PLATE_MARGIN, "spacing": MIN_SPACING}
     if case is not None:
         score = case.score(result)
         out["true_error"] = float(score["velocity_judged"])
         out["true_b"] = float(score["b_judged"])
+        if lf is not None:
+            lf_res = type(result)("lf", result.x, result.y, result.times, lf["b"], lf["u"], lf["v"])
+            out["true_error_lf"] = float(case.score(lf_res)["velocity_judged"])
     return out
 
 
@@ -662,6 +787,15 @@ class AppState:
         # chat, exploration) must keep answering meanwhile (v3.1.1). One assimilation at a time
         if not self._da_lock.acquire(blocking=False):
             raise RequestError("正在同化另一道题：等它完成再试", HTTPStatus.CONFLICT)
+        if (payload.get("demo") or {}).get("equation") == "inversion" and payload.get("source", "demo") == "demo":
+            from .inversion import invert_alpha
+
+            try:
+                return inversion_json(invert_alpha(problem, obs), obs, case, problem)
+            except (ValueError, FloatingPointError) as exc:
+                raise RequestError(f"反演失败：{exc}") from exc
+            finally:
+                self._da_lock.release()
         try:
             report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options)
         except (ValueError, FloatingPointError) as exc:

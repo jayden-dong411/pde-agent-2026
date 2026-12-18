@@ -80,6 +80,9 @@ class ConvectionResult:
     info: dict = field(default_factory=dict)
     members: tuple | None = field(default=None, repr=False)  # (b, u, v) of every member at the last frame (mf_enkf)
     member_frames: list = field(default_factory=list, repr=False)  # the same (float32) at every judged frame
+    # v3.6.0 (mf_enkf): per frame the forecast means (b, u, v) before the readings, the analysis velocity spread
+    # field, and the scalar spreads and innovation consistency; the page replays forecast -> increment -> analysis
+    trace: dict = field(default_factory=dict, repr=False)
 
 
 # --- set-up ---------------------------------------------------------------------------------------------
@@ -356,6 +359,7 @@ def _filter(view, obs: ObservationSet, ch: Channel, opts: dict, seed: int, sigma
     c = float(opts["localization"])
     out = {"b": [], "u": [], "v": [], "spread_u": [], "spread_b": [], "consistency": [], "members_end": None,
            "members_judged": []}
+    trace = {"forecast_b": [], "forecast_u": [], "forecast_v": [], "spread_u_forecast": [], "spread_field": []}
     times = _frames(obs)
     judged_times = set(times[_judged(times, float(opts["judge_share"]))].tolist()) if keep_members else set()
     deadline = opts.get("_deadline")
@@ -363,6 +367,14 @@ def _filter(view, obs: ObservationSet, ch: Channel, opts: dict, seed: int, sigma
         if deadline is not None and time.perf_counter() > deadline:
             raise TimeoutError(f"the assimilation ran past its time budget ({opts['time_budget']:g} s)")
         ens.advance(float(t))
+        if keep_members:  # v3.6.0: the forecast (before this frame's readings), for the page's replay
+            fb, _ = ens.fields()
+            fu, fv = ch.velocity(ens.state.w)
+            trace["forecast_b"].append(fb.mean(axis=0))
+            trace["forecast_u"].append(fu.mean(axis=0))
+            trace["forecast_v"].append(fv.mean(axis=0))
+            trace["spread_u_forecast"].append(float(np.sqrt(np.mean(np.var(fu, axis=0, ddof=1)
+                                                                    + np.var(fv, axis=0, ddof=1)))))
         keep = np.abs(obs.times - t) <= 1e-12
         coords = obs.coords[keep]
         H = operator(ch.x, ch.y, ch.Lx, coords)
@@ -377,6 +389,8 @@ def _filter(view, obs: ObservationSet, ch: Channel, opts: dict, seed: int, sigma
         out["spread_u"].append(float(np.sqrt(np.mean(np.var(u, axis=0, ddof=1) + np.var(v, axis=0, ddof=1)))))
         out["spread_b"].append(float(np.sqrt(np.mean(np.var(b, axis=0, ddof=1)))))
         out["consistency"].append(stats["consistency"])
+        if keep_members:
+            trace["spread_field"].append(np.sqrt(np.var(u, axis=0, ddof=1) + np.var(v, axis=0, ddof=1)))
         if keep_members and t == times[-1]:
             out["members_end"] = (b, u, v)
         if keep_members and t in judged_times:  # v3.5.0: the sensor advice averages over the judged frames
@@ -384,6 +398,8 @@ def _filter(view, obs: ObservationSet, ch: Channel, opts: dict, seed: int, sigma
     for k in ("b", "u", "v"):
         out[k] = np.stack(out[k])
     out["times"] = times
+    if keep_members:
+        out["trace"] = {k: (np.stack(v) if k != "spread_u_forecast" else v) for k, v in trace.items()}
     return out
 
 
@@ -471,6 +487,7 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
     u = v = None
     members = None
     judged_members: list = []
+    trace: dict = {}
     try:
         if method == "lf":
             r = _lf_run(view, ch, times, int(opts["seed"]))
@@ -486,6 +503,7 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
             info.update(spread_u=r["spread_u"], spread_b=r["spread_b"], consistency=r["consistency"])
             members = r["members_end"]
             judged_members = r["members_judged"]
+            trace = dict(r["trace"], spread_u=r["spread_u"], consistency=r["consistency"])
             if verify:
                 info.update(_verdict_evidence(view, obs, ch, opts, r, sigma))
                 info.update(_advice(ch, obs, judged_members or ([members] if members is not None else []),
@@ -495,7 +513,7 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
         raise AssimilationFailed(f"低保真模型在 {ch.nx}×{ch.ny}、Ra {ch.Ra:.0e} 上发散了（{method}）：{exc}") from exc
     except TimeoutError as exc:
         raise AssimilationFailed(f"超出时间预算（{method}）：{exc}") from exc
-    result = ConvectionResult(method, ch.x, ch.y, times, b, u, v, 0.0, None, info, members, judged_members)
+    result = ConvectionResult(method, ch.x, ch.y, times, b, u, v, 0.0, None, info, members, judged_members, trace)
     H = operator(ch.x, ch.y, ch.Lx, obs.coords)
     index = np.searchsorted(times, obs.times - 1e-9)
     pred = np.asarray([H[k] @ b[index[k]].ravel() for k in range(len(obs))]).ravel()

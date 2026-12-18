@@ -620,9 +620,13 @@ class AppState:
                 raise RequestError("演示最多补测 8 次")
             try:
                 case = _da_demo(demo)
-                if added and case.problem.kind == "rayleigh_benard":
-                    raise ValueError("对流演示还不支持模拟补测：按建议加传感器个数重跑")
                 for k, x in enumerate(added):
+                    if case.problem.kind == "rayleigh_benard":  # v3.5.0: read the advised point from the truth
+                        px, py = (float(v) for v in x)
+                        if not (0.0 <= px < 4.0 and 0.0 < py < 1.0):
+                            raise ValueError("补测位置要在 [0, 4) × (0, 1) 内")
+                        case.obs = case.with_sensor(case.obs, (px, py), seed=k)
+                        continue
                     if case.problem.kind == "kolmogorov":
                         from .da_eval import with_sensor_2d
 

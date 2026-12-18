@@ -599,3 +599,116 @@ def run_convection_eval(folder: str | None = None, tol: float | None = None, wor
                "max_seconds_per_frame": max((r["seconds_per_frame"] for r in rows if r["seconds_per_frame"] is not None),
                                             default=None), "curve": curve}
     return {"tol": tol, "cases": rows, "summary": summary}
+
+
+# --- v3.5.0: convection active sensing, closed loop ----------------------------------------------------
+
+SENSING_CASES = (  # (layout, sensors, layout seed): under-observed and thin layouts at Ra 1e6
+    ("uniform", 16, 0), ("uniform", 16, 1), ("uniform", 16, 2),
+    ("eccentric", 64, 0), ("eccentric", 64, 1), ("eccentric", 64, 2),
+    ("occluded", 64, 0), ("occluded", 64, 1), ("occluded", 64, 2),
+    ("uniform", 32, 0), ("uniform", 32, 1), ("uniform", 32, 2),
+)
+SENSING_ADD = 4  # sensors added per strategy
+SENSING_FILTER_SEEDS = (0, 1)  # every reconstruction is the mean error over these EnKF seeds (one run is noisy)
+SENSING_RANDOM = 2  # random layouts per case; the case's random score is their median
+
+
+def sensing_row(spec: tuple, path: str | None = None, add: int = SENSING_ADD, seeds=SENSING_FILTER_SEEDS,
+                randoms: int = SENSING_RANDOM, tol: float | None = None) -> dict:
+    """One case of the closed loop: filter, plan ``add`` sensors by each strategy (from the filter's members,
+    before any truth is seen), read them from the hidden truth, filter again and score the velocity on the
+    judged frames (mean over ``seeds``). The advised strategy is also re-judged, for the verdict flips."""
+    from .convection_da import DEFAULTS as CDEF
+    from .convection_da import TOL as CTOL
+    from .convection_da import assimilate_convection, lf_channel
+    from .convection_sensing import ADVISED, plan
+    from .da_exam import convection_case
+
+    kind, sensors, seed = spec
+    tol = CTOL if tol is None else float(tol)
+    case = convection_case(path, 0, CONVECTION_WINDOW[0], CONVECTION_WINDOW[1], sensors, kind, seed=seed)
+    started = time.perf_counter()
+    base = assimilate_convection(case.problem, case.obs, "mf_enkf", {"seed": seeds[0]}, verify=True, tol=tol)
+    ch = lf_channel(case.problem, {})
+    sigma = float(np.median(case.obs.sigma()))
+    frames = base.member_frames or [base.members]
+    rng = np.random.default_rng(1000 + seed)
+    plans = {name: plan(name, ch, case.obs.sensors(), frames, add, sigma, CDEF["localization"], rng)
+             for name in ("hole", "variance", "gain")}
+    for r in range(randoms):
+        plans[f"random{r}"] = plan("random", ch, case.obs.sensors(), frames, add, sigma, CDEF["localization"], rng)
+
+    def error(obs, first=None):
+        errs = [first] if first is not None else []
+        for s in seeds[len(errs):]:
+            errs.append(case.score(assimilate_convection(case.problem, obs, "mf_enkf", {"seed": s}))["velocity_judged"])
+        return float(np.mean(errs))
+
+    row = {"name": case.name, "layout": kind, "sensors": int(len(case.obs.sensors())), "seed": seed, "add": add,
+           "state_before": base.info["verdict"]["state"]}
+    row["none"] = error(case.obs, case.score(base)["velocity_judged"])
+    for name, picks in plans.items():
+        obs = case.obs
+        for k, p in enumerate(picks):
+            obs = case.with_sensor(obs, p.point, seed=100 * seed + k)
+        row[name] = error(obs)
+        row[f"{name}_points"] = [p.point for p in picks]
+        row[f"{name}_gain"] = float(sum(p.gain or 0.0 for p in picks))
+        if name == ADVISED:
+            after = assimilate_convection(case.problem, obs, "mf_enkf", {"seed": seeds[0]}, verify=True, tol=tol)
+            row["state_after"] = after.info["verdict"]["state"]
+            row["false_verified_after"] = row["state_after"] == VERIFIED and \
+                case.score(after)["velocity_judged"] > tol
+    row["random"] = float(np.median([row[f"random{r}"] for r in range(randoms)]))
+    row["runtime"] = time.perf_counter() - started
+    return row
+
+
+def _sensing_job(args):
+    return sensing_row(*args)
+
+
+def run_convection_sensing_eval(cases=SENSING_CASES, add: int = SENSING_ADD, workers: int | None = None,
+                                progress=None, path: str | None = None) -> dict:
+    """Five strategies on every case: none, random (median of ``SENSING_RANDOM``), hole, variance, gain. Per
+    strategy: mean and median velocity error, cases where it beats no sensor and the random median, and for
+    the advised one the verdicts that turn VERIFIED (and whether any of those is false)."""
+    import os
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    from .convection_sensing import ADVISED
+    from .da_exam import synthetic_convection_file
+
+    path = path or synthetic_convection_file(1e6, fine=True)
+    jobs = [(spec, path, add) for spec in cases]
+    workers = workers or min(len(jobs), os.cpu_count() or 1)
+    start = time.perf_counter()
+    if workers <= 1:
+        rows = []
+        for job in jobs:
+            rows.append(_sensing_job(job))
+            if progress:
+                progress(rows[-1])
+    else:
+        done = {}
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_sensing_job, job): k for k, job in enumerate(jobs)}
+            for fut in as_completed(futures):
+                done[futures[fut]] = fut.result()
+                if progress:
+                    progress(done[futures[fut]])
+        rows = [done[k] for k in range(len(jobs))]
+    names = ("none", "random", "hole", "variance", "gain")
+    table = {}
+    for name in names:
+        errs = [r[name] for r in rows]
+        table[name] = {"mean": float(np.mean(errs)), "median": float(np.median(errs)),
+                       "beats_none": sum(r[name] < r["none"] for r in rows),
+                       "beats_random": sum(r[name] < r["random"] for r in rows),
+                       "best": sum(min(names, key=lambda n: r[n]) == name for r in rows)}
+    summary = {"cases": len(rows), "add": add, "advised": ADVISED, "table": table,
+               "flipped": sum(r["state_before"] != VERIFIED and r.get("state_after") == VERIFIED for r in rows),
+               "false_verified_after": sum(bool(r.get("false_verified_after")) for r in rows),
+               "wall_seconds": time.perf_counter() - start}
+    return {"cases": rows, "summary": summary}

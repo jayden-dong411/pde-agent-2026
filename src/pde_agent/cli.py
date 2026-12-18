@@ -752,6 +752,37 @@ def cmd_eval_da_kolmogorov(args) -> int:
     return 0
 
 
+def cmd_eval_da_sensing(args) -> int:
+    from .da_eval import run_convection_sensing_eval
+
+    names = {"none": "不补测", "random": "随机", "hole": "几何空洞", "variance": "速度方差", "gain": "G(s)"}
+
+    def show(r):
+        print(f"  {r['name']:<34} 种子 {r['seed']}  " + "  ".join(f"{names[k]} {r[k]:.3f}" for k in names)
+              + f"  判定 {r['state_before']} → {r.get('state_after')}")
+
+    print(f"对流补测闭环：每种策略补 {args.add} 个浮力传感器，从隐藏真值读数后重算，判定帧速度误差（两个滤波种子平均）")
+    try:
+        report = run_convection_sensing_eval(add=args.add, progress=show)
+    except (ImportError, OSError, ValueError) as exc:
+        print(f"评测跑不了：{exc}（读 HDF5 需要 pip install -e \".[well]\"）", file=sys.stderr)
+        return 1
+    s = report["summary"]
+    print(f"{'策略':<10}{'平均':>8}{'中位':>8}{'赢不补测':>10}{'赢随机':>8}{'最好':>6}")
+    for k, name in names.items():
+        t = s["table"][k]
+        print(f"{name:<10}{t['mean']:>8.3f}{t['median']:>8.3f}{t['beats_none']:>10}{t['beats_random']:>8}{t['best']:>6}")
+    print(f"agent 默认建议：{names[s['advised']]}；补测后翻成可信 {s['flipped']}/{s['cases']}，其中假可信 {s['false_verified_after']}；"
+          f"总耗时 {s['wall_seconds']:.0f} 秒")
+    if args.json:
+        Path(args.json).write_text(json.dumps({"sensing": report}, ensure_ascii=False, indent=2, default=float),
+                                   encoding="utf-8")
+    if args.gate and s["false_verified_after"]:
+        print("门禁：补测后出现假可信", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_eval_da_convection(args) -> int:
     from .da_eval import run_convection_eval
     from .identifiability import STATE_NAMES
@@ -804,6 +835,8 @@ def cmd_eval_da_convection(args) -> int:
 
 
 def cmd_eval_da(args) -> int:
+    if getattr(args, "convection", False) and getattr(args, "sensing", False):
+        return cmd_eval_da_sensing(args)
     if getattr(args, "convection", False):
         return cmd_eval_da_convection(args)
     if getattr(args, "kolmogorov", False):
@@ -1179,6 +1212,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--closure", choices=("cap", "smagorinsky"),
                    help="--convection：Ra 超过网格上限时的低保真（默认 cap = 降 Ra；smagorinsky = 真实 Ra 加涡粘，v3.4.0）")
     p.add_argument("--ra", type=float, nargs="+", help="--convection 不给 --data 时：合成数据的 Ra（默认 1e6 1e7；1e8 要先算约 3 分钟）")
+    p.add_argument("--sensing", action="store_true",
+                   help="和 --da --convection 一起：对流补测闭环，不补测 / 随机 / 几何空洞 / 速度方差 / G(s) 五组对照（v3.5.0，约 20 分钟）")
+    p.add_argument("--add", type=_positive_int, default=4, help="--sensing：每种策略补几个传感器（默认 4）")
     p.add_argument("--reps", type=_positive_int, default=100, help="--inversion 每个真值重复多少次噪声（默认 100）")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")
     p.set_defaults(func=cmd_eval)

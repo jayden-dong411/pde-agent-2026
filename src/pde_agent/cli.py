@@ -786,7 +786,9 @@ def cmd_eval_da_convection(args) -> int:
         print(f"{c['Ra']:>8.0e}{c['cases']:>5}{_fmt(c['velocity'], '.3f'):>8}{_fmt(c['lf'], '.3f'):>8}"
               f"{_fmt(c['gappy_pod'], '.3f'):>8}{c['verified']:>7.0%}{c['refused']:>13.0%}{c['unverified']:>8.0%}"
               f"{c['false_verified']:>7}{c['failed']:>7}")
-    print(f"EnKF 速度赢 LF：{s['beats_lf']}/{s['cases']}；三个基线全赢：{s['beats_all']}/{s['cases']}；"
+    print(f"EnKF 速度赢 LF：{s['beats_lf']}/{s['compared_lf']}；三个基线全赢：{s['beats_all']}/{s['compared_all']}"
+          + (f"（{s['baselines_failed']} 道有基线没算出来，不计入比较）" if s["baselines_failed"] else "") + "；"
+          f"agent 各轮合计 {s['agent_seconds']:.0f} 秒；"
           f"假可信：{s['false_verified']}/{s['verified']}；欠观测题被拒：{s['under_flagged']}/{s['under']}；"
           f"最慢每帧 {_fmt(s['max_seconds_per_frame'], '.2f')} 秒；总耗时 {s['wall_seconds']:.0f} 秒"
           + (f"；{s['failed']} 道没算完（低保真发散或超时，按拒答计）" if s["failed"] else ""))

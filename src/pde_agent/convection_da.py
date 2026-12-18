@@ -199,13 +199,32 @@ def _distance(p: np.ndarray, q: np.ndarray, Lx: float) -> np.ndarray:
     return np.hypot(dx, p[:, None, 1] - q[None, :, 1])
 
 
-def coverage_gap(ch: Channel, sensors: np.ndarray) -> tuple[float, list[float]]:
-    """The largest distance from a grid point to its nearest sensor (periodic in x), and that point."""
+PLATE_MARGIN = 0.05  # share of the channel height next to each plate where no sensor is recommended
+MIN_SPACING = 0.1  # a recommended sensor sits at least this far from every sensor already there
+
+
+def _installable(ch: Channel, pts: np.ndarray) -> np.ndarray:
+    """Points where a new buoyancy sensor is worth installing: not on (or hugging) the plates, where the boundary
+    conditions already fix the buoyancy and no-slip fixes the velocity (v3.4.1)."""
+    margin = PLATE_MARGIN * ch.Ly
+    return (pts[:, 1] >= margin) & (pts[:, 1] <= ch.Ly - margin)
+
+
+def coverage_gap(ch: Channel, sensors: np.ndarray) -> tuple[float, list[float] | None]:
+    """The largest distance from a grid point to its nearest sensor (periodic in x), and where to add a sensor
+    to close it. The gap is measured over the whole box as before (the verdict's coverage test is unchanged),
+    but a recommendation stays ``PLATE_MARGIN`` away from the plates, where the boundary conditions already
+    fix the buoyancy, and ``MIN_SPACING`` from every sensor (None when no such point exists). Before v3.4.1
+    the recommended point was often on a plate."""
     X, Y = np.meshgrid(ch.x, ch.y, indexing="ij")
     pts = np.c_[X.ravel(), Y.ravel()]
     d = _distance(pts, np.asarray(sensors, dtype=float), ch.Lx).min(axis=1)
-    k = int(np.argmax(d))
-    return float(d[k]), [float(pts[k, 0]), float(pts[k, 1])]
+    gap = float(d.max())
+    ok = _installable(ch, pts) & (d >= MIN_SPACING)
+    if not ok.any():
+        return gap, None
+    k = int(np.argmax(np.where(ok, d, -np.inf)))
+    return gap, [float(pts[k, 0]), float(pts[k, 1])]
 
 
 # --- the ensemble ----------------------------------------------------------------------------------------
@@ -309,7 +328,10 @@ _SPUN: dict = {}
 def _spun_up(ch: Channel, opts: dict, t: float) -> _Ensemble:
     """The LF ensemble run from its conducting starts to the first reading time; kept per process, so the
     held-out refits start from the same members."""
-    key = (ch.nx, ch.ny, ch.Ra, ch.Pr, ch.Lx, ch.Ly, ch.bottom, ch.top, int(opts["members"]), int(opts["seed"]), round(t, 9))
+    # the eddy-viscosity constant changes the dynamics, so it is part of the key (v3.4.1: two closures in one
+    # process used to share the first one's spun-up members)
+    key = (ch.nx, ch.ny, ch.Ra, ch.Pr, ch.Lx, ch.Ly, ch.bottom, ch.top, float(getattr(ch, "cs", 0.0)),
+           int(opts["members"]), int(opts["seed"]), round(t, 9))
     if key not in _SPUN:
         ens = _Ensemble(ch, int(opts["members"]), int(opts["seed"]))
         ens.advance(t)
@@ -489,9 +511,10 @@ def _verdict_evidence(view, obs, ch, opts, main: dict, sigma) -> dict:
     folds = int(opts["folds"])
     out = {"judged_from": float(t_judged[0])}
     gap, far = coverage_gap(ch, sensors)
+    hole = gap > float(opts["coverage"]) and far is not None
     out.update(coverage=gap, coverage_needed=float(opts["coverage"]),
-               recommend=far if gap > float(opts["coverage"]) else None,
-               recommend_why=f"补最大的空洞：那里离最近的传感器 {gap:.2f}" if gap > float(opts["coverage"]) else None)
+               recommend=far if hole else None,
+               recommend_why=f"补最大的空洞：那里离最近的传感器 {gap:.2f}" if hole else None)
     out["consistency_judged"] = float(np.sqrt(np.mean(np.asarray(main["consistency"])[judged] ** 2)))
     scale_u = float(np.sqrt(np.mean(main["u"][judged] ** 2 + main["v"][judged] ** 2)))
     out["spread_u_rel"] = float(np.sqrt(np.mean(np.asarray(main["spread_u"])[judged] ** 2))) / max(scale_u, 1e-12)
@@ -535,15 +558,17 @@ def _verdict_evidence(view, obs, ch, opts, main: dict, sigma) -> dict:
     return out
 
 
-def _disagreement(ch: Channel, members, obs: ObservationSet) -> list[float]:
-    """Where the members' velocity disagrees most at the last frame, away from the sensors already there."""
+def _disagreement(ch: Channel, members, obs: ObservationSet) -> list[float] | None:
+    """Where the members' velocity disagrees most at the last frame, away from the sensors already there and off
+    the plates (None when nowhere qualifies)."""
     _, u, v = members
     var = np.var(u, axis=0) + np.var(v, axis=0)
     X, Y = np.meshgrid(ch.x, ch.y, indexing="ij")
     pts = np.c_[X.ravel(), Y.ravel()]
-    near = _distance(pts, obs.sensors(), ch.Lx).min(axis=1) < 0.1
-    flat = var.ravel().copy()
-    flat[near] = -np.inf
+    ok = (_distance(pts, obs.sensors(), ch.Lx).min(axis=1) >= MIN_SPACING) & _installable(ch, pts)
+    if not ok.any():
+        return None
+    flat = np.where(ok, var.ravel(), -np.inf)
     k = int(np.argmax(flat))
     return [float(pts[k, 0]), float(pts[k, 1])]
 

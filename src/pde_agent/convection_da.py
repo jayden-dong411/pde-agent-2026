@@ -93,12 +93,19 @@ class AssimilationFailed(ValueError):
     callers that report bad input report this too; the exam records the case as UNVERIFIED (v3.2.1)."""
 
 
+def _opts(options: dict | None = None) -> dict:
+    opts = {**DEFAULTS, **(options or {})}
+    if opts.get("lf_n"):  # the 1-D spelling of the LF grid (problem.json "lf": {"n": 128}): n x (n/2 + 1)
+        opts.update(nx=int(opts["lf_n"]), ny=int(opts["lf_n"]) // 2 + 1)
+    return opts
+
+
 def lf_channel(problem, options: dict | None = None) -> Channel:
     """The LF model: the problem's box, plates and Pr on the coarse grid, at Ra = min(Ra, cap). A 64 x 33 grid
     cannot hold the thermal boundary layers above a few million (its central differences then grow grid-scale
     noise, and an ensemble of such members blows up after analyses), so the coarse model runs with the larger
     diffusivities of the capped Ra: an eddy-diffusivity LF, biased on purpose and stated in ``info``."""
-    opts = {**DEFAULTS, **(options or {})}
+    opts = _opts(options)
     c = coefficients(problem)
     nx, ny = int(opts["nx"]), int(opts["ny"])
     cs = float(opts["smagorinsky"]) if lf_closure(problem, opts) == "smagorinsky" else 0.0
@@ -107,13 +114,13 @@ def lf_channel(problem, options: dict | None = None) -> Channel:
 
 def ra_cap(options: dict | None = None) -> float:
     """The highest Ra a plain LF holds on this grid: ra_cap x ((ny - 1) / 32)^3, 3e6 on 64 x 33, 2.4e7 on 128 x 65."""
-    opts = {**DEFAULTS, **(options or {})}
+    opts = _opts(options)
     return float(opts["ra_cap"]) * ((int(opts["ny"]) - 1) / 32.0) ** 3
 
 
 def lf_closure(problem, options: dict | None = None) -> str | None:
     """None when the grid holds the problem's Ra; else the closure option ("smagorinsky" or "cap")."""
-    opts = {**DEFAULTS, **(options or {})}
+    opts = _opts(options)
     if coefficients(problem)["Ra"] <= ra_cap(opts):
         return None
     closure = str(opts["closure"])
@@ -124,8 +131,9 @@ def lf_closure(problem, options: dict | None = None) -> str | None:
 
 def lf_ra(problem, options: dict | None = None) -> float:
     """The Ra the LF runs at: the true Ra, except with the "cap" closure above the grid's cap (v3.2.0)."""
+    opts = _opts(options)
     Ra = coefficients(problem)["Ra"]
-    return min(Ra, ra_cap(options)) if lf_closure(problem, options) == "cap" else Ra
+    return min(Ra, ra_cap(opts)) if lf_closure(problem, opts) == "cap" else Ra
 
 
 def _check(problem: PDEProblem, obs: ObservationSet) -> PDEProblem:
@@ -136,7 +144,9 @@ def _check(problem: PDEProblem, obs: ObservationSet) -> PDEProblem:
         raise ValueError("readings need x, y and t")
     if "b" not in obs.variables and obs.variables != ("u",):
         raise ValueError("convection assimilation reads the buoyancy b")
-    _, (y0, y1) = view.domain
+    (x0, _), (y0, y1) = view.domain
+    if abs(x0) > 1e-12 or abs(y0) > 1e-12:
+        raise ValueError("convection assimilation requires domain starting at (0, 0)")
     if np.any(obs.coords[:, 1] < y0 - 1e-9) or np.any(obs.coords[:, 1] > y1 + 1e-9):
         raise ValueError(f"sensor heights must lie in [{y0}, {y1}]")
     if np.any(obs.times <= 0) or np.any(obs.times > view.t_final + 1e-9):
@@ -172,8 +182,10 @@ def to_grid(f: np.ndarray, x_src_n: int, y_src: np.ndarray, ch: Channel, walls: 
     keep = min(F.shape[-2], ch.nk)
     G = np.zeros(f.shape[:-2] + (ch.nk, f.shape[-1]), dtype=complex)
     G[..., :keep, :] = F[..., :keep, :]
-    if ch.nx // 2 < F.shape[-2] - 1:  # the new Nyquist mode of a real field must be real
-        G[..., ch.nx // 2, :] = G[..., ch.nx // 2, :].real
+    if x_src_n % 2 == 0 and ch.nx > x_src_n:  # upsampling: source Nyquist bin becomes an interior mode
+        G[..., x_src_n // 2, :] *= 0.5
+    if ch.nx // 2 < F.shape[-2] - 1:  # downsampling: new Nyquist mode of a real field must be real & doubled
+        G[..., ch.nx // 2, :] = 2.0 * G[..., ch.nx // 2, :].real
     g = np.fft.irfft(G * ch.nx, n=ch.nx, axis=-2)
     ys = np.r_[0.0, y_src, ch.Ly] if (y_src[0] > 1e-12 and y_src[-1] < ch.Ly - 1e-12) else np.asarray(y_src)
     if ys.size != y_src.size:
@@ -199,7 +211,7 @@ def _gaspari_cohn(r: np.ndarray) -> np.ndarray:
 
 
 def _distance(p: np.ndarray, q: np.ndarray, Lx: float) -> np.ndarray:
-    dx = np.abs(p[:, None, 0] - q[None, :, 0])
+    dx = np.mod(np.abs(p[:, None, 0] - q[None, :, 0]), Lx)
     dx = np.minimum(dx, Lx - dx)
     return np.hypot(dx, p[:, None, 1] - q[None, :, 1])
 
@@ -223,9 +235,17 @@ def coverage_gap(ch: Channel, sensors: np.ndarray) -> tuple[float, list[float] |
     the recommended point was often on a plate."""
     X, Y = np.meshgrid(ch.x, ch.y, indexing="ij")
     pts = np.c_[X.ravel(), Y.ravel()]
-    d = _distance(pts, np.asarray(sensors, dtype=float), ch.Lx).min(axis=1)
+    s = np.asarray(sensors, dtype=float).reshape(-1, 2)
+    ok = _installable(ch, pts)
+    if s.shape[0] == 0:
+        if not ok.any():
+            return math.inf, None
+        center = np.hypot(pts[:, 0] - 0.5 * ch.Lx, pts[:, 1] - 0.5 * ch.Ly)
+        k = int(np.argmin(np.where(ok, center, np.inf)))
+        return math.inf, [float(pts[k, 0]), float(pts[k, 1])]
+    d = _distance(pts, s, ch.Lx).min(axis=1)
     gap = float(d.max())
-    ok = _installable(ch, pts) & (d >= MIN_SPACING)
+    ok = ok & (d >= MIN_SPACING)
     if not ok.any():
         return gap, None
     k = int(np.argmax(np.where(ok, d, -np.inf)))
@@ -242,31 +262,33 @@ class _Ensemble:
         self.ch = ch
         self.state = ch.perturbed((members,), seed)
 
-    def advance(self, t: float) -> None:
+    def advance(self, t: float, deadline: float | None = None) -> None:
         """Run every member to t. An analysis can leave a member with a sharp increment that the explicit
         advection step does not survive: then the step is cut (CFL 0.15), and a member that still blows up is
         replaced by a copy of a surviving member (and counted)."""
         start = self.state.copy()
         try:
-            self.state = self.ch.run(start, [t])[-1]
+            self.state = self.ch.run(start, [t], deadline=deadline)[-1]
             return
         except FloatingPointError:
             pass
         try:
             with np.errstate(all="ignore"):
-                self.state = self.ch.run(start.copy(), [t], cfl=0.15, dt_max=0.01)[-1]
+                self.state = self.ch.run(start.copy(), [t], cfl=0.15, dt_max=0.01, deadline=deadline)[-1]
             return
         except FloatingPointError:
-            self._replace_blown(start, t)
+            self._replace_blown(start, t, deadline=deadline)
 
-    def _replace_blown(self, start, t) -> None:
+    def _replace_blown(self, start, t, deadline: float | None = None) -> None:
         m = start.b.shape[0]
         good, finals = [], {}
         for k in range(m):
+            if deadline is not None and time.perf_counter() > deadline:
+                raise TimeoutError("the Boussinesq run passed its time budget")
             one = type(start)(start.b[k], start.w[k], start.t)
             try:
                 with np.errstate(all="ignore"):
-                    finals[k] = self.ch.run(one, [t], cfl=0.15, dt_max=0.01)[-1]
+                    finals[k] = self.ch.run(one, [t], cfl=0.15, dt_max=0.01, deadline=deadline)[-1]
                 good.append(k)
             except FloatingPointError:
                 continue
@@ -318,6 +340,8 @@ def _enkf_update(ens: _Ensemble, H: sparse.csr_matrix, y: np.ndarray, sigma: np.
     Aa = Xa - ma
     sa = Aa.std(axis=0, ddof=1)
     Xa = ma + Aa * (1.0 + inflation * (sf - sa) / np.maximum(sa, 1e-12))
+    if not np.all(np.isfinite(Xa)):
+        raise FloatingPointError("the EnKF update produced non-finite values")
     ens.set(Xa[:, :nb].reshape(b.shape), Xa[:, nb:].reshape(w.shape))
     consistency = float(np.sqrt(np.mean(innovation**2 / (spread_obs**2 + sigma**2))))
     return {"innovation": innovation, "spread_obs": spread_obs, "consistency": consistency}
@@ -336,10 +360,11 @@ def _spun_up(ch: Channel, opts: dict, t: float) -> _Ensemble:
     # the eddy-viscosity constant changes the dynamics, so it is part of the key (v3.4.1: two closures in one
     # process used to share the first one's spun-up members)
     key = (ch.nx, ch.ny, ch.Ra, ch.Pr, ch.Lx, ch.Ly, ch.bottom, ch.top, float(getattr(ch, "cs", 0.0)),
+           float(getattr(ch, "prandtl_t", 1.0)), round(float(ch.y[1]), 12),
            int(opts["members"]), int(opts["seed"]), round(t, 9))
     if key not in _SPUN:
         ens = _Ensemble(ch, int(opts["members"]), int(opts["seed"]))
-        ens.advance(t)
+        ens.advance(t, deadline=opts.get("_deadline"))
         if len(_SPUN) > 4:
             _SPUN.clear()
         _SPUN[key] = ens.state.copy()
@@ -349,24 +374,29 @@ def _spun_up(ch: Channel, opts: dict, t: float) -> _Ensemble:
 
 
 def _filter(view, obs: ObservationSet, ch: Channel, opts: dict, seed: int, sigma: np.ndarray,
-            keep_members: bool = False) -> dict:
+            keep_members: bool = False, times: np.ndarray | None = None) -> dict:
     """Run the filter over all frames; returns the ensemble means (b, u, v) per frame, the velocity and buoyancy
     spreads, and the innovation statistics."""
     rng = np.random.default_rng(seed + 11)
-    ens = _spun_up(ch, opts, float(_frames(obs)[0]))
+    times = _frames(obs) if times is None else np.asarray(times, dtype=float)
+    rt = np.round(obs.times, 12)
+    ens = _spun_up(ch, opts, float(times[0]))
     X, Y = np.meshgrid(ch.x, ch.y, indexing="ij")
     grid_pts = np.c_[X.ravel(), Y.ravel()]
     c = float(opts["localization"])
     out = {"b": [], "u": [], "v": [], "spread_u": [], "spread_b": [], "consistency": [], "members_end": None,
            "members_judged": []}
     trace = {"forecast_b": [], "forecast_u": [], "forecast_v": [], "spread_u_forecast": [], "spread_field": []}
-    times = _frames(obs)
     judged_times = set(times[_judged(times, float(opts["judge_share"]))].tolist()) if keep_members else set()
     deadline = opts.get("_deadline")
-    for t in times:
+    progress = opts.get("_progress")
+    total_frames = int(times.size)
+    for idx_t, t in enumerate(times):
         if deadline is not None and time.perf_counter() > deadline:
             raise TimeoutError(f"the assimilation ran past its time budget ({opts['time_budget']:g} s)")
-        ens.advance(float(t))
+        if progress and keep_members and (idx_t == 0 or (idx_t + 1) % 5 == 0 or idx_t + 1 == total_frames):
+            progress("filter", f"滤波推进 {idx_t + 1}/{total_frames} 帧（{ch.nx}×{ch.ny}）")
+        ens.advance(float(t), deadline=deadline)
         if keep_members:  # v3.6.0: the forecast (before this frame's readings), for the page's replay
             fb, _ = ens.fields()
             fu, fv = ch.velocity(ens.state.w)
@@ -375,12 +405,16 @@ def _filter(view, obs: ObservationSet, ch: Channel, opts: dict, seed: int, sigma
             trace["forecast_v"].append(fv.mean(axis=0))
             trace["spread_u_forecast"].append(float(np.sqrt(np.mean(np.var(fu, axis=0, ddof=1)
                                                                     + np.var(fv, axis=0, ddof=1)))))
-        keep = np.abs(obs.times - t) <= 1e-12
-        coords = obs.coords[keep]
-        H = operator(ch.x, ch.y, ch.Lx, coords)
-        loc_xy = _gaspari_cohn(_distance(grid_pts, coords, ch.Lx) / c)
-        loc_yy = _gaspari_cohn(_distance(coords, coords, ch.Lx) / c)
-        stats = _enkf_update(ens, H, obs.values[keep], sigma[keep], loc_xy, loc_yy, float(opts["inflation"]), rng)
+        keep = rt == round(float(t), 12)
+        if keep.any():
+            coords = obs.coords[keep]
+            H = operator(ch.x, ch.y, ch.Lx, coords)
+            loc_xy = _gaspari_cohn(_distance(grid_pts, coords, ch.Lx) / c)
+            loc_yy = _gaspari_cohn(_distance(coords, coords, ch.Lx) / c)
+            stats = _enkf_update(ens, H, obs.values[keep], sigma[keep], loc_xy, loc_yy, float(opts["inflation"]), rng)
+            cons = stats["consistency"]
+        else:
+            cons = 0.0
         b, _ = ens.fields()
         u, v = ch.velocity(ens.state.w)
         out["b"].append(b.mean(axis=0))
@@ -388,7 +422,7 @@ def _filter(view, obs: ObservationSet, ch: Channel, opts: dict, seed: int, sigma
         out["v"].append(v.mean(axis=0))
         out["spread_u"].append(float(np.sqrt(np.mean(np.var(u, axis=0, ddof=1) + np.var(v, axis=0, ddof=1)))))
         out["spread_b"].append(float(np.sqrt(np.mean(np.var(b, axis=0, ddof=1)))))
-        out["consistency"].append(stats["consistency"])
+        out["consistency"].append(cons)
         if keep_members:
             trace["spread_field"].append(np.sqrt(np.var(u, axis=0, ddof=1) + np.var(v, axis=0, ddof=1)))
         if keep_members and t == times[-1]:
@@ -403,8 +437,8 @@ def _filter(view, obs: ObservationSet, ch: Channel, opts: dict, seed: int, sigma
     return out
 
 
-def _lf_run(view, ch: Channel, times: np.ndarray, seed: int) -> dict:
-    states = ch.run(ch.perturbed((), seed + 977), times)
+def _lf_run(view, ch: Channel, times: np.ndarray, seed: int, deadline: float | None = None) -> dict:
+    states = ch.run(ch.perturbed((), seed + 977), times, deadline=deadline)
     b, u, v = [], [], []
     for s in states:
         f = ch.fields(s)
@@ -416,10 +450,13 @@ def _lf_run(view, ch: Channel, times: np.ndarray, seed: int) -> dict:
 
 def _interp(obs: ObservationSet, ch: Channel, times: np.ndarray, plates: tuple[float, float]) -> np.ndarray:
     X, Y = np.meshgrid(ch.x, ch.y, indexing="ij")
+    rt = np.round(obs.times, 12)
     out = []
     for t in times:
-        keep = np.abs(obs.times - t) <= 1e-12
-        pts, vals = obs.coords[keep], obs.values[keep]
+        keep = rt == round(float(t), 12)
+        pts = obs.coords[keep].copy()
+        pts[:, 0] = np.mod(pts[:, 0], ch.Lx)
+        vals = obs.values[keep]
         # periodic images in x, and the plates as known values
         tiled = np.concatenate([pts + np.array([s, 0.0]) for s in (-ch.Lx, 0.0, ch.Lx)])
         tv = np.tile(vals, 3)
@@ -435,7 +472,7 @@ def _interp(obs: ObservationSet, ch: Channel, times: np.ndarray, plates: tuple[f
 def _gappy_pod(obs, ch: Channel, times, opts, sigma) -> dict:
     """POD of the LF ensemble's (b', u, v) snapshots, fitted per frame to its b readings."""
     m = int(opts["members"])
-    ens_states = ch.run(ch.perturbed((m,), int(opts["seed"]) + 5003), times)
+    ens_states = ch.run(ch.perturbed((m,), int(opts["seed"]) + 5003), times, deadline=opts.get("_deadline"))
     snaps = []
     for s in ens_states:
         f = ch.fields(s)
@@ -446,9 +483,10 @@ def _gappy_pod(obs, ch: Channel, times, opts, sigma) -> dict:
     r = int(min(int(opts["pod_modes"]), np.sum(sv > 1e-8 * sv[0])))
     basis, var = vt[:r], sv[:r] ** 2 / max(S.shape[0] - 1, 1)
     nb = ch.nx * ch.ny
+    rt = np.round(obs.times, 12)
     b, u, v = [], [], []
     for t in times:
-        keep = np.abs(obs.times - t) <= 1e-12
+        keep = rt == round(float(t), 12)
         H = operator(ch.x, ch.y, ch.Lx, obs.coords[keep])
         A = H @ basis[:, :nb].T
         s2 = sigma[keep] ** 2
@@ -470,17 +508,23 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}")
     start = time.perf_counter()
-    opts = {**DEFAULTS, **(options or {})}
-    if opts.get("lf_n"):  # the 1-D spelling of the LF grid (problem.json "lf": {"n": 128}): n x (n/2 + 1)
-        opts.update(nx=int(opts["lf_n"]), ny=int(opts["lf_n"]) // 2 + 1)
-    if opts.get("time_budget"):
+    opts = _opts(options)
+    if int(opts["members"]) < 2:
+        raise ValueError("members must be >= 2")
+    loc = float(opts["localization"])
+    if not (math.isfinite(loc) and loc > 0):
+        raise ValueError("localization must be positive")
+    infl = float(opts["inflation"])
+    if not (math.isfinite(infl) and 0.0 <= infl <= 1.0):
+        raise ValueError("inflation must be in [0, 1]")
+    if opts.get("time_budget") is not None:
         opts["_deadline"] = start + float(opts["time_budget"])
     view = _check(problem, obs)
     ch = lf_channel(view, opts)
     sigma = obs.sigma()
     if np.any(sigma <= 0):
         raise ValueError("readings need a noise level (sigma > 0)")
-    times = _frames(obs)
+    times, time_inv = np.unique(np.round(obs.times, 12), return_inverse=True)
     Ra = coefficients(view)["Ra"]
     info = {"nx": ch.nx, "ny": ch.ny, "frames": int(times.size), "Ra": Ra, "Ra_lf": ch.Ra, "Pr": ch.Pr,
             "closure": lf_closure(view, opts), "smagorinsky": ch.cs}
@@ -490,7 +534,7 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
     trace: dict = {}
     try:
         if method == "lf":
-            r = _lf_run(view, ch, times, int(opts["seed"]))
+            r = _lf_run(view, ch, times, int(opts["seed"]), deadline=opts.get("_deadline"))
             b, u, v = r["b"], r["u"], r["v"]
         elif method == "interp":
             b = _interp(obs, ch, times, (ch.bottom, ch.top))
@@ -498,7 +542,7 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
             r = _gappy_pod(obs, ch, times, opts, sigma)
             b, u, v = r["b"], r["u"], r["v"]
         else:
-            r = _filter(view, obs, ch, opts, int(opts["seed"]), sigma, keep_members=True)
+            r = _filter(view, obs, ch, opts, int(opts["seed"]), sigma, keep_members=True, times=times)
             b, u, v = r["b"], r["u"], r["v"]
             info.update(spread_u=r["spread_u"], spread_b=r["spread_b"], consistency=r["consistency"])
             members = r["members_end"]
@@ -515,8 +559,7 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
         raise AssimilationFailed(f"超出时间预算（{method}）：{exc}") from exc
     result = ConvectionResult(method, ch.x, ch.y, times, b, u, v, 0.0, None, info, members, judged_members, trace)
     H = operator(ch.x, ch.y, ch.Lx, obs.coords)
-    index = np.searchsorted(times, obs.times - 1e-9)
-    pred = np.asarray([H[k] @ b[index[k]].ravel() for k in range(len(obs))]).ravel()
+    pred = np.asarray([H[k] @ b[time_inv[k]].ravel() for k in range(len(obs))]).ravel()
     result.obs_misfit = float(np.sqrt(np.mean(((pred - obs.values) / sigma) ** 2)))
     result.runtime = time.perf_counter() - start
     info["seconds_per_frame"] = result.runtime / max(times.size, 1)
@@ -557,16 +600,18 @@ def _verdict_evidence(view, obs, ch, opts, main: dict, sigma) -> dict:
     count = 0
     vel_num = 0.0
     vel_den = float(np.sum(main["u"][judged] ** 2 + main["v"][judged] ** 2))
+    progress = opts.get("_progress")
     for k in range(folds):
+        if progress:
+            progress("verify", f"留出重跑 {k + 1}/{folds} 折（{ch.nx}×{ch.ny}）")
         out_mask = np.isin(index, order[k::folds])
         train = obs.subset(np.nonzero(~out_mask)[0])
-        r = _filter(view, train, ch, opts, int(opts["seed"]) + 101 * (k + 1), sigma[~out_mask])
-        same = np.isin(np.round(r["times"], 12), np.round(t_judged, 12))
-        vel_num += float(np.sum((r["u"][same] - main["u"][judged]) ** 2 + (r["v"][same] - main["v"][judged]) ** 2))
+        r = _filter(view, train, ch, opts, int(opts["seed"]) + 101 * (k + 1), sigma[~out_mask], times=times)
+        vel_num += float(np.sum((r["u"][judged] - main["u"][judged]) ** 2 + (r["v"][judged] - main["v"][judged]) ** 2))
         test = np.nonzero(out_mask & np.isin(np.round(obs.times, 12), np.round(t_judged, 12)))[0]
         if test.size == 0:
             continue
-        f_index = np.searchsorted(r["times"], obs.times[test] - 1e-9)
+        f_index = np.searchsorted(times, np.round(obs.times[test], 12) - 1e-9)
         H = operator(ch.x, ch.y, ch.Lx, obs.coords[test])
         pred = np.asarray([H[j] @ r["b"][f_index[j]].ravel() for j in range(test.size)]).ravel()
         num += float(np.sum((pred - obs.values[test]) ** 2 - sigma[test] ** 2))
@@ -628,11 +673,17 @@ def convection_verdict(result: ConvectionResult, tol: float | None = None) -> di
     gap, needed = info.get("coverage"), info.get("coverage_needed")
     reasons = []
     fits = consistency is not None and consistency <= CONSISTENCY_OK
-    covered = gap is not None and gap <= needed
+    covered = gap is not None and needed is not None and gap <= needed
     if not fits:
-        reasons.append(f"读数和集合预报对不上（新息 {consistency:.2f} 倍预报离散度 > {CONSISTENCY_OK:g}）：低保真模型跟不上这个流动")
+        if consistency is None:
+            reasons.append("缺少新息一致性统计，无法核对低保真模型是否跟得上")
+        else:
+            reasons.append(f"读数和集合预报对不上（新息 {consistency:.2f} 倍预报离散度 > {CONSISTENCY_OK:g}）：低保真模型跟不上这个流动")
     if not covered:
-        reasons.append(f"传感器没覆盖全域：有个点离最近的传感器 {gap:.2f}（> {needed:.2f}）")
+        if gap is None or needed is None:
+            reasons.append("缺少传感器空间覆盖度统计")
+        else:
+            reasons.append(f"传感器没覆盖全域：有个点离最近的传感器 {gap:.2f}（> {needed:.2f}）")
     if info.get("Ra_lf") is not None and info["Ra_lf"] < info.get("Ra", info["Ra_lf"]):
         reasons.append(f"粗网格 LF 分辨不了 Ra = {info['Ra']:.0e} 的边界层，只能按 Ra = {info['Ra_lf']:.0e} 运行"
                        "（相当于加了涡扩散）：模型本身有偏差，判定只看留出读数和集合的证据")

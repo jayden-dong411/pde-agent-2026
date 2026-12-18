@@ -198,11 +198,13 @@ class PDEProblem:
         if self.boundary not in BOUNDARY_KINDS:
             raise ValueError(f"boundary must be one of {BOUNDARY_KINDS}")
         if self.components is not None:
+            if isinstance(self.components, str):
+                raise ValueError("components must be a sequence of field names, not a string")
             self.components = tuple(str(c) for c in self.components)
             if not self.components or any(not re.fullmatch(r"[a-z][a-z0-9_]*", c) for c in self.components) \
                     or len(set(self.components)) != len(self.components):
                 raise ValueError("components must be distinct snake_case names")
-        self.coefficients = {str(k): float(v) for k, v in self.coefficients.items()}
+        self.coefficients = {str(k): float(v) for k, v in (self.coefficients or {}).items()}
         for name, value in self.coefficients.items():
             if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name) or name in _CONSTANTS or name in _FUNCTIONS:
                 raise ValueError(f"invalid coefficient name {name!r}")
@@ -343,6 +345,7 @@ class PDEProblem:
     def to_dict(self) -> dict[str, Any]:
         data = {f.name: getattr(self, f.name) for f in fields(self) if f.init}
         data["domain"] = [list(d) for d in self.domain]
+        data["coefficients"] = dict(self.coefficients)
         if self.initial_is_array:
             data["initial"] = list(self.initial)
         if self.initial_x is not None:

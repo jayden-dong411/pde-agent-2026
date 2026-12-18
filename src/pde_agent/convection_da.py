@@ -78,6 +78,8 @@ class ConvectionResult:
     runtime: float = 0.0
     obs_misfit: float | None = None
     info: dict = field(default_factory=dict)
+    members: tuple | None = field(default=None, repr=False)  # (b, u, v) of every member at the last frame (mf_enkf)
+    member_frames: list = field(default_factory=list, repr=False)  # the same (float32) at every judged frame
 
 
 # --- set-up ---------------------------------------------------------------------------------------------
@@ -352,8 +354,10 @@ def _filter(view, obs: ObservationSet, ch: Channel, opts: dict, seed: int, sigma
     X, Y = np.meshgrid(ch.x, ch.y, indexing="ij")
     grid_pts = np.c_[X.ravel(), Y.ravel()]
     c = float(opts["localization"])
-    out = {"b": [], "u": [], "v": [], "spread_u": [], "spread_b": [], "consistency": [], "members_end": None}
+    out = {"b": [], "u": [], "v": [], "spread_u": [], "spread_b": [], "consistency": [], "members_end": None,
+           "members_judged": []}
     times = _frames(obs)
+    judged_times = set(times[_judged(times, float(opts["judge_share"]))].tolist()) if keep_members else set()
     deadline = opts.get("_deadline")
     for t in times:
         if deadline is not None and time.perf_counter() > deadline:
@@ -375,6 +379,8 @@ def _filter(view, obs: ObservationSet, ch: Channel, opts: dict, seed: int, sigma
         out["consistency"].append(stats["consistency"])
         if keep_members and t == times[-1]:
             out["members_end"] = (b, u, v)
+        if keep_members and t in judged_times:  # v3.5.0: the sensor advice averages over the judged frames
+            out["members_judged"].append((b.astype(np.float32), u.astype(np.float32), v.astype(np.float32)))
     for k in ("b", "u", "v"):
         out[k] = np.stack(out[k])
     out["times"] = times
@@ -463,6 +469,8 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
     info = {"nx": ch.nx, "ny": ch.ny, "frames": int(times.size), "Ra": Ra, "Ra_lf": ch.Ra, "Pr": ch.Pr,
             "closure": lf_closure(view, opts), "smagorinsky": ch.cs}
     u = v = None
+    members = None
+    judged_members: list = []
     try:
         if method == "lf":
             r = _lf_run(view, ch, times, int(opts["seed"]))
@@ -477,15 +485,17 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
             b, u, v = r["b"], r["u"], r["v"]
             info.update(spread_u=r["spread_u"], spread_b=r["spread_b"], consistency=r["consistency"])
             members = r["members_end"]
+            judged_members = r["members_judged"]
             if verify:
                 info.update(_verdict_evidence(view, obs, ch, opts, r, sigma))
-                if members is not None and info.get("recommend") is None:
-                    info["recommend"] = _disagreement(ch, members, obs)
+                info.update(_advice(ch, obs, judged_members or ([members] if members is not None else []),
+                                    float(np.median(sigma)), float(opts["localization"]),
+                                    str(opts.get("sensing") or "")))
     except FloatingPointError as exc:
         raise AssimilationFailed(f"低保真模型在 {ch.nx}×{ch.ny}、Ra {ch.Ra:.0e} 上发散了（{method}）：{exc}") from exc
     except TimeoutError as exc:
         raise AssimilationFailed(f"超出时间预算（{method}）：{exc}") from exc
-    result = ConvectionResult(method, ch.x, ch.y, times, b, u, v, 0.0, None, info)
+    result = ConvectionResult(method, ch.x, ch.y, times, b, u, v, 0.0, None, info, members, judged_members)
     H = operator(ch.x, ch.y, ch.Lx, obs.coords)
     index = np.searchsorted(times, obs.times - 1e-9)
     pred = np.asarray([H[k] @ b[index[k]].ravel() for k in range(len(obs))]).ravel()
@@ -573,6 +583,22 @@ def _disagreement(ch: Channel, members, obs: ObservationSet) -> list[float] | No
     return [float(pts[k, 0]), float(pts[k, 1])]
 
 
+def _advice(ch: Channel, obs: ObservationSet, frames: list, sigma: float, localization: float,
+            strategy: str = "") -> dict:
+    """Where the next buoyancy sensor should go (v3.5.0, ``convection_sensing``): by ``strategy`` (default
+    ``convection_sensing.ADVISED``), with its expected share of velocity variance removed."""
+    from .convection_sensing import ADVISED, choose
+
+    if not frames:
+        return {}
+    pick = choose(strategy or ADVISED, ch, obs.sensors(), frames, sigma, localization)
+    if pick.point is None:
+        return {"recommend": None, "recommend_why": None}
+    why = pick.why
+    return {"recommend": pick.point, "recommend_why": why, "recommend_gain": pick.gain,
+            "recommend_strategy": pick.strategy}
+
+
 def convection_verdict(result: ConvectionResult, tol: float | None = None) -> dict:
     """Three states. VERIFIED: innovations consistent (rms <= CONSISTENCY_OK), sensors cover the box, held-out b error <= tol and
     the calibrated velocity spread <= tol / 2. CANDIDATE: consistent and the calibrated spread <= tol.
@@ -611,6 +637,7 @@ def convection_verdict(result: ConvectionResult, tol: float | None = None) -> di
     return {"state": state, "action": action, "tol": tol, "predicted": predicted, "held_out_b": held,
             "consistency": consistency, "coverage": gap, "coverage_needed": needed, "reasons": reasons,
             "recommend": info.get("recommend") if state != VERIFIED else None, "recommend_why": info.get("recommend_why"),
+            "recommend_gain": info.get("recommend_gain"), "recommend_strategy": info.get("recommend_strategy"),
             "judged_from": info.get("judged_from")}
 
 

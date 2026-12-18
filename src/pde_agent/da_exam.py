@@ -349,6 +349,33 @@ class ConvectionCase:
 
         return score(result, self.truth_on(result))
 
+    def with_sensor(self, obs: ObservationSet, point, seed: int = 0) -> ObservationSet:
+        """``obs`` plus one more buoyancy sensor at ``point`` = (x, y), read from the hidden truth at every reading
+        time with the same noise as the others (v3.5.0: the exam's "install it and measure again")."""
+        from . import the_well
+        from .convection_da import operator
+
+        x0, y0 = float(point[0]), float(point[1])
+        nx = self.frames["b"].shape[1]
+        x = np.arange(nx) * the_well.LX / nx
+        ys = np.r_[0.0, self.y, the_well.LY]
+        H = operator(x, ys, the_well.LX, np.array([[x0, y0]]))
+        c = self.problem.coefficients
+        times = np.unique(np.round(obs.times, 12))
+        index = [int(np.argmin(np.abs(self.times - t))) for t in times]
+        clean = []
+        for k in index:
+            f = self.frames["b"][k]
+            padded = np.concatenate([np.full((nx, 1), c["bottom"]), f, np.full((nx, 1), c["top"])], axis=1)
+            clean.append(float((H @ padded.ravel())[0]))
+        sigma = float(np.median(obs.sigma()))
+        rng = np.random.default_rng(seed + 104729 + int(1000 * x0) * 7 + int(1000 * y0))
+        values = np.asarray(clean) + rng.normal(0.0, sigma, len(clean))
+        coords = np.vstack([obs.coords, np.tile([x0, y0], (len(times), 1))])
+        noise = obs.noise_std if np.ndim(obs.noise_std) == 0 else np.r_[obs.sigma(), np.full(len(times), sigma)]
+        return ObservationSet(coords, np.r_[obs.values, values], np.r_[obs.times, times], noise, obs.variables,
+                              dict(obs.meta))
+
 
 def layout_box(kind: str, m: int, seed: int = 0, Lx: float = 4.0, Ly: float = 1.0, margin: float = 0.04) -> np.ndarray:
     """Sensor positions in [0, Lx) x [margin, Ly - margin]. ``uniform``: a jittered grid about Lx/Ly times wider

@@ -1979,8 +1979,16 @@ function rbShow(r) {
   $("da-reasons").replaceChildren(...rep.reasons.map((l) => el("p", { class: "hint" }, l)));
   const rec = rep.recommendation, box = $("da-rec");
   box.classList.toggle("hidden", !rec);
-  if (rec) box.replaceChildren(el("span", {}, `建议下一个浮力传感器放在 (x, y) = (${fmt(rec.x)}, ${fmt(rec.y)})：${v.recommend_why || ""}`),
-    el("span", { class: "hint" }, "演示里可以多给几个传感器再算一次"));
+  if (rec) {
+    const parts = [el("span", {}, `建议下一个浮力传感器放在 (x, y) = (${fmt(rec.x)}, ${fmt(rec.y)})：${v.recommend_why || ""}`)];
+    if (r.demo) {  // v3.5.0: the closed loop: read the advised point from the hidden truth and assimilate again
+      const b = el("button", { type: "button", class: "plain-btn" }, "在这里模拟补测并重算");
+      b.addEventListener("click", () => { if (da.running) return; da.added.push([rec.x, rec.y]); daRun(true); });
+      parts.push(b);
+    }
+    if (da.added.length) parts.push(el("span", { class: "hint" }, `已模拟补测 ${da.added.length} 次`));
+    box.replaceChildren(...parts);
+  }
 }
 
 function da2Show(r) {

@@ -60,10 +60,13 @@ def _da_demo(demo: dict):
         from .da_exam import convection_case
 
         sensors, seed = int(demo.get("sensors", 64)), int(demo.get("seed", 0))
+        ra = float(demo.get("ra", 1e6))
         if not 8 <= sensors <= 256 or not 0 <= seed <= 9999:
             raise ValueError("对流传感器 8 到 256 个，种子 0 到 9999")
-        # the synthetic Ra 1e6 file (own solver, The Well's layout; cached after the first time)
-        return convection_case(None, 0, 20.0, 30.0, sensors, layout, seed=seed)
+        if not (math.isfinite(ra) and 1e4 <= ra <= 1e9):
+            raise ValueError("Ra 必须在 1e4 到 1e9 之间")
+        # the synthetic file (own solver, The Well's layout; cached after the first time)
+        return convection_case(None, 0, 20.0, 30.0, sensors, layout, seed=seed, Ra=ra)
     if equation == "kolmogorov":
         from .da_exam import kolmogorov_case
 
@@ -98,16 +101,16 @@ def da_report_json(report, obs, case=None) -> dict:
     x = result.x
     reading_times = np.unique(np.round(obs.times, 12))
     pick = reading_times[np.unique(np.linspace(0, reading_times.size - 1, DA_FRAMES - 1).round().astype(int))]
-    times = np.concatenate([[result.times[0]], pick])
+    times = pick if abs(pick[0] - result.times[0]) <= 1e-12 else np.concatenate([[result.times[0]], pick])
     std = report.std()
     frames = []
     for t in times:
         level = int(np.argmin(np.abs(result.times - t)))
         tt = np.full_like(x, t)
         u = result.at(x, tt)
-        lf = np.array([np.interp(t, result.times, result.lf[:, i]) for i in range(x.size)])
+        lf = None if result.lf is None else np.array([np.interp(t, result.times, result.lf[:, i]) for i in range(x.size)])
         near = np.abs(obs.times - t) <= 1e-9 * max(1.0, abs(t))
-        frame = {"t": float(t), "u": _list(u), "lf": _list(lf),
+        frame = {"t": float(t), "u": _list(u), "lf": None if lf is None else _list(lf),
                  "std": None if std is None else _list(std[level]),
                  "readings": [[float(a), float(b)] for a, b in zip(obs.coords[near, 0], obs.values[near])]}
         if case is not None:
@@ -218,10 +221,12 @@ def _likelihood_zoom(problem, obs, inv, points: int = 41) -> dict | None:
 def inversion_json(inv, obs, case=None, problem=None) -> dict:
     """v3.6.0: the alpha inversion in the 稀疏同化 tab: the profile likelihood curve with both 95% intervals, the
     space-time field at the estimate with the readings, and (demo, hidden until revealed) the true alpha."""
+    from .inversion import CHI2_95
     from .inversion import STATE_NAMES as INV_NAMES
 
     out = {"kind": "inversion", "dim": 1, "demo": case is not None, "inversion": inv.to_dict(),
            "state_name": INV_NAMES.get(inv.state, inv.state), "text": inv.text(),
+           "level": float(CHI2_95 * inv.inflate),
            "grid": [float(a) for a in inv.grid], "curve": [float(c) for c in inv.curve],
            "points": np.round(np.c_[obs.coords[:, 0], obs.times, obs.values], 4).tolist(), "readings": len(obs),
            "sensors": [float(v) for v in obs.sensors()[:, 0]]}
@@ -258,37 +263,57 @@ def da_report_json_convection(report, obs, case=None) -> dict:
     the page keeps hidden until the user reveals them. A grid finer than 64 columns is sent every other column."""
     from .convection_da import DEFAULTS as CDEF
     from .convection_da import MIN_SPACING, PLATE_MARGIN, _distance, _judged, _lf_run, lf_channel
+    from .convection_sensing import expected_gain
 
     result = report.result
     nx, ny = int(result.x.size), int(result.y.size)
     step = max(1, nx // 64)
     truth = case.truth_on(result) if case is not None else None
+    lf_opts = {"nx": nx, "ny": ny}
+    if result.info.get("closure") == "smagorinsky":
+        lf_opts["closure"] = "smagorinsky"
+        if result.info.get("smagorinsky"):
+            lf_opts["smagorinsky"] = float(result.info["smagorinsky"])
     lf = None
+    ch = None
     try:  # the free LF run for comparison (seed of the filter's own spin-up; a few seconds)
-        ch = lf_channel(report.problem, {"nx": nx, "ny": ny})
+        ch = lf_channel(report.problem, lf_opts)
         lf = _lf_run(report.problem, ch, result.times, 0)
     except (ValueError, FloatingPointError):
         lf = None
+    gain_map = None
+    if ch is not None and (result.member_frames or result.members is not None):
+        try:
+            mframes = result.member_frames or [result.members]
+            g = expected_gain(ch, mframes, float(np.median(obs.sigma())), float(CDEF["localization"]))
+            gain_map = _grid3(g.reshape(nx, ny), step)
+        except (ValueError, FloatingPointError):
+            gain_map = None
     tr = result.trace or {}
     frames = []
     for f, t in enumerate(result.times):
         near = np.abs(obs.times - t) <= 1e-9 * max(1.0, abs(t))
-        frame = {"t": float(t), "b": _grid3(result.b[f], step), "v": _grid3(result.v[f], step),
+        frame = {"t": float(t), "b": _grid3(result.b[f], step), "u": _grid3(result.u[f], step),
+                 "v": _grid3(result.v[f], step),
                  "readings": np.round(np.c_[obs.coords[near], obs.values[near]], 4).tolist()}
         if tr:
             frame.update(fb=_grid3(tr["forecast_b"][f], step), fv=_grid3(tr["forecast_v"][f], step),
                          db=_grid3(result.b[f] - tr["forecast_b"][f], step),
                          dv=_grid3(result.v[f] - tr["forecast_v"][f], step),
                          spread=_grid3(tr["spread_field"][f], step))
+            if "forecast_u" in tr:
+                frame.update(fu=_grid3(tr["forecast_u"][f], step),
+                             du=_grid3(result.u[f] - tr["forecast_u"][f], step))
         if lf is not None:
-            frame.update(lf_v=_grid3(lf["v"][f], step), lf_b=_grid3(lf["b"][f], step))
+            frame.update(lf_v=_grid3(lf["v"][f], step), lf_u=_grid3(lf["u"][f], step), lf_b=_grid3(lf["b"][f], step))
         if truth is not None:
-            frame.update(truth_v=_grid3(truth["v"][f], step), truth_b=_grid3(truth["b"][f], step))
+            frame.update(truth_v=_grid3(truth["v"][f], step), truth_u=_grid3(truth["u"][f], step),
+                         truth_b=_grid3(truth["b"][f], step))
         frames.append(frame)
     X, Y = np.meshgrid(result.x, result.y, indexing="ij")
     dist = _distance(np.c_[X.ravel(), Y.ravel()], obs.sensors(), float(result.x[-1] + result.x[1] - result.x[0])).min(axis=1)
     v = result.info["verdict"]
-    judged = _judged(result.times, CDEF["judge_share"])
+    judged = _judged(result.times, float(result.info.get("judge_share", CDEF["judge_share"])))
     curves = {"t": [float(t) for t in result.times], "judged_from": int(judged[0]),
               "consistency": [round(float(c), 4) for c in tr.get("consistency", [])],
               "spread_forecast": [round(float(c), 5) for c in tr.get("spread_u_forecast", [])],
@@ -302,10 +327,11 @@ def da_report_json_convection(report, obs, case=None) -> dict:
     out = {"dim": 2, "kind": "rayleigh_benard", "nx": nx, "ny": ny, "step": step,
            "Lx": float(result.x[-1] + result.x[1] - result.x[0]), "Ly": float(result.y[-1]), "y": _list(result.y),
            "frames": frames, "curves": curves, "dist": _grid3(dist.reshape(nx, ny), step),
-           "sensors": obs.sensors().tolist(), "readings": len(obs), "text": report.text(),
+           "gain_map": gain_map, "sensors": obs.sensors().tolist(), "readings": len(obs), "text": report.text(),
            "report": report.to_dict(), "demo": case is not None, "method": result.method, "verdict": v,
            "seconds_per_frame": result.info["seconds_per_frame"], "runtime": result.runtime,
-           "Ra": float(result.info["Ra"]), "noise": float(np.median(obs.sigma())),
+           "Ra": float(result.info["Ra"]), "Ra_lf": float(result.info.get("Ra_lf", result.info["Ra"])),
+           "closure": result.info.get("closure"), "noise": float(np.median(obs.sigma())),
            "plates": [round(float(report.problem.coefficients.get("bottom", 1.0)), 4),
                       round(float(report.problem.coefficients.get("top", 0.0)), 4)],
            "margin": PLATE_MARGIN, "spacing": MIN_SPACING}
@@ -725,6 +751,20 @@ class AppState:
 
         Demo: ``added`` lists sensor positions read afterwards from the hidden truth (the "simulate" button).
         The truth only scores the answer after the verdict, and is drawn for comparison."""
+        if payload.get("async"):
+            return self.assimilate_job(payload)
+        return self._assimilate_sync(payload)
+
+    def assimilate_job(self, payload: dict) -> dict:
+        """Start an assimilation as an async job with live progress and cancel."""
+        timeout = self._timeout(payload) if payload.get("timeout") is not None else max(self.job_timeout * 5, 600.0)
+        try:
+            job = self.jobs.start_inline("assimilate", lambda progress: self._assimilate_sync(payload, progress), timeout)
+        except Busy as exc:
+            raise RequestError("正在运行另一个任务：等它完成，或者先点“取消”", HTTPStatus.CONFLICT) from exc
+        return {"job": job.to_dict()}
+
+    def _assimilate_sync(self, payload: dict, progress=None) -> dict:
         from . import observation
         from .da_eval import with_sensor
 
@@ -735,78 +775,93 @@ class AppState:
             raise RequestError("预算必须是整数") from exc
         if not 1 <= budget <= 6:
             raise RequestError("预算是 1 到 6 轮")
-        case, lf_coefficients, options = None, None, {}
-        if payload.get("source", "demo") == "demo":
-            demo = payload.get("demo") or {}
-            added = payload.get("added") or []
-            if not isinstance(added, list):
-                raise RequestError("补测位置要是列表")
-            if len(added) > 8:  # before any reading is drawn (v3.1.1: checked only after all of them)
-                raise RequestError("演示最多补测 8 次")
-            try:
-                case = _da_demo(demo)
-                for k, x in enumerate(added):
-                    if case.problem.kind == "rayleigh_benard":  # v3.5.0: read the advised point from the truth
-                        px, py = (float(v) for v in x)
-                        if not (0.0 <= px < 4.0 and 0.0 < py < 1.0):
-                            raise ValueError("补测位置要在 [0, 4) × (0, 1) 内")
-                        case.obs = case.with_sensor(case.obs, (px, py), seed=k)
-                        continue
-                    if case.problem.kind == "kolmogorov":
-                        from .da_eval import with_sensor_2d
-
-                        px, py = (float(v) for v in x)
-                        if not (0.0 <= px < 2 * math.pi and 0.0 <= py < 2 * math.pi):
-                            raise ValueError("补测位置要在 [0, 2π) × [0, 2π) 内")
-                        case.obs = with_sensor_2d(case, case.obs, px, py, added=k)
-                        continue
-                    x = float(x)
-                    if not 0.0 < x < 1.0:
-                        raise ValueError("补测位置要在 (0, 1) 内")
-                    case.obs = with_sensor(case, case.obs, x, added=k)
-            except (TypeError, ValueError) as exc:
-                raise RequestError(f"算例参数不对：{exc}") from exc
-            problem, obs, lf_coefficients = case.problem, case.obs, case.lf_coefficients
-        else:
-            try:
-                spec = payload.get("problem")
-                spec = json.loads(spec) if isinstance(spec, str) else spec
-                if not isinstance(spec, dict):
-                    raise ValueError("题目要是 JSON 对象")
-                inner = spec.get("problem", spec)
-                problem = PDEProblem.from_dict(inner)
-                lf_coefficients = (spec.get("lf") or {}).get("coefficients") if "problem" in spec else None
-                options = dict(spec.get("options") or {}) if "problem" in spec else {}
-                text = str(payload.get("csv") or "")
-                if len(text) > 400_000:
-                    raise ValueError("读数太多（CSV 最多 400 KB）")
-                obs = observation.from_csv_text(text)  # text, never a file name (v3.1.1)
-            except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
-                raise RequestError(f"读不了题目或读数：{exc}") from exc
-        # its own lock, not the app's: a 2-D run takes a minute or two, and the other pages (stats, settings,
-        # chat, exploration) must keep answering meanwhile (v3.1.1). One assimilation at a time
         if not self._da_lock.acquire(blocking=False):
             raise RequestError("正在同化另一道题：等它完成再试", HTTPStatus.CONFLICT)
-        if (payload.get("demo") or {}).get("equation") == "inversion" and payload.get("source", "demo") == "demo":
-            from .inversion import invert_alpha
-
-            try:
-                return inversion_json(invert_alpha(problem, obs), obs, case, problem)
-            except (ValueError, FloatingPointError) as exc:
-                raise RequestError(f"反演失败：{exc}") from exc
-            finally:
-                self._da_lock.release()
+        prev_progress = self.agent.progress
+        if progress is not None:
+            self.agent.progress = progress
         try:
-            report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options)
-        except (ValueError, FloatingPointError) as exc:
-            raise RequestError(f"同化失败：{exc}") from exc
+            case, lf_coefficients, options = None, None, {}
+            is_demo = payload.get("source", "demo") == "demo"
+            if is_demo:
+                demo = payload.get("demo") or {}
+                added = payload.get("added") or []
+                if not isinstance(added, list):
+                    raise RequestError("补测位置要是列表")
+                if len(added) > 8:  # before any reading is drawn (v3.1.1: checked only after all of them)
+                    raise RequestError("演示最多补测 8 次")
+                try:
+                    if progress is not None and demo.get("equation") in ("rayleigh_benard", "kolmogorov"):
+                        progress({"stage": "setup", "text": "正在准备算例与真值数据（首次生成合成文件约一两分钟）……"})
+                    case = _da_demo(demo)
+                    if case.problem.kind == "rayleigh_benard":
+                        if demo.get("closure") in ("cap", "smagorinsky"):
+                            options["closure"] = demo["closure"]
+                        if demo.get("sensing") in ("hole", "variance", "gain"):
+                            options["sensing"] = demo["sensing"]
+                    for k, x in enumerate(added):
+                        if case.problem.kind == "rayleigh_benard":  # v3.5.0: read the advised point from the truth
+                            px, py = (float(v) for v in x)
+                            (x0, x1), (y0, y1) = case.problem.domain
+                            if not (x0 <= px < x1 and y0 < py < y1):
+                                raise ValueError(f"补测位置要在 [{x0:g}, {x1:g}) × ({y0:g}, {y1:g}) 内")
+                            case.obs = case.with_sensor(case.obs, (px, py), seed=k)
+                            continue
+                        if case.problem.kind == "kolmogorov":
+                            from .da_eval import with_sensor_2d
+
+                            px, py = (float(v) for v in x)
+                            (x0, x1), (y0, y1) = case.problem.domain
+                            if not (x0 <= px < x1 and y0 <= py < y1):
+                                raise ValueError(f"补测位置要在 [{x0:g}, {x1:g}) × [{y0:g}, {y1:g}) 内")
+                            case.obs = with_sensor_2d(case, case.obs, px, py, added=k)
+                            continue
+                        x = float(x)
+                        x0, x1 = case.problem.domain[0]
+                        if not x0 < x < x1:
+                            raise ValueError(f"补测位置要在 ({x0:g}, {x1:g}) 内")
+                        case.obs = with_sensor(case, case.obs, x, added=k)
+                except (ImportError, TypeError, ValueError) as exc:
+                    raise RequestError(f"算例参数不对：{exc}") from exc
+                problem, obs, lf_coefficients = case.problem, case.obs, case.lf_coefficients
+            else:
+                try:
+                    spec = payload.get("problem")
+                    spec = json.loads(spec) if isinstance(spec, str) else spec
+                    if not isinstance(spec, dict):
+                        raise ValueError("题目要是 JSON 对象")
+                    inner = spec.get("problem", spec)
+                    problem = PDEProblem.from_dict(inner)
+                    lf_coefficients = (spec.get("lf") or {}).get("coefficients") if "problem" in spec else None
+                    options = dict(spec.get("options") or {}) if "problem" in spec else {}
+                    text = str(payload.get("csv") or "")
+                    if len(text) > 400_000:
+                        raise ValueError("读数太多（CSV 最多 400 KB）")
+                    obs = observation.from_csv_text(text)  # text, never a file name (v3.1.1)
+                except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                    raise RequestError(f"读不了题目或读数：{exc}") from exc
+            want_inversion = (is_demo and (payload.get("demo") or {}).get("equation") == "inversion") or bool(payload.get("inversion"))
+            if want_inversion:
+                from .inversion import invert_alpha
+
+                try:
+                    if progress is not None:
+                        progress({"stage": "inversion", "text": "正在扫描 α 剖面似然曲线……"})
+                    return inversion_json(invert_alpha(problem, obs), obs, case, problem)
+                except (ValueError, FloatingPointError) as exc:
+                    raise RequestError(f"反演失败：{exc}") from exc
+            try:
+                report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options)
+            except (ValueError, FloatingPointError) as exc:
+                raise RequestError(f"同化失败：{exc}") from exc
+            if problem.kind == "rayleigh_benard":
+                return da_report_json_convection(report, obs, case)
+            if problem.kind == "kolmogorov":
+                return da_report_json_2d(report, obs, case)
+            return da_report_json(report, obs, case)
         finally:
+            self.agent.progress = prev_progress
             self._da_lock.release()
-        if problem.kind == "rayleigh_benard":
-            return da_report_json_convection(report, obs, case)
-        if problem.kind == "kolmogorov":
-            return da_report_json_2d(report, obs, case)
-        return da_report_json(report, obs, case)
 
     @staticmethod
     def _da_tol(payload: dict) -> float | None:
@@ -1207,7 +1262,8 @@ def make_handler(state: AppState):
             routes = {"/api/solve": state.solve, "/api/ask": state.ask, "/api/settings": state.save_settings,
                       "/api/preview": state.preview, "/api/chat": state.chat,
                       "/api/cloud": state.save_cloud, "/api/cloud/sync": state.sync_cloud,
-                      "/api/explore": state.explore, "/api/assimilate": state.assimilate}
+                      "/api/explore": state.explore, "/api/assimilate": state.assimilate,
+                      "/api/assimilate/start": state.assimilate_job}
             route = routes.get(self.path)
             cancel = _CANCEL.fullmatch(self.path)
             if cancel:

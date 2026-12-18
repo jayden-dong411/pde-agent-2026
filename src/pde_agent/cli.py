@@ -278,7 +278,7 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
         try:
             report = agent.assimilate(problem, obs, args.tol, args.budget, lf_spec.get("coefficients"), options,
                                       loso=args.loso)
-        except ValueError as exc:
+        except (ValueError, FloatingPointError) as exc:
             print(f"同化失败：{exc}", file=sys.stderr)
             return 1
         print(report.text())
@@ -290,12 +290,25 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
             row["true_error"] = case.score(report.result)["space_time"]
             print(f"  （隐藏真值打分：全时空相对误差 {row['true_error']:.3g}）")
         rows.append(row)
-        if case is None or report.recommendation is None or step == args.add or problem.kind != "heat":
+        if case is None or report.recommendation is None or step == args.add:
             break
-        from .da_eval import with_sensor
+        if problem.kind == "rayleigh_benard":
+            px, py = report.recommendation.x, report.recommendation.y
+            obs = case.with_sensor(obs, (px, py), seed=step)
+            print(f"  （演示：在 (x, y) = ({px:.3g}, {py:.3g}) 从隐藏真值读一组浮力，重新交给 agent）")
+        elif problem.kind == "kolmogorov":
+            from .da_eval import with_sensor_2d
 
-        obs = with_sensor(case, obs, report.recommendation.x, added=step)
-        print(f"  （演示：在 x = {report.recommendation.x:.3g} 从隐藏真值读一组带噪读数，重新交给 agent）")
+            px, py = report.recommendation.x, report.recommendation.y
+            obs = with_sensor_2d(case, obs, px, py, added=step)
+            print(f"  （演示：在 (x, y) = ({px:.3g}, {py:.3g}) 从隐藏真值读一组涡量，重新交给 agent）")
+        elif problem.kind == "heat":
+            from .da_eval import with_sensor
+
+            obs = with_sensor(case, obs, report.recommendation.x, added=step)
+            print(f"  （演示：在 x = {report.recommendation.x:.3g} 从隐藏真值读一组带噪读数，重新交给 agent）")
+        else:
+            break
     if args.out and problem.kind == "rayleigh_benard":
         r = report.result
         np.savez(args.out, x=r.x, y=r.y, t=r.times, b=r.b, u=r.u, v=r.v)
@@ -763,7 +776,7 @@ def cmd_eval_da_sensing(args) -> int:
 
     print(f"对流补测闭环：每种策略补 {args.add} 个浮力传感器，从隐藏真值读数后重算，判定帧速度误差（两个滤波种子平均）")
     try:
-        report = run_convection_sensing_eval(add=args.add, progress=show)
+        report = run_convection_sensing_eval(add=args.add, progress=show, path=getattr(args, "data", None))
     except (ImportError, OSError, ValueError) as exc:
         print(f"评测跑不了：{exc}（读 HDF5 需要 pip install -e \".[well]\"）", file=sys.stderr)
         return 1
@@ -784,9 +797,14 @@ def cmd_eval_da_sensing(args) -> int:
 
 
 def cmd_eval_da_convection(args) -> int:
+    import math
+
     from .da_eval import run_convection_eval
     from .identifiability import STATE_NAMES
 
+    if args.ra and any(not (math.isfinite(r) and r > 0) for r in args.ra):
+        print("--ra 必须是正数", file=sys.stderr)
+        return 2
     where = f"The Well 文件（{args.data}）" if args.data else "自己求解器生成的合成文件（The Well 同样格式）"
     lf_n = args.lf_n or 64
     mode = (f"agent 从 {lf_n}×{lf_n // 2 + 1} 起步，覆盖够但不可信时加密到 128×65" if args.agent
@@ -835,6 +853,9 @@ def cmd_eval_da_convection(args) -> int:
 
 
 def cmd_eval_da(args) -> int:
+    if getattr(args, "sensing", False) and not getattr(args, "convection", False):
+        print("--sensing 需要搭配 --convection 使用（例：pde-agent eval --da --convection --sensing）", file=sys.stderr)
+        return 2
     if getattr(args, "convection", False) and getattr(args, "sensing", False):
         return cmd_eval_da_sensing(args)
     if getattr(args, "convection", False):

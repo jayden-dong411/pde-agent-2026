@@ -172,7 +172,10 @@ class DAReport:
             if r.predicted is not None:
                 parts.append(f"预测误差 {r.predicted:.3g}")
             if r.misfit is not None and math.isfinite(r.misfit):
-                parts.append(f"读数拟合 {r.misfit:.3g}σ")
+                if self.problem.kind == "rayleigh_benard":
+                    parts.append(f"新息一致性 {r.misfit:.3g}")
+                else:
+                    parts.append(f"读数拟合 {r.misfit:.3g}σ")
             if r.lf_change is not None:
                 parts.append(f"LF 加密一倍的变化 {r.lf_change:.2g}")
             lines.append(f"  第 {k} 轮：{'，'.join(parts)} → {r.decision}")
@@ -191,8 +194,8 @@ class DAReport:
                     "misfit": self.verdict.evidence.misfit, "r_star": self.verdict.evidence.r_star,
                     "r_need": self.verdict.evidence.r_need, "reasons": self.verdict.reasons},
                 "recommendation": None if rec is None else {
-                    "x": rec.x, "y": getattr(rec, "y", None), "predicted_before": rec.predicted_before,
-                    "predicted_after": rec.predicted_after}}
+                    "x": rec.x, "y": getattr(rec, "y", None), "why": getattr(rec, "why", None),
+                    "predicted_before": rec.predicted_before, "predicted_after": rec.predicted_after}}
 
 
 # --- the loop -------------------------------------------------------------------------------------------
@@ -224,7 +227,7 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
     if view.kind == "kolmogorov":
         return _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started)
     if view.kind == "rayleigh_benard":
-        return _convection(view, obs, tol, options, memory, say, started, budget)
+        return _convection(view, obs, tol, options, memory, say, started, budget, start_lf_n=start_lf_n)
     tol = TOL if tol is None else float(tol)  # None: the default of the problem's own kind (2-D has its own)
     if view.kind == "burgers":
         return _burgers(view, obs, tol, lf_coefficients, options, memory, say, started)
@@ -306,6 +309,8 @@ def _burgers(view, obs, tol, lf_coefficients, options, memory, say, started) -> 
 
     opts = dict(options or {})
     windows = int(opts.pop("windows", 4))
+    if windows < 1:
+        raise ValueError("windows must be >= 1")
     say("assimilate", "Burgers：先用一个窗口（全时段）同化")
     single = assimilate_burgers(view, obs, lf_coefficients, {**opts, "nt": int(opts.get("nt", 64)) * windows})
     rounds = [DARound(int(single.info.get("lf_n", START_LF_N)), "candidate", None, None, single.obs_misfit, None,
@@ -367,7 +372,8 @@ def _convection_grid(nx: int) -> dict:
     return {"nx": int(nx), "ny": int(nx) // 2 + 1}
 
 
-def _convection(view, obs, tol, options, memory, say, started, budget: int = BUDGET) -> DAReport:
+def _convection(view, obs, tol, options, memory, say, started, budget: int = BUDGET,
+                start_lf_n: int | None = None) -> DAReport:
     """Rayleigh-Benard: only the buoyancy is read; the LF ensemble filter infers the velocity, and the verdict on
     the last frames is built from held-out sensors (see ``convection_da``).
 
@@ -376,32 +382,48 @@ def _convection(view, obs, tol, options, memory, say, started, budget: int = BUD
     ``max_lf_n``, default 128 x 65) and go again. When the sensors leave a hole, ask for a sensor instead: a finer
     model cannot see where nobody measures. A blown-up LF also moves to the finer grid."""
     from .convection_da import TOL as CTOL
-    from .convection_da import AssimilationFailed, assimilate_convection, coefficients, lf_ra
+    from .convection_da import AssimilationFailed, assimilate_convection, coefficients, lf_ra, ra_cap
     from .kolmogorov_da import SensorAdvice
 
     tol = CTOL if tol is None else float(tol)
     opts = dict(options or {})
-    nx = int(opts.pop("lf_n", 0) or opts.get("nx") or 64)
+    nx = int(start_lf_n or opts.pop("lf_n", 0) or opts.get("nx") or 64)
+    ny_first = opts.pop("ny", None)
     max_nx = int(opts.pop("max_lf_n", 0) or 128)
     budget = max(1, int(budget))
+    total_budget = opts.get("time_budget")
+    deadline = (started + float(total_budget)) if total_budget is not None else None
     rounds, result, v = [], None, None
     answers = []  # (result, verdict) of every round that produced an answer
     for k in range(budget):
-        grid = _convection_grid(nx)
+        grid = _convection_grid(nx) if (k > 0 or ny_first is None) else {"nx": nx, "ny": int(ny_first)}
         say("assimilate", f"第 {k + 1} 轮：Rayleigh–Bénard，只测浮力，{grid['nx']}×{grid['ny']} 低保真集合卡尔曼滤波反推速度")
         can_refine = 2 * nx <= max_nx and k + 1 < budget
+        round_opts = {**opts, **grid, "_progress": say}
+        if deadline is not None:
+            rem = deadline - time.perf_counter()
+            if rem <= 0:
+                exc = AssimilationFailed(f"超出时间预算（{total_budget:g} s）")
+                exc.lf_n, exc.rounds = nx, len(rounds) + 1
+                if result is not None:
+                    rounds.append(DARound(nx, UNVERIFIED, None, None, math.nan, None,
+                                          f"{grid['nx']}×{grid['ny']} 超出时间预算，保留上一轮答案"))
+                    break
+                raise exc
+            round_opts["time_budget"] = rem
         try:
-            result = assimilate_convection(view, obs, "mf_enkf", {**opts, **grid}, verify=True, tol=tol)
+            result = assimilate_convection(view, obs, "mf_enkf", round_opts, verify=True, tol=tol)
         except AssimilationFailed as exc:
-            if result is not None:  # the finer LF blew up: keep the coarser answer
+            is_timeout = isinstance(exc.__cause__, TimeoutError) or "超出时间预算" in str(exc)
+            if result is not None:  # keep the previous working answer
+                why_stop = "超出时间预算" if is_timeout else "的低保真发散了"
                 rounds.append(DARound(nx, UNVERIFIED, None, None, math.nan, None,
-                                      f"{grid['nx']}×{grid['ny']} 的低保真发散了，保留上一轮 {nx // 2}×{nx // 4 + 1} 的答案（{exc}）"))
-                nx //= 2
+                                      f"{grid['nx']}×{grid['ny']} {why_stop}，保留上一轮 {result.info['nx']}×{result.info['ny']} 的答案（{exc}）"))
                 break
-            if not can_refine:
-                if rounds:  # every grid tried blew up: say which, for the exam's row
+            if is_timeout or not can_refine:
+                if rounds:  # every grid tried failed: say which, for the exam's row
                     exc = AssimilationFailed(f"{'、'.join(f'{r.lf_n}×{r.lf_n // 2 + 1}' for r in rounds)} 和 "
-                                             f"{grid['nx']}×{grid['ny']} 的低保真都发散了（{exc}）")
+                                             f"{grid['nx']}×{grid['ny']} 都未能完成（{exc}）")
                 exc.lf_n, exc.rounds = nx, len(rounds) + 1
                 raise exc
             rounds.append(DARound(nx, UNVERIFIED, None, None, math.nan, None,
@@ -423,23 +445,25 @@ def _convection(view, obs, tol, options, memory, say, started, budget: int = BUD
         # refining only pays when the finer LF can run the true Ra: on The Well's Ra 1e8 a 128 x 65 LF still runs
         # capped (2.4e7), was worse than 64 x 33 and blew up on 4 of 12 cases (v3.3.0 real-data trial)
         Ra = coefficients(view)["Ra"]
-        fine_ra = lf_ra(view, {**opts, **_convection_grid(2 * nx)})
-        if can_refine and fine_ra >= Ra:
+        fine_grid = _convection_grid(2 * nx)
+        fine_cap = ra_cap({**opts, **fine_grid})
+        fine_ra = lf_ra(view, {**opts, **fine_grid})
+        if can_refine and fine_cap >= Ra:
             rounds.append(DARound(nx, v["state"], v["predicted"], v["held_out_b"], consistency, None,
                                   f"{where}：传感器覆盖了全域但还不可信，怀疑低保真太粗，加密到 {2 * nx}×{nx + 1}"))
             nx *= 2
             continue
         if can_refine:
-            why = (f"加密到 {2 * nx}×{nx + 1} 也只能按 Ra = {fine_ra:.1e} 运行（真实 Ra = {Ra:.0e}），"
-                   "换来的仍是有偏的模型，不加密")
+            why = (f"加密到 {2 * nx}×{nx + 1} 的网格上限也只有 Ra = {fine_cap:.1e}（真实 Ra = {Ra:.0e}，"
+                   f"运行 Ra = {fine_ra:.1e}），换来的仍是有偏的模型，不加密")
         else:
             why = "已是最细的低保真网格" if 2 * nx > max_nx else "轮数用完"
         rounds.append(DARound(nx, v["state"], v["predicted"], v["held_out_b"], consistency, None, f"{where}：{why}，停"))
         break
-    # hand back the answer the agent's own verdict rates best (state first, then the smaller error estimate): a
-    # finer LF is not better by itself (on The Well's Ra 1e6 some 128 x 65 answers were worse than 64 x 33)
+    # hand back the answer the agent's own verdict rates best (state first, then actionable over mismatch, then smaller error)
     rank = {VERIFIED: 2, CANDIDATE: 1}
     best = max(answers, key=lambda a: (rank.get(a[1]["state"], 0),
+                                       1 if a[1]["action"] != MODEL_MISMATCH else 0,
                                        -(a[1]["predicted"] if a[1]["predicted"] is not None else math.inf)))
     picked = None
     if best[0] is not result:

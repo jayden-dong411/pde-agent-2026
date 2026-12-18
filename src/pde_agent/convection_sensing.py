@@ -109,7 +109,9 @@ def _gain(ch, anomalies, sigma: float, localization: float, points: np.ndarray, 
             loc = _gaspari_cohn(_distance(grid, points[sl], ch.Lx) / localization)
             cu = (Au.T @ bs) / (m - 1) * loc
             cv = (Av.T @ bs) / (m - 1) * loc
-            total[sl] += (w[:, None] * (cu**2 + cv**2)).sum(axis=0) / (var + sigma**2) / var_u
+            denom = var + sigma**2
+            numer = (w[:, None] * (cu**2 + cv**2)).sum(axis=0)
+            total[sl] += np.divide(numer, denom, out=np.zeros_like(denom, dtype=float), where=denom > 0) / var_u
     return total / max(len(anomalies), 1)
 
 
@@ -124,10 +126,14 @@ def _assimilate_one(ch, anomalies, k: int, point: np.ndarray, sigma: float, loca
         m = Ab.shape[0]
         bs = Ab[:, k].copy()
         var = float(bs @ bs) / (m - 1)
-        alpha = 1.0 / (1.0 + np.sqrt(sigma**2 / (var + sigma**2)))
+        denom = var + sigma**2
+        if var <= 0.0 or denom <= 0.0:
+            out.append((Ab, Au, Av))
+            continue
+        alpha = 1.0 / (1.0 + np.sqrt(sigma**2 / denom))
         new = []
         for A in (Ab, Au, Av):
-            K = (A.T @ bs) / (m - 1) / (var + sigma**2) * loc
+            K = (A.T @ bs) / (m - 1) / denom * loc
             new.append(A - alpha * np.outer(bs, K))
         out.append(tuple(new))
     return out
@@ -139,10 +145,17 @@ def expected_gain(ch, frames, sigma: float, localization: float, points: np.ndar
     such tuple), for every grid point or for ``index`` into the flat grid (with their ``points``)."""
     if isinstance(frames, tuple):
         frames = [frames]
+    X, Y = np.meshgrid(ch.x, ch.y, indexing="ij")
+    grid = np.c_[X.ravel(), Y.ravel()]
     if index is None:
-        X, Y = np.meshgrid(ch.x, ch.y, indexing="ij")
-        points = np.c_[X.ravel(), Y.ravel()]
-        index = np.arange(points.shape[0])
+        if points is not None:
+            raise ValueError("points requires index into the flat grid")
+        points = grid
+        index = np.arange(grid.shape[0])
+    else:
+        index = np.asarray(index, dtype=int)
+        if points is None:
+            points = grid[index]
     return _gain(ch, _anomalies(ch, frames), sigma, localization, points, index)
 
 

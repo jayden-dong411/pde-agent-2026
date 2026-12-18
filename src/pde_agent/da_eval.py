@@ -462,7 +462,8 @@ def convection_row(spec: tuple, path: str | None = None, tol: float | None = Non
                                            {**options, **_convection_grid(lf_n or 64)}, verify=True, tol=tol)
     except AssimilationFailed as exc:  # v3.2.1: the LF blew up or the time ran out: no answer, so refused
         result = None
-        row.update(lf_n=int(getattr(exc, "lf_n", row["lf_n"])), rounds=int(getattr(exc, "rounds", 1)))
+        row.update(lf_n=int(getattr(exc, "lf_n", row["lf_n"])), rounds=int(getattr(exc, "rounds", 1)),
+                   grids=[int(getattr(exc, "lf_n", row["lf_n"]))])
         row.update(failed=str(exc), state=UNVERIFIED, action="model_mismatch", predicted=None, held_out_b=None,
                    consistency=None, coverage=None, velocity=None, velocity_judged=None, b=None, b_judged=None,
                    runtime=time.perf_counter() - started, seconds_per_frame=None)
@@ -503,8 +504,9 @@ def well_specs(folder: str, trajectories: int = 5) -> list[tuple[str, tuple]]:
 
     from .the_well import open_file
 
-    files = sorted(Path(folder).expanduser().rglob("rayleigh_benard_*.hdf5"))
-    tests = [f for f in files if "test" in f.parts] or files
+    root = Path(folder).expanduser()
+    files = sorted(root.rglob("rayleigh_benard_*.hdf5"))
+    tests = [f for f in files if "test" in f.relative_to(root).parts] or files
     specs = []
     for f in tests:
         n = min(trajectories, open_file(f).trajectories)
@@ -594,7 +596,7 @@ def run_convection_eval(folder: str | None = None, tol: float | None = None, wor
                "baselines_failed": sum(bool(r["baselines_failed"]) for r in rows),
                "agent_seconds": sum(r["runtime"] for r in rows),
                "failed": sum(r["failed"] is not None for r in rows),
-               "refined": sum(r["lf_n"] > 64 for r in rows), "lf_n": lf_n or 64, "agent": agent,
+               "refined": sum(len(r.get("grids", [])) > 1 for r in rows), "lf_n": lf_n or 64, "agent": agent,
                "closure": closure or "cap",
                "max_seconds_per_frame": max((r["seconds_per_frame"] for r in rows if r["seconds_per_frame"] is not None),
                                             default=None), "curve": curve}
@@ -615,13 +617,14 @@ SENSING_RANDOM = 2  # random layouts per case; the case's random score is their 
 
 
 def sensing_row(spec: tuple, path: str | None = None, add: int = SENSING_ADD, seeds=SENSING_FILTER_SEEDS,
-                randoms: int = SENSING_RANDOM, tol: float | None = None) -> dict:
+                randoms: int = SENSING_RANDOM, tol: float | None = None,
+                budget: float | None = CONVECTION_BUDGET) -> dict:
     """One case of the closed loop: filter, plan ``add`` sensors by each strategy (from the filter's members,
     before any truth is seen), read them from the hidden truth, filter again and score the velocity on the
     judged frames (mean over ``seeds``). The advised strategy is also re-judged, for the verdict flips."""
     from .convection_da import DEFAULTS as CDEF
     from .convection_da import TOL as CTOL
-    from .convection_da import assimilate_convection, lf_channel
+    from .convection_da import AssimilationFailed, assimilate_convection, lf_channel
     from .convection_sensing import ADVISED, plan
     from .da_exam import convection_case
 
@@ -629,7 +632,8 @@ def sensing_row(spec: tuple, path: str | None = None, add: int = SENSING_ADD, se
     tol = CTOL if tol is None else float(tol)
     case = convection_case(path, 0, CONVECTION_WINDOW[0], CONVECTION_WINDOW[1], sensors, kind, seed=seed)
     started = time.perf_counter()
-    base = assimilate_convection(case.problem, case.obs, "mf_enkf", {"seed": seeds[0]}, verify=True, tol=tol)
+    base = assimilate_convection(case.problem, case.obs, "mf_enkf", {"seed": seeds[0], "time_budget": budget},
+                                 verify=True, tol=tol)
     ch = lf_channel(case.problem, {})
     sigma = float(np.median(case.obs.sigma()))
     frames = base.member_frames or [base.members]
@@ -639,27 +643,40 @@ def sensing_row(spec: tuple, path: str | None = None, add: int = SENSING_ADD, se
     for r in range(randoms):
         plans[f"random{r}"] = plan("random", ch, case.obs.sensors(), frames, add, sigma, CDEF["localization"], rng)
 
-    def error(obs, first=None):
+    def error(obs, first=None, verify_first=False):
         errs = [first] if first is not None else []
-        for s in seeds[len(errs):]:
-            errs.append(case.score(assimilate_convection(case.problem, obs, "mf_enkf", {"seed": s}))["velocity_judged"])
-        return float(np.mean(errs))
+        first_res = None
+        for idx, s in enumerate(seeds[len(errs):]):
+            do_verify = verify_first and idx == 0 and first is None
+            res = assimilate_convection(case.problem, obs, "mf_enkf", {"seed": s, "time_budget": budget},
+                                        verify=do_verify, tol=tol if do_verify else None)
+            if do_verify:
+                first_res = res
+            errs.append(case.score(res)["velocity_judged"])
+        return float(np.mean(errs)), first_res
 
     row = {"name": case.name, "layout": kind, "sensors": int(len(case.obs.sensors())), "seed": seed, "add": add,
            "state_before": base.info["verdict"]["state"]}
-    row["none"] = error(case.obs, case.score(base)["velocity_judged"])
+    row["none"], _ = error(case.obs, case.score(base)["velocity_judged"])
     for name, picks in plans.items():
         obs = case.obs
         for k, p in enumerate(picks):
             obs = case.with_sensor(obs, p.point, seed=100 * seed + k)
-        row[name] = error(obs)
+        try:
+            err, after = error(obs, verify_first=(name == ADVISED))
+        except AssimilationFailed:
+            err, after = float("nan"), None
+        row[name] = err
         row[f"{name}_points"] = [p.point for p in picks]
         row[f"{name}_gain"] = float(sum(p.gain or 0.0 for p in picks))
         if name == ADVISED:
-            after = assimilate_convection(case.problem, obs, "mf_enkf", {"seed": seeds[0]}, verify=True, tol=tol)
-            row["state_after"] = after.info["verdict"]["state"]
-            row["false_verified_after"] = row["state_after"] == VERIFIED and \
-                case.score(after)["velocity_judged"] > tol
+            if after is not None:
+                row["state_after"] = after.info["verdict"]["state"]
+                row["false_verified_after"] = row["state_after"] == VERIFIED and \
+                    case.score(after)["velocity_judged"] > tol
+            else:
+                row["state_after"] = UNVERIFIED
+                row["false_verified_after"] = False
     row["random"] = float(np.median([row[f"random{r}"] for r in range(randoms)]))
     row["runtime"] = time.perf_counter() - started
     return row

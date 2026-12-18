@@ -775,7 +775,7 @@ y2' = -y1</textarea>
     </div>
     <div class="da-controls" id="da-demo">
       <div class="field"><label for="da-eq">方程</label>
-        <select id="da-eq"><option value="heat">热方程</option><option value="burgers">黏性 Burgers</option><option value="kolmogorov">2D Kolmogorov 流（Re 1000）</option><option value="rayleigh_benard">Rayleigh–Bénard 对流（Ra 1e6，只测浮力）</option><option value="inversion">热方程 α 反演（似然曲线）</option></select></div>
+        <select id="da-eq"><option value="heat">热方程</option><option value="burgers">黏性 Burgers</option><option value="kolmogorov">2D Kolmogorov 流（Re 1000）</option><option value="rayleigh_benard">Rayleigh–Bénard 对流（只测浮力）</option><option value="inversion">热方程 α 反演（似然曲线）</option></select></div>
       <div class="field"><label for="da-layout">布点</label>
         <select id="da-layout"><option value="uniform">均匀</option><option value="random">随机</option><option value="eccentric">偏心（挤在前 30%）</option><option value="occluded">中间有缺口</option></select></div>
       <div class="field"><label for="da-sensors">传感器</label><input type="number" id="da-sensors" value="6" min="1" max="20"></div>
@@ -784,18 +784,29 @@ y2' = -y1</textarea>
         <select id="da-me"><option value="0">无（模型准确）</option><option value="0.3" selected>+30%</option><option value="-0.3">−30%</option></select></div>
       <div class="field hidden" id="da-steady-row"><label for="da-steady">读数时段</label>
         <label class="check"><input type="checkbox" id="da-steady"> 只在接近稳态时读（t ∈ (10, 12]）</label></div>
+      <div class="field hidden" id="da-ra-row"><label for="da-ra">Rayleigh 数</label>
+        <select id="da-ra"><option value="1e6" selected>Ra 1e6</option><option value="1e7">Ra 1e7</option><option value="1e8">Ra 1e8</option></select></div>
+      <div class="field hidden" id="da-closure-row"><label for="da-closure">高 Ra 闭合</label>
+        <select id="da-closure"><option value="cap" selected>降 Ra（稳健）</option><option value="smagorinsky">Smagorinsky 涡粘</option></select></div>
+      <div class="field hidden" id="da-sensing-row"><label for="da-sensing">补测策略</label>
+        <select id="da-sensing"><option value="hole" selected>几何空洞（默认）</option><option value="variance">速度方差</option><option value="gain">G(s) 期望收益</option></select></div>
     </div>
     <div class="da-data hidden" id="da-data">
       <div class="field"><label for="da-problem">题目 JSON <span>· 问题本身，或 {"problem": …, "lf": {"coefficients": …}}</span></label>
         <textarea id="da-problem" spellcheck="false" placeholder='{"problem": {"kind": "heat", "domain": [[0, 1]], "t_final": 0.5, "coefficients": {"alpha": 0.05}, "initial": "sin(pi*x)", "boundary_value": "0"}}'></textarea></div>
-      <div class="field"><label for="da-csv">读数 CSV <span>· 表头 x,t,value[,sigma]</span></label>
+      <div class="field"><label for="da-csv">读数 CSV <span>· 表头 x,t,value[,sigma]（2D 为 x,y,t,value[,sigma]）</span></label>
         <textarea id="da-csv" spellcheck="false" placeholder="x,t,value,sigma&#10;0.25,0.1,0.61,0.01&#10;…"></textarea></div>
+      <div class="da-controls" style="grid-column: 1 / -1">
+        <button type="button" class="plain-btn" id="da-fill-sample">填入示例 JSON + CSV</button>
+        <label class="check"><input type="checkbox" id="da-data-inv"> 反演热扩散系数 α（扫剖面似然曲线）</label>
+      </div>
     </div>
     <div class="da-controls">
-      <div class="field"><label for="da-tol">精度要求 <span id="da-tol-note">· 全时空相对 L2</span></label><input type="number" id="da-tol" value="0.1" min="0.001" max="1" step="0.01"></div>
-      <div class="field"><label for="da-budget">预算</label>
+      <div class="field" id="da-tol-field"><label for="da-tol">精度要求 <span id="da-tol-note">· 全时空相对 L2</span></label><input type="number" id="da-tol" value="0.1" min="0.001" max="1" step="0.01"></div>
+      <div class="field" id="da-budget-field"><label for="da-budget">预算</label>
         <select id="da-budget"><option value="1">1 轮</option><option value="2">2 轮</option><option value="3" selected>3 轮</option><option value="4">4 轮</option><option value="6">6 轮</option></select></div>
       <button type="button" class="go" id="da-go">交给 agent 同化</button>
+      <button type="button" class="plain-btn hidden" id="da-cancel">取消</button>
     </div>
     <p class="status hidden" id="da-status" role="status"></p>
     <p class="alert hidden" id="da-error" role="alert"></p>
@@ -804,6 +815,7 @@ y2' = -y1</textarea>
       <div class="da-summary" id="da-summary"></div>
       <ol class="da-timeline" id="da-timeline" aria-label="agent 的决策过程"></ol>
       <div class="da-step hidden" id="da-step"></div>
+      <div class="da-compare hidden" id="da-rounds"></div>
       <div class="da-diag" id="da-diag"></div>
       <div class="stats" id="da-stats"></div>
       <div class="da-sec"><h3>过程</h3><span class="hint">鼠标停在图上看数值</span></div>
@@ -1877,11 +1889,29 @@ function setupCloud() {
 // (forecast -> correction -> analysis, round by round), what it concluded (diagnostics against their thresholds,
 // in plain words), and only when the user asks, the hidden truth that grades that conclusion.
 const da = { source: "demo", added: [], pending: [], data: null, frame: 0, running: false, revealed: false,
-  prev: null, layer: "field", variable: "b", focus: null, playing: null, speed: 1, step: null };
+  prev: null, layer: "field", variable: "b", focus: null, pin: null, hover: null, playing: null, speed: 1,
+  step: null, jobId: null, errScale: false };
 const DA_STATES = { verified: ["可信", "ok"], candidate: ["候选", "warn"], unverified: ["拒答", "bad"],
   identified: ["可辨识", "ok"], weak: ["弱可辨识", "warn"], unidentifiable: ["不可辨识", "bad"] };
 const DA_ACTIONS = { done: "完成", refine_lf: "加密低保真", request_sensor: "请求补测", model_mismatch: "模型对不上读数",
-  no_verdict: "无法判定", budget: "预算用完" };
+  no_verdict: "无法判定", out_of_budget: "预算用完" };
+
+function syncDaControls() {
+  const isDemo = da.source === "demo";
+  const eq = $("da-eq").value, rb = eq === "rayleigh_benard", two = eq === "kolmogorov" || rb, inv = isDemo ? eq === "inversion" : $("da-data-inv").checked;
+  if (isDemo) {
+    $("da-me-row").classList.toggle("hidden", eq !== "burgers");
+    $("da-steady-row").classList.toggle("hidden", eq !== "inversion");
+    $("da-ra-row").classList.toggle("hidden", !rb);
+    $("da-closure-row").classList.toggle("hidden", !rb);
+    $("da-sensing-row").classList.toggle("hidden", !rb);
+    const ecc = $("da-layout").querySelector('option[value="eccentric"]');
+    if (ecc) ecc.textContent = rb ? "偏心（挤在左侧 25%）" : two ? "偏心（挤在左下 1/4）" : "偏心（挤在前 30%）";
+  }
+  $("da-tol-field").classList.toggle("hidden", inv);
+  $("da-budget-field").classList.toggle("hidden", inv || (isDemo && (eq === "burgers" || eq === "kolmogorov")));
+  $("da-go").textContent = inv ? "开始反演 α" : "交给 agent 同化";
+}
 
 function daSource(next) {
   da.source = next;
@@ -1889,6 +1919,8 @@ function daSource(next) {
     $("da-tab-" + name).setAttribute("aria-selected", String(name === next));
     $("da-" + name).classList.toggle("hidden", name !== next);
   }
+  daReset();
+  syncDaControls();
 }
 
 function daReset() { da.added = []; da.pending = []; da.prev = null; }
@@ -1898,7 +1930,8 @@ const COOLWARM = [[59, 76, 192], [141, 176, 254], [242, 242, 242], [244, 154, 12
 const MAGMA = [[12, 7, 36], [80, 18, 123], [182, 54, 121], [251, 136, 97], [252, 253, 191]];
 const BLUES = [[8, 29, 88], [34, 94, 168], [65, 182, 196], [199, 233, 180], [255, 255, 217]];
 function ramp(stops, s) {  // s in [0, 1]
-  const p = Math.max(0, Math.min(1, s)) * (stops.length - 1);
+  const safe = Number.isFinite(s) ? s : 0;
+  const p = Math.max(0, Math.min(1, safe)) * (stops.length - 1);
   const i = Math.min(stops.length - 2, Math.floor(p)), f = p - i;
   return stops[i].map((c, k) => Math.round(c + (stops[i + 1][k] - c) * f));
 }
@@ -1930,8 +1963,8 @@ function fieldCanvas(field, opt) {
     const top = H - edge(j + 1) / Ly * H, h = (edge(j + 1) - edge(j)) / Ly * H;
     for (let i = 0; i < nx; i++) {
       const val = field[j][i];
-      const [cr, cg, cb] = opt.palette && opt.palette !== "diverge" ? ramp(stops, (val - (opt.lo || 0)) / opt.scale)
-        : coolwarm((val - (opt.offset || 0)) / opt.scale);
+      const [cr, cg, cb] = opt.palette && opt.palette !== "diverge" ? ramp(stops, (val - (opt.lo || 0)) / (opt.scale || 1))
+        : coolwarm((val - (opt.offset || 0)) / (opt.scale || 1));
       ctx.fillStyle = opt.blank ? "#0d1522" : `rgb(${cr},${cg},${cb})`;
       ctx.fillRect(Math.floor(i * cw), Math.floor(top), Math.ceil(cw) + 1, Math.ceil(h) + 1);
     }
@@ -1944,7 +1977,7 @@ function drawMarks(canvas, r, opt) {
   const px = (x) => x / opt.Lx * W, py = (y) => H - y / opt.Ly * H;
   if (opt.readings) {  // the readings of this frame, coloured by value, on a dark box: what the filter knows
     for (const [sx, sy, val] of opt.readings) {
-      const [cr, cg, cb] = coolwarm((val - (opt.offset || 0)) / opt.scale);
+      const [cr, cg, cb] = coolwarm((val - (opt.offset || 0)) / (opt.scale || 1));
       ctx.fillStyle = `rgb(${cr},${cg},${cb})`; ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = 1.2;
       ctx.beginPath(); ctx.arc(px(sx), py(sy), 4.2, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
     }
@@ -1955,13 +1988,15 @@ function drawMarks(canvas, r, opt) {
   if (opt.marks) {
     const rec = r.report && r.report.recommendation;
     if (rec && rec.y !== null && rec.y !== undefined) {
+      const rx = px(rec.x), ry = Math.max(12, Math.min(H - 12, py(rec.y)));
       ctx.strokeStyle = "#f0a33a"; ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.arc(px(rec.x), py(rec.y), 10, 0, 2 * Math.PI); ctx.stroke();
-      ctx.globalAlpha = 0.25; ctx.beginPath(); ctx.arc(px(rec.x), py(rec.y), 17, 0, 2 * Math.PI); ctx.stroke(); ctx.globalAlpha = 1;
+      ctx.beginPath(); ctx.arc(rx, ry, 10, 0, 2 * Math.PI); ctx.stroke();
+      ctx.globalAlpha = 0.25; ctx.beginPath(); ctx.arc(rx, ry, 16, 0, 2 * Math.PI); ctx.stroke(); ctx.globalAlpha = 1;
     }
     ctx.fillStyle = "#ffffff"; ctx.strokeStyle = "#f0a33a"; ctx.lineWidth = 2;
-    for (const [sx, sy] of da.pending) {  // sensors the user placed, not read yet
-      ctx.beginPath(); ctx.arc(px(sx), py(sy), 5, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
+    for (const p of da.pending) {
+      if (!Array.isArray(p)) continue;
+      ctx.beginPath(); ctx.arc(px(p[0]), py(p[1]), 5, 0, 2 * Math.PI); ctx.fill(); ctx.stroke();
     }
     const added = (r.added || []).filter((p) => Array.isArray(p));
     ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 2;
@@ -1969,7 +2004,7 @@ function drawMarks(canvas, r, opt) {
   }
   if (opt.margin) {  // the plates: the boundary conditions fix them, no sensor there
     ctx.fillStyle = "rgba(255,255,255,.10)";
-    const m = opt.margin * H / opt.Ly;
+    const m = opt.margin * H;
     ctx.fillRect(0, 0, W, m); ctx.fillRect(0, H - m, W, m);
   }
 }
@@ -1991,7 +2026,7 @@ function mapFigure(field, r, opt) {
     canvas.style.cursor = "crosshair";
     canvas.addEventListener("click", (e) => {
       const b = canvas.getBoundingClientRect();
-      opt.click((e.clientX - b.left) / b.width * opt.Lx, (1 - (e.clientY - b.top) / b.height) * opt.Ly);
+      opt.click(((e.clientX - b.left) / b.width * opt.Lx) % opt.Lx, (1 - (e.clientY - b.top) / b.height) * opt.Ly);
     });
   }
   return fig;
@@ -2015,7 +2050,8 @@ function daChart(opt) {
   if (hi - lo < 1e-12) { hi = lo + 1; }
   const pad = (hi - lo) * 0.08; if (opt.lo === undefined) lo -= pad; hi += pad;
   const logx = !!opt.logx, tx = (v) => logx ? Math.log(v) : v;
-  const x0 = tx(xs[0]), x1 = tx(xs[xs.length - 1]);
+  const xMin = xs[0], xMax = xs[xs.length - 1];
+  const x0 = tx(xMin), x1 = tx(xMax);
   const px = (x) => L + (tx(x) - x0) / ((x1 - x0) || 1) * (W - L - R);
   const py = (y) => T + (hi - y) / (hi - lo) * (H - T - B);
   const ns = "http://www.w3.org/2000/svg";
@@ -2028,24 +2064,34 @@ function daChart(opt) {
     if (text !== undefined) n.textContent = text;
     svg.append(n); return n;
   };
-  if (opt.band) add("rect", { x: px(opt.band[0]), y: T, width: Math.max(0, px(opt.band[1]) - px(opt.band[0])), height: H - T - B,
-    style: `fill: ${opt.bandColour || "var(--ok-soft)"}` });
+  if (opt.band && opt.band[0] !== null && opt.band[1] !== null && isFinite(opt.band[0]) && isFinite(opt.band[1]) && (!logx || (opt.band[0] > 0 && opt.band[1] > 0))) {
+    const bx0 = Math.max(L, Math.min(W - R, px(opt.band[0]))), bx1 = Math.max(L, Math.min(W - R, px(opt.band[1])));
+    add("rect", { x: bx0, y: T, width: Math.max(0, bx1 - bx0), height: H - T - B,
+      style: `fill: ${opt.bandColour || "var(--ok-soft)"}` });
+  }
   for (let i = 0; i <= 3; i++) {
     const y = lo + (hi - lo) * i / 3;
     add("line", { class: "grid", x1: L, x2: W - R, y1: py(y), y2: py(y) });
     add("text", { x: L - 8, y: py(y) + 4, "text-anchor": "end" }, fmt(y));
   }
   for (let i = 0; i <= 4; i++) {
-    const v = logx ? Math.exp(x0 + (x1 - x0) * i / 4) : xs[0] + (xs[xs.length - 1] - xs[0]) * i / 4;
+    const v = logx ? Math.exp(x0 + (x1 - x0) * i / 4) : xMin + (xMax - xMin) * i / 4;
     add("text", { x: px(v), y: H - 8, "text-anchor": i === 0 ? "start" : i === 4 ? "end" : "middle" }, (i === 4 && opt.xlabel ? opt.xlabel + " " : "") + fmt(v));
   }
   for (const h of opt.hlines || []) {
     add("line", { x1: L, x2: W - R, y1: py(h.y), y2: py(h.y), style: `stroke: ${h.colour}`, "stroke-dasharray": "5 4", "stroke-width": 1.6 });
     add("text", { x: W - R - 4, y: py(h.y) - 4, "text-anchor": "end", style: `fill: ${h.colour}` }, h.label);
   }
+  let vIdx = 0;
   for (const v of opt.vlines || []) {
-    add("line", { x1: px(v.x), x2: px(v.x), y1: T, y2: H - B, style: `stroke: ${v.colour}`, "stroke-width": v.width || 1.6, ...(v.dash ? { "stroke-dasharray": v.dash } : {}) });
-    if (v.label) add("text", { x: px(v.x) + 4, y: T + 11, style: `fill: ${v.colour}` }, v.label);
+    if (v.x === null || v.x === undefined || !isFinite(v.x) || (logx && v.x <= 0) || v.x < xMin || v.x > xMax) continue;
+    const vx = px(v.x);
+    add("line", { x1: vx, x2: vx, y1: T, y2: H - B, style: `stroke: ${v.colour}`, "stroke-width": v.width || 1.6, ...(v.dash ? { "stroke-dasharray": v.dash } : {}) });
+    if (v.label) {
+      const right = vx > W - R - 60;
+      add("text", { x: vx + (right ? -4 : 4), y: T + 12 + (vIdx % 2) * 13, "text-anchor": right ? "end" : "start", style: `fill: ${v.colour}` }, v.label);
+      vIdx++;
+    }
   }
   for (const s of opt.series) {
     let d = "", pen = false;
@@ -2083,12 +2129,12 @@ function nearestIndex(values, v) {
 }
 
 // --- 1-D: the band chart at one time (unchanged look) and the space-time map ---
-function bandChart(xs, f, sensors, recX, box) {
+function bandChart(xs, f, sensors, recX, box, r) {
   const W = Math.round(Math.min(900, Math.max(320, box.clientWidth || 720)));
   const H = W < 560 ? 250 : 310, L = 56, R = 16, T = 16, B = 40;
   const truth = da.revealed ? f.truth : null;
   const lo2 = f.std ? f.u.map((v, i) => v - 2 * f.std[i]) : [], hi2 = f.std ? f.u.map((v, i) => v + 2 * f.std[i]) : [];
-  const ys = [...f.u, ...f.lf, ...(truth || []), ...lo2, ...hi2, ...f.readings.map((r) => r[1])].filter((v) => isFinite(v));
+  const ys = [...f.u, ...(f.lf || []), ...(truth || []), ...lo2, ...hi2, ...f.readings.map((p) => p[1])].filter((v) => isFinite(v));
   let lo = Math.min(...ys), hi = Math.max(...ys);
   if (hi - lo < 1e-12) { lo -= 1; hi += 1; }
   const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
@@ -2123,15 +2169,28 @@ function bandChart(xs, f, sensors, recX, box) {
     add("line", { x1: px(recX), x2: px(recX), y1: T, y2: H - B, style: "stroke: var(--warn); stroke-width: 2", "stroke-dasharray": "5 4" });
     add("text", { x: px(recX), y: T + 12, "text-anchor": px(recX) > W - 90 ? "end" : "start", dx: px(recX) > W - 90 ? -6 : 6, style: "fill: var(--warn)" }, "建议补测");
   }
+  for (const p of da.pending) {
+    if (typeof p !== "number") continue;
+    add("line", { x1: px(p), x2: px(p), y1: T, y2: H - B, style: "stroke: #f0a33a; stroke-width: 2", "stroke-dasharray": "2 3" });
+    add("circle", { cx: px(p), cy: H - B, r: 4.5, style: "fill: #fff; stroke: #f0a33a; stroke-width: 2" });
+  }
   for (const sx of sensors) add("path", { d: `M${px(sx).toFixed(1)},${H - B} l-5,8 h10 z`, style: "fill: var(--muted)" });
   const line = (vals, colour, dashed) => add("path", { d: path(vals), fill: "none", style: `stroke: ${colour}`, "stroke-width": dashed ? 1.8 : 2.4,
     "stroke-linecap": "round", "stroke-linejoin": "round", ...(dashed ? { "stroke-dasharray": "6 6" } : {}) });
-  line(f.lf, "var(--s3)", false);
+  if (f.lf) line(f.lf, "var(--s3)", false);
   if (truth) line(truth, "var(--exact)", true);
   line(f.u, "var(--accent)", false);
   for (const [rx, ry] of f.readings) add("circle", { cx: px(rx), cy: py(ry), r: 4, style: "fill: var(--ink); stroke: var(--surface); stroke-width: 1.5" });
+  if (r && r.demo) {
+    svg.style.cursor = "crosshair";
+    svg.addEventListener("click", (e) => {
+      const b = svg.getBoundingClientRect(), sx = (e.clientX - b.left) / b.width * W;
+      const x = x0 + (sx - L) / (W - L - R) * (x1 - x0);
+      if (x > x0 && x < x1) addPending1D(r, x);
+    });
+  }
   const item = (colour, name, cls = "swatch") => el("span", {}, el("i", { class: cls, style: `background: ${colour}` }), name);
-  const legend = el("div", { class: "legend", style: "flex-wrap: wrap" }, item("var(--accent)", "同化结果"), item("var(--s3)", "低保真"),
+  const legend = el("div", { class: "legend", style: "flex-wrap: wrap" }, item("var(--accent)", "同化结果"), ...(f.lf ? [item("var(--s3)", "低保真")] : []),
     ...(f.std ? [item("var(--accent-soft)", "±2σ")] : []), ...(truth ? [el("span", {}, el("i", { class: "swatch dash" }), "隐藏真值")] : []),
     item("var(--ink)", "读数"), item("var(--muted)", "▲ 传感器", "swatch"));
   return el("figure", {}, el("div", { class: "fig-head" }, el("figcaption", {}, `t = ${fmt(f.t)} 时的 u(x)`), legend), svg);
@@ -2145,7 +2204,7 @@ function spaceTime(r, field, title, palette, scale, offset, cursorT) {
   const t0 = st.t[0], t1 = st.t[nt - 1], xa = xs[0], xb = xs[nx - 1];
   for (let k = 0; k < nt; k++) for (let i = 0; i < nx; i++) {
     const v = field[k][i];
-    const [cr, cg, cb] = palette === "diverge" ? coolwarm((v - offset) / scale) : ramp(stops, v / scale);
+    const [cr, cg, cb] = palette === "diverge" ? coolwarm((v - offset) / (scale || 1)) : ramp(stops, v / (scale || 1));
     ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
     ctx.fillRect(Math.floor(i / nx * W), Math.floor(H - (k + 1) / nt * H), Math.ceil(W / nx) + 1, Math.ceil(H / nt) + 1);
   }
@@ -2156,6 +2215,7 @@ function spaceTime(r, field, title, palette, scale, offset, cursorT) {
     ctx.strokeStyle = "rgba(255,255,255,.9)"; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
     ctx.beginPath(); ctx.moveTo(0, py(cursorT)); ctx.lineTo(W, py(cursorT)); ctx.stroke(); ctx.setLineDash([]);
   }
+  if (r.frames) canvas.style.cursor = "pointer";
   canvas.addEventListener("mousemove", (e) => {
     const b = canvas.getBoundingClientRect();
     const i = Math.min(nx - 1, Math.max(0, Math.floor((e.clientX - b.left) / b.width * nx)));
@@ -2170,14 +2230,14 @@ function spaceTime(r, field, title, palette, scale, offset, cursorT) {
     const b = canvas.getBoundingClientRect(), t = t0 + (1 - (e.clientY - b.top) / b.height) * (t1 - t0);
     setFrame(nearestIndex(r.frames.map((f) => f.t), t));
   });
-  return el("figure", { class: "da-view" }, el("figcaption", {}, el("b", {}, title), el("span", { class: "hint" }, "横轴 x，纵轴时间 t；点 = 读数")), canvas);
+  return el("figure", { class: "da-view" }, el("figcaption", {}, el("b", {}, title), el("span", { class: "hint" }, r.frames ? "横轴 x，纵轴 t；点击切帧" : "横轴 x，纵轴时间 t；点 = 读数")), canvas);
 }
 
 function hoverBox(e, lines) {
   const box = $("da-hover");
   box.replaceChildren(...lines.map((l) => el("div", {}, l)));
-  box.style.left = `${Math.min(window.innerWidth - 260, e.clientX + 14)}px`;
-  box.style.top = `${e.clientY + 14}px`;
+  box.style.left = `${Math.min(window.innerWidth - 260, Math.max(8, e.clientX + 14))}px`;
+  box.style.top = `${Math.min(window.innerHeight - 160, Math.max(8, e.clientY + 14))}px`;
   box.classList.remove("hidden");
 }
 
@@ -2187,10 +2247,12 @@ function daChecks(r) {
   const ok = (x, lim) => x !== null && x !== undefined && isFinite(x) && x <= lim;
   if (r.kind === "inversion") {
     const inv = r.inversion, [lo, hi] = inv.interval;
+    const closed = inv.closed.every(Boolean), ratio = lo > 0 ? hi / lo : Infinity;
     return [
-      { name: "似然区间两端都找到", value: inv.closed.every(Boolean) ? "是" : "否", need: "两端都在搜索范围内", pass: inv.closed.every(Boolean),
+      { name: "似然区间两端都找到", value: closed ? "是" : "否", need: "两端都在搜索范围内", pass: closed,
         why: "区间一端开着，说明读数排除不了那一侧的 α" },
-      { name: "区间相对宽度", value: fmt((hi - lo) / inv.alpha), need: "越窄越好", pass: null, why: "95% 似然区间宽度 ÷ 估计值" },
+      { name: "区间上下界比 hi / lo", value: closed ? fmt(ratio) : "∞", need: "≤ 2（可辨识）", pass: closed && ratio <= 2,
+        warn: closed && ratio > 2, why: "95% 似然区间上界 ÷ 下界；> 2 说明区间偏宽，只够弱可辨识" },
       { name: "瞬态信号", value: `${fmt(inv.signal)}σ`, need: "≥ 3σ", pass: inv.signal >= 3,
         why: "读数和准稳态解的差别；太小说明读数几乎看不到扩散过程，α 没法定" },
       { name: "读数拟合", value: `${fmt(inv.misfit)}σ`, need: "≈ 1", pass: inv.misfit <= 2, why: "≈1 说明拟合到噪声水平" }];
@@ -2212,11 +2274,17 @@ function daChecks(r) {
       why: "离最近传感器最远的点有多远" }];
   if (rep.verdict) {
     const e = rep.verdict;
-    return [
+    const rows = [
       { name: "预测误差", value: fmt(e.predicted), need: `≤ ${fmt(rep.tol / 2)}（可信）/ ≤ ${fmt(rep.tol)}（候选）`, pass: ok(e.predicted, rep.tol / 2),
         warn: ok(e.predicted, rep.tol), why: "后验协方差给出的全时空相对 L2（线性问题可以精确算）" },
       { name: "留一传感器", value: fmt(e.loso), need: `≤ ${fmt(rep.tol)}`, pass: ok(e.loso, rep.tol), why: "去掉一个传感器后预测它的读数" },
       { name: "读数拟合", value: `${fmt(e.misfit)}σ`, need: "≤ 2σ", pass: ok(e.misfit, 2), why: "≈1 说明拟合到噪声水平" }];
+    if (e.r_star !== undefined && e.r_star !== null && e.r_need !== undefined && e.r_need !== null) {
+      rows.push({ name: "有效可辨识模态 r*", value: `${fmt(e.r_star)} / 需要 ${fmt(e.r_need)}`, need: `≥ ${fmt(e.r_need)}`,
+        pass: e.r_star >= e.r_need, warn: e.r_star >= 0.5 * e.r_need,
+        why: "在当前传感器布局与先验下能稳定反演的模态数（Identifiability before Optimization）" });
+    }
+    return rows;
   }
   const last = (rep.rounds || [])[rep.rounds.length - 1] || {};
   return [{ name: "读数拟合", value: `${fmt(last.misfit)}σ`, need: "≈ 1", pass: ok(last.misfit, 2),
@@ -2245,7 +2313,28 @@ function daConclusion(r) {
   return [head, next];
 }
 
+function renderRounds(r) {
+  const box = $("da-rounds");
+  const rounds = (r.report && r.report.rounds) || [];
+  const show = r.kind === "rayleigh_benard" && rounds.length > 1;
+  box.classList.toggle("hidden", !show);
+  if (!show) return;
+  const rows = rounds.map((w, k) => {
+    const grid = `${w.lf_n}×${w.lf_n / 2 + 1}`;
+    const used = w.lf_n === r.nx ? "✓ 选用" : "未选用";
+    return el("tr", {}, el("td", {}, `第 ${k + 1} 轮`), el("td", { class: "da-num" }, grid),
+      el("td", { class: "da-num" }, fmt(w.predicted)), el("td", { class: "da-num" }, fmt(w.loso)),
+      el("td", { class: "da-num" }, fmt(w.misfit)), el("td", {}, (DA_STATES[w.state] || [w.state])[0]),
+      el("td", {}, used));
+  });
+  box.replaceChildren(sectionTitle("多轮网格对比", "agent 先试粗网格，需要时加密再比"),
+    el("table", { class: "da-table" }, el("thead", {}, el("tr", {},
+      el("th", {}, "轮次"), el("th", {}, "网格"), el("th", {}, "速度估计"), el("th", {}, "留出浮力"),
+      el("th", {}, "一致性"), el("th", {}, "判定"), el("th", {}, "采用"))), el("tbody", {}, ...rows)));
+}
+
 function renderDiag(r) {
+  renderRounds(r);
   const rows = daChecks(r).map((c) => {
     const mark = c.pass === null ? ["–", ""] : c.pass ? ["✓ 通过", "ok"] : c.warn ? ["◐ 只够候选", "warn"] : ["✗ 没过", "bad"];
     return el("tr", {}, el("td", {}, el("details", {}, el("summary", {}, c.name), el("p", { class: "hint" }, c.why))),
@@ -2267,9 +2356,9 @@ function renderTimeline(r) {
     r.kind === "rayleigh_benard" ? "只测浮力 b，速度一个都没测，要从浮力反推。" : "稀疏带噪的读数；agent 看不到真值。",
     da.added.length ? `其中 ${da.added.length} 个是按建议或你点的位置补测的。` : ""] });
   if (r.kind === "inversion") {
-    const inv = r.inversion;
+    const inv = r.inversion, level = r.level ?? (r.zoom ? r.zoom.level : 3.84);
     steps.push({ title: "似然曲线", sub: `α 搜索 ${r.grid.length} 个值`, detail: ["对每个 α，把初值修正积分掉、先验尺度取最优，得到 −2 log L。"] });
-    steps.push({ title: "区间", sub: `[${fmt(inv.interval[0])}, ${fmt(inv.interval[1])}]`, detail: ["−2 log L 比最低点高 3.84 以内的 α 组成 95% 似然区间；另给曲率算的 Fisher 区间。"] });
+    steps.push({ title: "区间", sub: `[${fmt(inv.interval[0])}, ${fmt(inv.interval[1])}]`, detail: [`−2 log L 比最低点高 ${fmt(level)} 以内的 α 组成 95% 似然区间；另给曲率算的 Fisher 区间。`] });
     steps.push({ title: "判定", sub: r.state_name, state: inv.state, detail: inv.reasons });
   } else {
     rep.rounds.forEach((w, k) => {
@@ -2278,7 +2367,7 @@ function renderTimeline(r) {
       steps.push({ title: `第 ${k + 1} 轮`, sub: `${grid}，${(DA_STATES[w.state] || [w.state])[0]}`, state: w.state, detail: [
         r.kind === "rayleigh_benard" ? `${grid} 低保真集合卡尔曼滤波（24 个成员），逐帧：预报 → 读数修正 → 同化结果。` : `低保真 ${grid}，同化后判定。`,
         w.predicted !== null && w.predicted !== undefined ? `误差估计 ${fmt(w.predicted)}。` : "",
-        `决定：${w.decision}`, shown && rep.rounds.length > 1 ? "上面回放的就是这一轮的答案。" : ""] });
+        `决定：${w.decision}`, shown && rep.rounds.length > 1 ? "下面回放的就是这一轮的答案。" : ""] });
     });
     steps.push({ title: "判定", sub: (DA_STATES[rep.state] || [rep.state])[0], state: rep.state, detail: rep.reasons });
     steps.push({ title: "下一步", sub: DA_ACTIONS[rep.action] || rep.action, detail: [daConclusion(r)[1]] });
@@ -2321,45 +2410,66 @@ function play(on) {
   }, 700 / da.speed);
 }
 
+function rbField(f, vname) {
+  if (vname === "speed") return f.u.map((row, j) => row.map((u, i) => Math.hypot(u, f.v[j][i])));
+  return f[vname];
+}
+
 function rbReplay(r) {
-  const f = r.frames[da.frame], vb = da.variable === "b";
+  const f = r.frames[da.frame], vname = da.variable, vb = vname === "b", vspeed = vname === "speed";
   const [bot, top] = r.plates, mid = (bot + top) / 2, half = Math.max(Math.abs(bot - top) / 2, 1e-6);
-  const key = vb ? "b" : "v", fkey = vb ? "fb" : "fv", dkey = vb ? "db" : "dv";
-  const all = r.frames.map((g) => g[key]);
-  const scale = vb ? half : robust(da.revealed ? r.frames.map((g) => g.truth_v) : all);
+  const fkey = vb ? "fb" : vname === "u" ? "fu" : "fv", dkey = vb ? "db" : vname === "u" ? "du" : "dv";
+  const fieldOf = (g) => vspeed ? rbField(g, "speed") : g[vname];
+  const fForecast = vspeed && f.fu && f.fv ? f.fu.map((row, j) => row.map((u, i) => Math.hypot(u, f.fv[j][i]))) : f[fkey];
+  const fInc = vspeed && f.du && f.dv ? f.du.map((row, j) => row.map((du, i) => Math.hypot(f.u[j][i], f.v[j][i]) - Math.hypot(f.fu[j][i], f.fv[j][i]))) : f[dkey];
+  const fLf = vspeed && f.lf_u && f.lf_v ? f.lf_u.map((row, j) => row.map((u, i) => Math.hypot(u, f.lf_v[j][i]))) : f[`lf_${vname}`];
+  const fTruth = vspeed && f.truth_u && f.truth_v ? f.truth_u.map((row, j) => row.map((u, i) => Math.hypot(u, f.truth_v[j][i]))) : f[`truth_${vname}`];
+  const all = r.frames.map((g) => fieldOf(g)).filter(Boolean);
+  const scale = vb ? half : robust(da.revealed ? r.frames.map((g) => vspeed && g.truth_u && g.truth_v ? g.truth_u.map((row, j) => row.map((u, i) => Math.hypot(u, g.truth_v[j][i]))) : g[`truth_${vname}`]) : all);
   const offset = vb ? mid : 0;
-  const incScale = robust(r.frames.map((g) => g[dkey]).filter(Boolean));
-  const base = { Lx: r.Lx, Ly: r.Ly, ys: r.y, scale, offset, hover: (x, y, e) => rbHover(r, x, y, e) };
-  const name = vb ? "浮力 b" : "竖直速度 v";
+  const incScale = vspeed ? robust(fInc ? [fInc] : []) : robust(r.frames.map((g) => g[dkey]).filter(Boolean));
+  const base = { Lx: r.Lx, Ly: r.Ly, ys: r.y, scale, offset, palette: vspeed ? "spread" : "diverge", lo: vspeed ? 0 : undefined,
+    hover: (x, y, e) => rbHover(r, x, y, e) };
+  const name = vb ? "浮力 b" : vname === "u" ? "水平速度 u" : vspeed ? "速度模 |u|" : "竖直速度 v";
   const views = [];
-  views.push(mapFigure(f[key], r, { ...base, blank: true, readings: f.readings, scale: half, offset: mid, marks: true, margin: r.margin, role: "y",
-    title: "① 稀疏观测", sub: `这一帧的 ${f.readings.length} 个浮力读数（颜色 = 读数）；其余地方 agent 一无所知${r.demo ? "。点图上的空地可以放一个新传感器" : ""}`,
+  views.push(mapFigure(f.b, r, { ...base, palette: "diverge", lo: undefined, blank: true, readings: f.readings, scale: half, offset: mid, marks: true, margin: r.margin, role: "y",
+    title: "① 稀疏观测", sub: `这一帧的 ${f.readings.length} 个浮力读数（颜色 = 浮力 b）；其余地方 agent 一无所知${r.demo ? "。点图上的空地可以放一个新传感器" : ""}`,
     click: r.demo ? (x, y) => addPending(r, x, y) : null }));
-  if (f[fkey]) views.push(mapFigure(f[fkey], r, { ...base, role: "xf", title: "② 物理预报 x^f", sub: `低保真模型从上一帧推到这里的 ${name}，还没用这一帧的读数` }));
-  if (f[dkey]) views.push(mapFigure(f[dkey], r, { ...base, scale: incScale, offset: 0, role: "inc", title: "③ 观测修正 K(y − Hx^f)",
+  if (fForecast) views.push(mapFigure(fForecast, r, { ...base, role: "xf", title: "② 物理预报 xᶠ", sub: `低保真模型从上一帧推到这里的 ${name}，还没用这一帧的读数` }));
+  if (fInc) views.push(mapFigure(fInc, r, { ...base, palette: "diverge", lo: undefined, scale: incScale, offset: 0, role: "inc", title: "③ 观测修正 K(y − Hxᶠ)",
     sub: `这一帧的读数把 ${name} 改了多少（红 = 调高，蓝 = 调低；色标单独）` }));
   let fourth;
-  if (da.layer === "spread") fourth = mapFigure(f.spread, r, { ...base, palette: "spread", lo: 0, scale: robust(r.frames.map((g) => g.spread)), sensors: true, marks: true,
+  const spreadScale = robust(r.frames.map((g) => g.spread));
+  const distScale = Math.max(...r.dist.flat(), 1e-6);
+  const gainScale = r.gain_map ? Math.max(...r.gain_map.flat(), 1e-6) : 1;
+  if (da.layer === "spread") fourth = mapFigure(f.spread, r, { ...base, palette: "spread", lo: 0, scale: spreadScale, sensors: true, marks: true,
     role: "xa", title: "④ 速度集合离散度", sub: "24 个成员的速度彼此差多少。这是集合离散度，不是真实误差" });
-  else if (da.layer === "dist") fourth = mapFigure(r.dist, r, { ...base, palette: "dist", lo: 0, scale: Math.max(...r.dist.flat()), sensors: true, marks: true,
+  else if (da.layer === "dist") fourth = mapFigure(r.dist, r, { ...base, palette: "dist", lo: 0, scale: distScale, sensors: true, marks: true,
     role: "xa", title: "④ 离最近传感器的距离", sub: `判可信要求最远处 ≤ ${fmt(r.verdict.coverage_needed)}` });
-  else fourth = mapFigure(f[key], r, { ...base, sensors: true, marks: true, role: "xa", title: "④ 同化结果 x^a",
+  else if (da.layer === "gain" && r.gain_map) fourth = mapFigure(r.gain_map, r, { ...base, palette: "dist", lo: 0, scale: gainScale, sensors: true, marks: true,
+    role: "xa", title: "④ 补测期望收益 G(s)", sub: "颜色越亮表示在那里补一个浮力传感器能消掉越多速度不确定度" });
+  else fourth = mapFigure(fieldOf(f), r, { ...base, sensors: true, marks: true, role: "xa", title: "④ 同化结果 xᵃ",
     sub: vb ? "预报 + 修正：融合模型和读数后的浮力" : "速度没测：从浮力读数经集合协方差反推出来的" });
   views.push(fourth);
   if (da.revealed) {
-    const tkey = vb ? "truth_b" : "truth_v", lkey = vb ? "lf_b" : "lf_v";
-    if (f[lkey]) views.push(mapFigure(f[lkey], r, { ...base, title: "低保真自由运行", sub: "同一个模型，不用任何读数" }));
-    if (f[tkey]) {
-      views.push(mapFigure(f[tkey], r, { ...base, title: "隐藏真值", sub: "揭晓后才显示：agent 全程看不到" }));
-      const err = f[key].map((row, j) => row.map((val, i) => val - f[tkey][j][i]));
-      views.push(mapFigure(err, r, { ...base, offset: 0, title: "同化结果 − 真值", sub: "误差场（色标和真值相同）" }));
+    if (fLf) views.push(mapFigure(fLf, r, { ...base, title: "低保真自由运行", sub: "同一个模型，不用任何读数" }));
+    if (fTruth) {
+      views.push(mapFigure(fTruth, r, { ...base, title: "隐藏真值", sub: "揭晓后才显示：agent 全程看不到" }));
+      const cur = fieldOf(f), err = cur.map((row, j) => row.map((val, i) => val - fTruth[j][i]));
+      const esc = da.errScale ? robust([err]) : scale;
+      views.push(mapFigure(err, r, { ...base, palette: "diverge", lo: undefined, scale: esc, offset: 0, title: "同化结果 − 真值",
+        sub: da.errScale ? "误差场（独立色标）" : "误差场（色标和真值相同）" }));
     }
   }
   $("da-maps").replaceChildren(...views);
   highlightFocus();
-  const scales = [scaleBar("diverge", offset - scale, offset + scale, name), scaleBar("diverge", -incScale, incScale, "修正量")];
-  if (da.layer === "spread") scales.push(scaleBar("spread", 0, robust(r.frames.map((g) => g.spread)), "速度集合离散度"));
-  if (da.layer === "dist") scales.push(scaleBar("dist", 0, Math.max(...r.dist.flat()), "离传感器距离"));
+  const scales = [];
+  if (!vb) scales.push(scaleBar("diverge", mid - half, mid + half, "① 浮力 b 读数"));
+  scales.push(scaleBar(vspeed ? "spread" : "diverge", vspeed ? 0 : offset - scale, vspeed ? scale : offset + scale, name));
+  scales.push(scaleBar("diverge", -incScale, incScale, "修正量"));
+  if (da.layer === "spread") scales.push(scaleBar("spread", 0, spreadScale, "速度集合离散度"));
+  if (da.layer === "dist") scales.push(scaleBar("dist", 0, distScale, "离传感器距离"));
+  if (da.layer === "gain" && r.gain_map) scales.push(scaleBar("dist", 0, gainScale, "期望收益 G(s)"));
   $("da-scale").replaceChildren(...scales, el("span", { class: "hint" }, "橙圈：agent 建议补测；白芯橙边小圈：你放的、还没算的传感器；上下浅色带：贴着板、不放传感器"));
 }
 
@@ -2367,10 +2477,15 @@ function rbHover(r, x, y, e) {
   const f = r.frames[da.frame], nx = f.b[0].length;
   const i = Math.min(nx - 1, Math.max(0, Math.floor(x / r.Lx * nx)));
   let j = 0; r.y.forEach((yy, k) => { if (Math.abs(yy - y) < Math.abs(r.y[j] - y)) j = k; });
-  const lines = [`位置 (${fmt(x)}, ${fmt(y)})，t = ${fmt(f.t)}`, `浮力 b：${fmt(f.b[j][i])}`, `竖直速度 v：${fmt(f.v[j][i])}`];
+  const lines = [`位置 (${fmt(x)}, ${fmt(y)})，t = ${fmt(f.t)}`, `浮力 b：${fmt(f.b[j][i])}`,
+    `速度 (u, v)：(${f.u ? fmt(f.u[j][i]) : "-"}, ${fmt(f.v[j][i])})`];
+  if (f.fb && f.fv) lines.push(`物理预报 (b, v)：(${fmt(f.fb[j][i])}, ${fmt(f.fv[j][i])})`);
+  if (f.db && f.dv) lines.push(`观测修正 (Δb, Δv)：(${fmt(f.db[j][i])}, ${fmt(f.dv[j][i])})`);
   if (f.spread) lines.push(`速度集合离散度：${fmt(f.spread[j][i])}（不是真实误差）`);
   lines.push(`离最近传感器：${fmt(r.dist[j][i])}`);
-  if (da.revealed && f.truth_v) lines.push(`真值 v：${fmt(f.truth_v[j][i])}`);
+  if (r.gain_map) lines.push(`补测收益 G(s)：${fmt(r.gain_map[j][i])}`);
+  if (da.revealed && f.truth_b) lines.push(`真值 b：${fmt(f.truth_b[j][i])}`);
+  if (da.revealed && f.truth_v) lines.push(`真值 (u, v)：(${f.truth_u ? fmt(f.truth_u[j][i]) : "-"}, ${fmt(f.truth_v[j][i])})`);
   hoverBox(e, lines);
 }
 
@@ -2378,7 +2493,22 @@ function addPending(r, x, y) {
   if (da.running) return;
   if (y < r.margin * r.Ly || y > (1 - r.margin) * r.Ly) { daNote("太靠近上下板：那里的浮力由边界条件给定，测了也没有新信息"); return; }
   const d = (p) => { const dx = Math.min(Math.abs(p[0] - x), r.Lx - Math.abs(p[0] - x)); return Math.hypot(dx, p[1] - y); };
-  if ([...r.sensors, ...da.pending].some((p) => d(p) < r.spacing)) { daNote(`离已有传感器太近（要 ≥ ${fmt(r.spacing)}）`); return; }
+  if ([...r.sensors, ...da.pending].some((p) => Array.isArray(p) && d(p) < r.spacing)) { daNote(`离已有传感器太近（要 ≥ ${fmt(r.spacing)}）`); return; }
+  if (da.added.length + da.pending.length >= 8) { daNote("演示最多补测 8 个"); return; }
+  da.pending.push([x, y]); daNote(""); renderSandbox(r); daDraw();
+}
+
+function addPending1D(r, x) {
+  if (da.running) return;
+  if ([...r.sensors, ...da.pending].some((p) => typeof p === "number" && Math.abs(p - x) < 0.03)) { daNote("离已有传感器太近（要 ≥ 0.03）"); return; }
+  if (da.added.length + da.pending.length >= 8) { daNote("演示最多补测 8 个"); return; }
+  da.pending.push(x); daNote(""); renderSandbox(r); daDraw();
+}
+
+function addPending2D(r, x, y) {
+  if (da.running) return;
+  const d = (p) => { const dx = Math.min(Math.abs(p[0] - x), r.L - Math.abs(p[0] - x)), dy = Math.min(Math.abs(p[1] - y), r.L - Math.abs(p[1] - y)); return Math.hypot(dx, dy); };
+  if ([...r.sensors, ...da.pending].some((p) => Array.isArray(p) && d(p) < 0.1)) { daNote("离已有传感器太近（要 ≥ 0.1）"); return; }
   if (da.added.length + da.pending.length >= 8) { daNote("演示最多补测 8 个"); return; }
   da.pending.push([x, y]); daNote(""); renderSandbox(r); daDraw();
 }
@@ -2386,8 +2516,9 @@ function addPending(r, x, y) {
 function daNote(text) { const n = $("da-note"); n.textContent = text; n.classList.toggle("hidden", !text); }
 
 function highlightFocus() {
-  document.querySelectorAll("#da-maps .da-view").forEach((fig) => fig.classList.toggle("focus", !!da.focus && fig.dataset.role === da.focus));
-  document.querySelectorAll("#da-formula .term").forEach((t) => t.classList.toggle("on", t.dataset.role === da.focus));
+  const active = da.hover || da.pin;
+  document.querySelectorAll("#da-maps .da-view").forEach((fig) => fig.classList.toggle("focus", !!active && fig.dataset.role === active));
+  document.querySelectorAll("#da-formula .term").forEach((t) => t.classList.toggle("on", t.dataset.role === active));
 }
 
 function renderFormula(r) {
@@ -2397,28 +2528,42 @@ function renderFormula(r) {
   if (!show) return;
   const term = (role, math, name) => {
     const b = el("button", { type: "button", class: "term", "data-role": role }, el("span", { class: "math" }, math), el("span", {}, name));
-    b.addEventListener("click", () => { da.focus = da.focus === role ? null : role; highlightFocus(); });
-    b.addEventListener("mouseenter", () => { da.focus = role; highlightFocus(); });
+    b.addEventListener("click", () => { da.pin = da.pin === role ? null : role; highlightFocus(); });
+    b.addEventListener("mouseenter", () => { da.hover = role; highlightFocus(); });
+    b.addEventListener("mouseleave", () => { da.hover = null; highlightFocus(); });
     return b;
   };
   box.replaceChildren(el("span", { class: "hint" }, "每一帧的集合卡尔曼滤波："),
-    term("xa", "x^a", "④ 同化结果"), el("span", { class: "math op" }, "="), term("xf", "x^f", "② 物理预报"), el("span", { class: "math op" }, "+"),
-    term("inc", "K (y − H x^f)", "③ 观测修正"), el("span", { class: "hint" }, "；y 是 "), term("y", "y", "① 读数"));
+    term("xa", "xᵃ", "④ 同化结果"), el("span", { class: "math op" }, "="), term("xf", "xᶠ", "② 物理预报"), el("span", { class: "math op" }, "+"),
+    term("inc", "K (y − H xᶠ)", "③ 观测修正"), el("span", { class: "hint" }, "；y 是 "), term("y", "y", "① 读数"));
 }
 
 function renderLayers(r) {
   const box = $("da-layers");
   const rb = r.kind === "rayleigh_benard";
-  box.classList.toggle("hidden", !rb);
-  if (!rb) return;
+  const showErrToggle = da.revealed && r.demo && (rb || r.dim === 2 || r.st);
+  box.classList.toggle("hidden", !rb && !showErrToggle);
+  if (!rb && !showErrToggle) return;
   const seg = (name, options, current, set) => el("div", { class: "seg", role: "group", "aria-label": name }, el("span", { class: "hint" }, name),
     ...options.map(([v, label]) => {
       const b = el("button", { type: "button", "aria-pressed": String(current === v) }, label);
       b.addEventListener("click", () => { set(v); renderLayers(r); daDraw(); });
       return b;
     }));
-  box.replaceChildren(seg("变量", [["b", "浮力 b"], ["v", "竖直速度 v"]], da.variable, (v) => { da.variable = v; }),
-    seg("④ 显示", [["field", "同化结果"], ["spread", "集合离散度"], ["dist", "观测覆盖"]], da.layer, (v) => { da.layer = v; }));
+  const items = [];
+  if (rb) {
+    items.push(seg("变量", [["b", "浮力 b"], ["v", "竖直速度 v"], ["u", "水平速度 u"], ["speed", "速度模 |u|"]], da.variable, (v) => { da.variable = v; }));
+    const layers = [["field", "同化结果"], ["spread", "集合离散度"], ["dist", "观测覆盖"]];
+    if (r.gain_map) layers.push(["gain", "补测收益 G(s)"]);
+    items.push(seg("④ 显示", layers, da.layer, (v) => { da.layer = v; }));
+  }
+  if (showErrToggle) {
+    const chk = el("input", { type: "checkbox", ...(da.errScale ? { checked: "" } : {}) });
+    chk.checked = da.errScale;
+    chk.addEventListener("change", () => { da.errScale = chk.checked; daDraw(); });
+    items.push(el("label", { class: "check" }, chk, "误差场独立色标"));
+  }
+  box.replaceChildren(...items);
 }
 
 // --- curves under the maps; click or drag to move every map to that time ---
@@ -2430,20 +2575,21 @@ function renderCurves(r) {
   const frameT = r.frames ? r.frames[da.frame].t : null;
   const pick = (t) => { if (r.frames) setFrame(nearestIndex(r.frames.map((f) => f.t), t)); };
   const tol = r.verdict ? r.verdict.tol : r.report ? r.report.tol : null;
+  const band = c.judged_from !== undefined ? [c.t[c.judged_from], c.t[c.t.length - 1]] : null;
   if (da.revealed && c.error) {
     const series = [{ name: "同化", y: c.error, colour: "var(--accent)" }];
     if (c.error_lf) series.push({ name: "低保真", y: c.error_lf, colour: "var(--muted)", dash: "6 5" });
     charts.push(daChart({ title: r.kind === "rayleigh_benard" ? "A · 速度相对误差（揭晓真值后才能算）" : r.dim === 2 ? "A · 涡量相对误差（揭晓后）" : "A · 相对误差（揭晓后）",
       x: c.t, series, lo: 0, hlines: tol ? [{ y: tol, colour: "var(--ok)", label: `容差 ${fmt(tol)}` }] : [],
-      band: c.judged_from !== undefined ? [c.t[c.judged_from], c.t[c.t.length - 1]] : null, cursor: frameT, onPick: pick, xlabel: "t",
-      note: c.judged_from !== undefined ? "浅绿色背景：正式判定只看这一段（最后 25% 的帧）" : "" }));
+      band, cursor: frameT, onPick: pick, xlabel: "t",
+      note: band ? "浅绿色背景：正式判定只看这一段（最后 25% 的帧）" : "" }));
   } else if (r.demo) charts.push(el("p", { class: "hint da-locked" }, "误差曲线要用隐藏真值来算：揭晓真值后显示。"));
   if (c.consistency && c.consistency.length) charts.push(daChart({ title: "B · 新息一致性（读数与预报之差 ÷ 预报离散度）", x: c.t,
     series: [{ name: "每帧", y: c.consistency, colour: "var(--s2)" }], lo: 0, hlines: [{ y: 3, colour: "var(--bad)", label: "> 3：模型跟不上" }],
-    band: [c.t[c.judged_from], c.t[c.t.length - 1]], cursor: frameT, onPick: pick, xlabel: "t" }));
+    band, cursor: frameT, onPick: pick, xlabel: "t" }));
   if (c.spread_forecast && c.spread_forecast.length) charts.push(daChart({ title: "C · 速度集合离散度：读数前后", x: c.t,
     series: [{ name: "预报（读数前）", y: c.spread_forecast, colour: "var(--s3)" }, { name: "同化后", y: c.spread_analysis, colour: "var(--s4)" }],
-    lo: 0, cursor: frameT, onPick: pick, xlabel: "t", note: "每帧读数都把离散度往下压一点；集合离散度不是真实误差" }));
+    lo: 0, band, cursor: frameT, onPick: pick, xlabel: "t", note: "每帧读数都把离散度往下压一点；集合离散度不是真实误差" }));
   if (c.misfit) charts.push(daChart({ title: "B · 每个读数时刻的拟合残差（÷ 噪声）", x: c.misfit_t,
     series: [{ name: "均方根", y: c.misfit, colour: "var(--s2)" }], lo: 0, hlines: [{ y: 1, colour: "var(--ok)", label: "≈1：拟合到噪声" }],
     cursor: frameT, onPick: pick, xlabel: "t" }));
@@ -2478,17 +2624,22 @@ function renderReveal(r) {
   const rows = [];
   let verdict = null;
   if (r.kind === "inversion") {
-    const inv = r.inversion;
+    const inv = r.inversion, closed = inv.closed.every(Boolean);
     rows.push(["真实 α", fmt(r.true_alpha)], ["估计 α", fmt(inv.alpha)], ["告诉反演的猜测值", fmt(inv.guess)],
-      ["95% 似然区间盖住真值", r.covers_truth ? "是" : "否"], ["Fisher 区间盖住真值", r.covers_truth_fisher ? "是" : "否"]);
-    verdict = r.covers_truth ? ["区间盖住了真值", "ok"] : ["区间没盖住真值", "bad"];
+      ["95% 似然区间盖住真值", closed ? (r.covers_truth ? "是" : "否") : "未闭合（退化为全范围）"],
+      ["Fisher 区间盖住真值", r.covers_truth_fisher ? "是" : "否"]);
+    verdict = !closed ? (inv.state === "unidentifiable" ? ["区间未闭合（正确判为不可辨识）", "ok"] : ["区间未闭合", "warn"])
+      : r.covers_truth ? ["区间盖住了真值", "ok"] : ["区间没盖住真值", "bad"];
   } else {
     const rep = r.report, tol = r.verdict ? r.verdict.tol : rep.tol;
     const est = r.verdict ? r.verdict.predicted : rep.verdict ? rep.verdict.predicted : null;
     const truthErr = r.kind === "rayleigh_benard" ? r.true_error : r.dim === 2 ? r.true_last_window : r.true_error;
     const lfErr = r.kind === "rayleigh_benard" ? r.true_error_lf : null;
     rows.push(["agent 事前判定", (DA_STATES[rep.state] || [rep.state])[0]], ["事前误差估计", fmt(est)], ["真实误差", fmt(truthErr)], ["容差", fmt(tol)]);
-    if (lfErr !== null && lfErr !== undefined) rows.push(["低保真自由运行的误差", fmt(lfErr)], ["同化把误差降了", `${fmt(100 * (1 - truthErr / lfErr), 3)}%`]);
+    if (lfErr !== null && lfErr !== undefined && lfErr > 0) {
+      const drop = 100 * (1 - truthErr / lfErr);
+      rows.push(["低保真自由运行的误差", fmt(lfErr)], [drop >= 0 ? "同化把误差降了" : "同化相对自由运行", `${drop >= 0 ? fmt(drop, 3) : "+" + fmt(-drop, 3)}%`]);
+    }
     const good = truthErr <= tol;
     verdict = rep.state === "verified" ? (good ? ["判“可信”，确实达标：判对了", "ok"] : ["判“可信”但其实超差：假可信", "bad"])
       : good ? ["其实已经达标，agent 偏保守没敢判可信", "warn"] : ["确实没达标，拒绝下结论是对的", "ok"];
@@ -2511,32 +2662,33 @@ function renderSandbox(r) {
   if (r.demo) {
     if (rec) {
       const b = el("button", { type: "button", class: "plain-btn" }, "按建议补测并重算");
-      b.addEventListener("click", () => { if (da.running) return; da.pending = [rec.y !== null && rec.y !== undefined ? [rec.x, rec.y] : rec.x]; runPending(); });
+      b.addEventListener("click", () => { if (da.running) return; runPending([rec.y !== null && rec.y !== undefined ? [rec.x, rec.y] : rec.x]); });
       parts.push(b);
     }
-    if (r.kind === "rayleigh_benard") {
-      if (da.pending.length) {
-        const go = el("button", { type: "button", class: "plain-btn" }, `把你放的 ${da.pending.length} 个补测并重算`);
-        go.addEventListener("click", runPending);
-        const clear = el("button", { type: "button", class: "plain-btn" }, "清除");
-        clear.addEventListener("click", () => { da.pending = []; renderSandbox(r); daDraw(); });
-        parts.push(go, clear);
-      } else parts.push(el("span", { class: "hint" }, "也可以在 ① 稀疏观测图上点空地，自己放传感器"));
-    }
+    if (da.pending.length) {
+      const go = el("button", { type: "button", class: "plain-btn" }, `把你放的 ${da.pending.length} 个补测并重算`);
+      go.addEventListener("click", () => runPending());
+      const clear = el("button", { type: "button", class: "plain-btn" }, "清除");
+      clear.addEventListener("click", () => { da.pending = []; renderSandbox(r); daDraw(); });
+      parts.push(go, clear);
+    } else parts.push(el("span", { class: "hint" }, r.kind === "rayleigh_benard" ? "也可以在 ① 稀疏观测图上点空地，自己放传感器"
+      : r.dim === 2 ? "也可以在同化结果图上点空地，自己放传感器" : "也可以在 u(x) 曲线图上点击横坐标，自己放传感器"));
   } else if (rec) parts.push(el("span", { class: "hint" }, "去这个位置测一组读数，加进 CSV 再算一次"));
   if (da.added.length) parts.push(el("span", { class: "hint" }, `已补测 ${da.added.length} 次`));
   box.classList.toggle("hidden", !parts.length);
   box.replaceChildren(...parts);
 }
 
-function runPending() {
-  if (da.running || !da.pending.length) return;
+function runPending(explicit = null) {
+  const picks = explicit || da.pending;
+  if (da.running || !picks.length) return;
   const r = da.data;
+  const prevSaved = da.prev;
+  const restorePending = explicit ? null : picks.slice();
   da.prev = daSummary(r);
-  const picks = da.pending;
   da.added = da.added.concat(picks);
-  da.pending = [];
-  daRun(picks.length);
+  if (!explicit) da.pending = [];
+  daRun(picks.length, prevSaved, restorePending);
 }
 
 function daSummary(r) {
@@ -2569,7 +2721,7 @@ function renderLikelihood(r) {
     { x: flo, colour: "var(--s2)", dash: "2 3" }, { x: fhi, colour: "var(--s2)", dash: "2 3" }];
   if (da.revealed) vl.push({ x: r.true_alpha, colour: "var(--exact)", width: 2.4, label: "真值" });
   const curve = r.curve.map((v) => Math.min(v, 30));
-  const level = r.zoom ? r.zoom.level : 3.84;
+  const level = r.level ?? (r.zoom ? r.zoom.level : 3.84);
   const hl = [{ y: level, colour: "var(--ok)", label: `${fmt(level)}：95%` }];
   const box = el("div", { class: "da-charts" }, daChart({ title: "−2 log L（整个搜索范围，对数横轴，最低点为 0）", x: r.grid,
     series: [{ name: "剖面似然", y: curve, colour: "var(--accent)" }], lo: 0, hi: 30, logx: true, xlabel: "α", band: [lo, hi],
@@ -2590,14 +2742,22 @@ function daDraw() {
   $("da-plot").replaceChildren();
   if (r.kind === "inversion") {
     $("da-plot").replaceChildren(renderLikelihood(r));
-    const maps = [];
+    const maps = [], scales = [];
     if (r.st) {
       const sc = robust([r.st.u]);
       maps.push(spaceTime({ ...r, x: r.st.x }, r.st.u, "α 估计值下的重构 u(x, t)", "diverge", sc, 0, null));
-      if (da.revealed && r.st.truth) maps.push(spaceTime({ ...r, x: r.st.x }, r.st.truth, "隐藏真值", "diverge", sc, 0, null));
+      scales.push(scaleBar("diverge", -sc, sc, "u"));
+      if (da.revealed && r.st.truth) {
+        maps.push(spaceTime({ ...r, x: r.st.x }, r.st.truth, "隐藏真值", "diverge", sc, 0, null));
+        const err = r.st.u.map((row, k) => row.map((v, i) => v - r.st.truth[k][i]));
+        const esc = da.errScale ? robust([err]) : sc;
+        maps.push(spaceTime({ ...r, x: r.st.x }, err, "重构 − 真值", "diverge", esc, 0, null));
+        if (da.errScale) scales.push(scaleBar("diverge", -esc, esc, "误差"));
+      }
     }
     $("da-maps").replaceChildren(...maps);
-    $("da-scale").replaceChildren();
+    $("da-scale").replaceChildren(...scales);
+    $("da-curves").replaceChildren();
     return;
   }
   if (r.frames) $("da-t").textContent = `t = ${fmt(r.frames[da.frame].t)}  ·  第 ${da.frame + 1} / ${r.frames.length} 帧`;
@@ -2605,17 +2765,21 @@ function daDraw() {
   else if (r.dim === 2) kolmogorovMaps(r);
   else {
     const f = r.frames[da.frame], rec = r.report.recommendation;
-    $("da-plot").replaceChildren(bandChart(r.x, f, r.sensors, rec ? rec.x : null, $("da-plot")));
+    $("da-plot").replaceChildren(bandChart(r.x, f, r.sensors, rec ? rec.x : null, $("da-plot"), r));
     const st = r.st, sc = robust([st.u, st.lf]);
     const maps = [spaceTime(r, st.u, "同化结果 u(x, t)", "diverge", sc, 0, f.t)];
     if (st.lf) maps.push(spaceTime(r, st.lf, "低保真（没用读数）", "diverge", sc, 0, f.t));
     if (st.std) maps.push(spaceTime(r, st.std, "后验标准差", "spread", robust([st.std]), 0, f.t));
+    const scales = [scaleBar("diverge", -sc, sc, "u"), ...(st.std ? [scaleBar("spread", 0, robust([st.std]), "后验标准差")] : [])];
     if (da.revealed && st.truth) {
       maps.push(spaceTime(r, st.truth, "隐藏真值", "diverge", sc, 0, f.t));
-      maps.push(spaceTime(r, st.u.map((row, k) => row.map((v, i) => v - st.truth[k][i])), "同化 − 真值", "diverge", sc, 0, f.t));
+      const err = st.u.map((row, k) => row.map((v, i) => v - st.truth[k][i]));
+      const esc = da.errScale ? robust([err]) : sc;
+      maps.push(spaceTime(r, err, "同化 − 真值", "diverge", esc, 0, f.t));
+      if (da.errScale) scales.push(scaleBar("diverge", -esc, esc, "误差"));
     }
     $("da-maps").replaceChildren(...maps);
-    $("da-scale").replaceChildren(scaleBar("diverge", -sc, sc, "u"), ...(st.std ? [scaleBar("spread", 0, robust([st.std]), "后验标准差")] : []));
+    $("da-scale").replaceChildren(...scales);
   }
   renderCurves(r);
 }
@@ -2631,17 +2795,24 @@ function kolmogorovMaps(r) {
   const sq = { Lx: r.L, Ly: r.L, ys: f.w.map((_, j) => (j + 0.5) * r.L / f.w.length), scale, W: 320, hover };
   const maps = [];
   maps.push(mapFigure(f.lf, r, { ...sq, title: "低保真", sub: "32² 粗网格，Re 偏小，不用读数" }));
-  maps.push(mapFigure(f.w, r, { ...sq, sensors: true, marks: true, title: "同化结果（4D-Var）", sub: "点 = 涡量传感器" }));
+  maps.push(mapFigure(f.w, r, { ...sq, sensors: true, marks: true, title: "同化结果（4D-Var）", sub: `点 = 涡量传感器${r.demo ? "；点击可放新传感器" : ""}`,
+    click: r.demo ? (x, y) => addPending2D(r, x, y) : null }));
+  const scales = [scaleBar("diverge", -scale, scale, "涡量 ω")];
   if (da.revealed && f.truth) {
     maps.push(mapFigure(f.truth, r, { ...sq, title: "隐藏真值", sub: "截到 64² 能分辨的尺度" }));
-    maps.push(mapFigure(f.w.map((row, j) => row.map((v, i) => v - f.truth[j][i])), r, { ...sq, title: "同化 − 真值", sub: "误差场" }));
+    const err = f.w.map((row, j) => row.map((v, i) => v - f.truth[j][i]));
+    const esc = da.errScale ? robust([err]) : scale;
+    maps.push(mapFigure(err, r, { ...sq, scale: esc, title: "同化 − 真值", sub: da.errScale ? "误差场（独立色标）" : "误差场" }));
+    if (da.errScale) scales.push(scaleBar("diverge", -esc, esc, "误差"));
   }
   $("da-maps").replaceChildren(...maps);
-  $("da-scale").replaceChildren(scaleBar("diverge", -scale, scale, "涡量 ω"), el("span", { class: "hint" }, r.report.recommendation ? "橙色圈：建议补测的位置" : ""));
+  $("da-scale").replaceChildren(...scales, el("span", { class: "hint" }, r.report.recommendation ? "橙色圈：建议补测的位置" : ""));
 }
 
 function daShow(r, keepView = false) {
-  if (!keepView) { da.step = null; da.focus = null; }
+  const sameKind = da.data && da.data.kind === r.kind && da.data.dim === r.dim;
+  if (!keepView) { da.step = null; da.focus = null; da.pin = null; da.hover = null; }
+  if (!sameKind) { da.layer = "field"; da.variable = "b"; }
   da.data = r;
   const rep = r.report;
   const state = r.kind === "inversion" ? r.inversion.state : rep.state;
@@ -2669,7 +2840,7 @@ function daShow(r, keepView = false) {
   if (player) {
     const slider = $("da-frame");
     slider.max = String(r.frames.length - 1);
-    if (!keepView) da.frame = r.kind === "rayleigh_benard" ? r.frames.length - 1 : Math.min(da.frame || r.frames.length - 1, r.frames.length - 1);
+    if (!keepView) da.frame = (r.kind === "rayleigh_benard" || !sameKind) ? r.frames.length - 1 : Math.min(da.frame ?? r.frames.length - 1, r.frames.length - 1);
     slider.value = String(da.frame);
   }
   renderReveal(r);
@@ -2681,54 +2852,92 @@ function daShow(r, keepView = false) {
   daDraw();
 }
 
-async function daRun(added = 0) {
+async function daRun(added = 0, prevSaved = null, restorePending = null) {
   if (da.running) return;
   da.running = true;
   play(false);
   const body = { source: da.source, tol: $("da-tol").value, budget: Number($("da-budget").value) };
   if (da.source === "demo") {
     body.demo = { equation: $("da-eq").value, layout: $("da-layout").value, sensors: Number($("da-sensors").value),
-      seed: Number($("da-seed").value), model_error: Number($("da-me").value), steady: $("da-steady").checked };
+      seed: Number($("da-seed").value), model_error: Number($("da-me").value), steady: $("da-steady").checked,
+      ra: Number($("da-ra").value), closure: $("da-closure").value, sensing: $("da-sensing").value };
     body.added = da.added;
-  } else { body.problem = $("da-problem").value; body.csv = $("da-csv").value; }
+  } else {
+    body.problem = $("da-problem").value; body.csv = $("da-csv").value;
+    body.inversion = $("da-data-inv").checked;
+  }
   $("da-go").disabled = true;
+  $("da-cancel").classList.remove("hidden");
+  $("da-cancel").disabled = false;
   $("da-rec").querySelectorAll("button").forEach((b) => { b.disabled = true; });
   $("da-error").classList.add("hidden");
   const eqNow = $("da-eq").value;
-  $("da-status").textContent = da.source !== "demo" ? "agent 正在同化、判定……"
-    : eqNow === "kolmogorov" ? "agent 正在同化、判定（2D：生成 128² 真值约 10 秒，两个窗口的 4D-Var 加三次留出重拟合，一到两分钟）……"
-    : eqNow === "rayleigh_benard" ? "agent 正在同化、判定（对流：第一次先生成合成数据约两三分钟；集合滤波 40 帧加三次留出重跑，需要加密低保真时再算一轮，共几分钟）……"
+  $("da-status").textContent = da.source !== "demo" ? ($("da-data-inv").checked ? "正在反演 α（扫剖面似然曲线）……" : "agent 正在同化、判定……")
+    : eqNow === "kolmogorov" ? "agent 正在同化、判定（2D：生成 128² 真值约 10 秒，两个窗口的 4D-Var 加三次留出重拟合）……"
+    : eqNow === "rayleigh_benard" ? "agent 正在同化、判定（对流：集合滤波 40 帧加三次留出重跑，需要加密时再算一轮）……"
     : eqNow === "inversion" ? "正在反演 α（扫一遍似然曲线，十几秒）……"
     : "agent 正在同化、判定……";
   $("da-status").classList.remove("hidden");
   try {
-    const r = await api("/api/assimilate", body);
+    let r;
+    const started = await api("/api/assimilate/start", body);
+    if (started && started.job) {
+      da.jobId = started.job.id;
+      while (true) {
+        const { job } = await api(`/api/jobs/${da.jobId}`);
+        const ev = job.events && job.events[job.events.length - 1];
+        if (ev && ev.text) $("da-status").textContent = `${ev.text}（已用 ${fmt(job.elapsed, 2)} 秒）`;
+        if (job.state === "done") { r = job.result; break; }
+        if (job.state !== "running") throw new Error(job.error || (job.state === "cancelled" ? "已取消" : "同化未完成"));
+        await new Promise((res) => setTimeout(res, 450));
+      }
+    } else r = started;
     r.added = da.added.slice();
     if (!added) da.revealed = false;  // a new experiment starts blind; a re-run after a sensor keeps the reveal
     daShow(r);
   } catch (e) {
-    if (added) { const back = da.added.splice(da.added.length - added, added); da.pending = back; }  // not read: give them back
+    if (added) {
+      da.added.splice(da.added.length - added, added);
+      da.prev = prevSaved;
+      if (restorePending) da.pending = restorePending;
+      if (da.data) { renderSandbox(da.data); daDraw(); }
+    }
     $("da-error").textContent = e.message; $("da-error").classList.remove("hidden");
     $("da-rec").querySelectorAll("button").forEach((b) => { b.disabled = false; });
   }
-  finally { da.running = false; $("da-go").disabled = false; $("da-status").classList.add("hidden"); }
+  finally { da.running = false; da.jobId = null; $("da-go").disabled = false; $("da-cancel").classList.add("hidden"); $("da-status").classList.add("hidden"); }
 }
 
 function setupAssim() {
   $("da-tab-demo").addEventListener("click", () => daSource("demo"));
   $("da-tab-data").addEventListener("click", () => daSource("data"));
+  $("da-data-inv").addEventListener("change", syncDaControls);
+  $("da-fill-sample").addEventListener("click", () => {
+    $("da-problem").value = JSON.stringify({ problem: { kind: "heat", domain: [[0, 1]], t_final: 0.5,
+      coefficients: { alpha: 0.05 }, initial: "sin(pi*x)", boundary_value: "0" }, lf: { coefficients: { alpha: 0.08 } } }, null, 2);
+    const xs = [0.2, 0.35, 0.5, 0.65, 0.8], ts = [0.1, 0.25, 0.4, 0.5], rows = ["x,t,value,sigma"];
+    for (const t of ts) for (const x of xs) {
+      const val = Math.exp(-0.05 * Math.PI * Math.PI * t) * Math.sin(Math.PI * x);
+      rows.push(`${x},${t},${val.toFixed(4)},0.01`);
+    }
+    $("da-csv").value = rows.join("\n");
+  });
   $("da-eq").addEventListener("change", () => {
     const eq = $("da-eq").value, rb = eq === "rayleigh_benard", two = eq === "kolmogorov" || rb;
-    $("da-me-row").classList.toggle("hidden", eq !== "burgers");
-    $("da-steady-row").classList.toggle("hidden", eq !== "inversion");
     const n = $("da-sensors");
     n.min = rb ? "8" : two ? "9" : "1"; n.max = rb ? "256" : two ? "400" : "20"; n.value = rb ? "64" : two ? "144" : "6";
     $("da-tol").value = two ? "0.5" : "0.1";
     $("da-tol-note").textContent = rb ? "· 末段速度相对 L2" : two ? "· 末窗涡量相对 L2" : "· 全时空相对 L2";
     daReset();
+    syncDaControls();
   });
-  for (const id of ["da-layout", "da-sensors", "da-seed", "da-me", "da-steady"]) $(id).addEventListener("change", daReset);
-  $("da-go").addEventListener("click", () => { if (da.running) return; if (da.source === "demo") daReset(); daRun(); });
+  for (const id of ["da-layout", "da-sensors", "da-seed", "da-me", "da-steady", "da-ra", "da-closure", "da-sensing"]) $(id).addEventListener("change", daReset);
+  $("da-go").addEventListener("click", () => { if (da.running) return; daReset(); daRun(); });
+  $("da-cancel").addEventListener("click", async () => {
+    if (!da.jobId) return;
+    $("da-cancel").disabled = true;
+    try { await api(`/api/jobs/${da.jobId}/cancel`, {}); } catch { /* ignore */ }
+  });
   $("da-frame").addEventListener("input", () => { play(false); setFrame(Number($("da-frame").value)); });
   $("da-play").addEventListener("click", () => {
     const r = da.data;
@@ -2740,6 +2949,7 @@ function setupAssim() {
   $("da-speed").addEventListener("change", () => { da.speed = Number($("da-speed").value); if (da.playing) play(true); });
   let resizing;
   window.addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(daDraw, 150); });
+  syncDaControls();
 }
 
 function setupNav() {

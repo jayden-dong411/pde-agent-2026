@@ -32,7 +32,7 @@ def _h5py():
     try:
         import h5py
     except ImportError as exc:  # pragma: no cover - depends on the environment
-        raise RuntimeError("reading The Well needs h5py: pip install h5py (or pip install -e '.[well]')") from exc
+        raise ImportError("reading The Well needs h5py: pip install h5py (or pip install -e '.[well]')") from exc
     return h5py
 
 
@@ -69,8 +69,9 @@ class WellFile:
     ny: int
 
     def __str__(self) -> str:
+        dt_str = f"Δt={self.times[1] - self.times[0]:g}" if self.times.size >= 2 else "单帧"
         return (f"{self.path.name}: Ra={self.Ra:g}, Pr={self.Pr:g}, {self.trajectories} 条轨迹，"
-                f"{self.times.size} 帧（Δt={self.times[1] - self.times[0]:g}），网格 {self.nx}×{self.ny}")
+                f"{self.times.size} 帧（{dt_str}），网格 {self.nx}×{self.ny}")
 
 
 def _scalar(f, name: str, fallback: float | None) -> float | None:
@@ -86,12 +87,17 @@ def open_file(path: str | Path) -> WellFile:
     """The file's parameters (Ra and Pr from ``scalars``, else from the file name) and sizes."""
     h5py = _h5py()
     path = Path(path).expanduser()
-    m = re.search(r"Rayleigh_([0-9.eE+-]+)_Prandtl_([0-9.eE+-]+)", path.name)
+    m = re.search(r"Rayleigh_([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)_Prandtl_([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)",
+                  path.stem)
     with h5py.File(path, "r") as f:
         shape = f["t0_fields/buoyancy"].shape
         times = np.asarray(f["dimensions/time"][()], dtype=float) if "dimensions/time" in f else 0.25 * np.arange(shape[1])
-        Ra = _scalar(f, "Rayleigh", float(m.group(1)) if m else None)
-        Pr = _scalar(f, "Prandtl", float(m.group(2)) if m else None)
+        Ra = _scalar(f, "Rayleigh", None)
+        if Ra is None and m:
+            Ra = float(m.group(1))
+        Pr = _scalar(f, "Prandtl", None)
+        if Pr is None and m:
+            Pr = float(m.group(2))
     if Ra is None or Pr is None:
         raise ValueError(f"{path.name}: no Rayleigh/Prandtl in scalars or in the file name")
     return WellFile(path, Ra, Pr, int(shape[0]), times, int(shape[2]), int(shape[3]))
@@ -101,10 +107,11 @@ def read(path: str | Path, trajectory: int, frames: slice | list | np.ndarray, v
     """b (and u, v) of one trajectory at the given time indices: arrays (frames, nx, ny), float64."""
     h5py = _h5py()
     with h5py.File(Path(path).expanduser(), "r") as f:
-        index = np.arange(f["t0_fields/buoyancy"].shape[1])[frames]
-        out = {"index": index, "b": np.asarray(f["t0_fields/buoyancy"][trajectory, index], dtype=float)}
+        index = np.atleast_1d(np.arange(f["t0_fields/buoyancy"].shape[1])[frames])
+        uniq, inv = np.unique(index, return_inverse=True)
+        out = {"index": index, "b": np.asarray(f["t0_fields/buoyancy"][trajectory, uniq], dtype=float)[inv]}
         if velocity:
-            vel = np.asarray(f["t1_fields/velocity"][trajectory, index], dtype=float)
+            vel = np.asarray(f["t1_fields/velocity"][trajectory, uniq], dtype=float)[inv]
             out["u"], out["v"] = vel[..., 0], vel[..., 1]
     return out
 

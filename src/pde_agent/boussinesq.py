@@ -20,6 +20,7 @@ Every array may carry leading batch axes (an ensemble): physical fields are ``(.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -36,8 +37,9 @@ def coefficients(problem_or_dict) -> dict:
     Lx = float(domain[0][1] - domain[0][0]) if domain else float(c.get("Lx", DEFAULT["Lx"]))
     Ly = float(domain[1][1] - domain[1][0]) if domain else float(c.get("Ly", DEFAULT["Ly"]))
     Ra, Pr = float(c.get("Ra", DEFAULT["Ra"])), float(c.get("Pr", DEFAULT["Pr"]))
-    if Ra <= 0 or Pr <= 0:
-        raise ValueError("Ra and Pr must be positive")
+    if not (math.isfinite(Ra) and Ra > 0 and math.isfinite(Pr) and Pr > 0 and math.isfinite(Lx) and Lx > 0
+            and math.isfinite(Ly) and Ly > 0):
+        raise ValueError("Ra, Pr, Lx and Ly must be finite and positive")
     return {"Ra": Ra, "Pr": Pr, "Lx": Lx, "Ly": Ly, "kappa": (Ra * Pr) ** -0.5, "nu": (Ra / Pr) ** -0.5,
             "bottom": float(c.get("bottom", DEFAULT["bottom"] * Ly)), "top": float(c.get("top", DEFAULT["top"]))}
 
@@ -64,7 +66,8 @@ class State:
     last: tuple | None = field(default=None, repr=False)
 
     def copy(self) -> State:
-        return State(self.b.copy(), self.w.copy(), self.t, None if self.last is None else tuple(a.copy() for a in self.last))
+        last = None if self.last is None else (self.last[0].copy(), self.last[1].copy(), float(self.last[2]))
+        return State(self.b.copy(), self.w.copy(), float(self.t), last)
 
 
 class Channel:
@@ -77,14 +80,18 @@ class Channel:
             raise ValueError("need an even nx >= 8 and ny >= 8")
         self.nx, self.ny, self.Lx, self.Ly = int(nx), int(ny), float(Lx), float(Ly)
         self.Ra, self.Pr = float(Ra), float(Pr)
-        self.kappa, self.nu = (Ra * Pr) ** -0.5, (Ra / Pr) ** -0.5
-        self.bottom = float(Ly if bottom is None else bottom)
+        if not (math.isfinite(self.Ra) and self.Ra > 0 and math.isfinite(self.Pr) and self.Pr > 0
+                and math.isfinite(self.Lx) and self.Lx > 0 and math.isfinite(self.Ly) and self.Ly > 0
+                and math.isfinite(cluster) and 0.0 <= cluster <= 1.0):
+            raise ValueError("Ra, Pr, Lx, Ly must be positive and 0 <= cluster <= 1")
+        self.kappa, self.nu = (self.Ra * self.Pr) ** -0.5, (self.Ra / self.Pr) ** -0.5
+        self.bottom = float(self.Ly if bottom is None else bottom)
         self.top = float(top)
-        self.x = np.arange(nx) * Lx / nx
-        self.y = wall_nodes(ny, Ly, cluster)
+        self.x = np.arange(nx) * self.Lx / nx
+        self.y = wall_nodes(ny, self.Ly, cluster)
         self.nk = nx // 2 + 1
-        self.k = 2 * math.pi / Lx * np.arange(self.nk)
-        self.dealias = self.k < (2 * math.pi / Lx) * nx / 3.0
+        self.k = 2 * math.pi / self.Lx * np.arange(self.nk)
+        self.dealias = np.arange(self.nk) * 3 < self.nx
         h = np.diff(self.y)
         hm, hp = h[:-1], h[1:]  # spacing below and above every interior node
         self.d2 = np.stack([2 / (hm * (hm + hp)), -2 / (hm * hp), 2 / (hp * (hm + hp))])  # (3, ny - 2)
@@ -216,8 +223,9 @@ class Channel:
 
     def eddy_viscosity(self, P: np.ndarray, u: np.ndarray | None = None, v: np.ndarray | None = None) -> np.ndarray:
         """nu_t = (C delta)^2 |S| in physical space, |S| = sqrt(2 S_ij S_ij) from the stream function."""
-        if u is None:
+        if u is None or v is None:
             u, v = self.dy_wall(self.physical(P)), -self.dx(P)
+            u[..., 0] = u[..., -1] = 0.0
         ux = self.dx(self.spectral(u))
         S = np.sqrt(4 * ux**2 + (self.dy_wall(u) + self.dx(self.spectral(v))) ** 2)  # v_y = -u_x
         return (self.cs * self.delta) ** 2 * S
@@ -232,6 +240,7 @@ class Channel:
 
     def _advection(self, B, W, P):
         u = self.dy_wall(self.physical(P))
+        u[..., 0] = u[..., -1] = 0.0
         v = -self.dx(P)
         b, w = self.physical(B), self.physical(W)
         nb = -(u * self.dx(B) + v * self.dy(b))
@@ -254,8 +263,11 @@ class Channel:
         dx = self.Lx / self.nx
         dy = float(np.min(np.diff(self.y)))
         dt = cfl / (umax / dx + vmax / dy)
-        if self.cs > 0 and self.nut_max > 0:  # the explicit eddy terms: diffusion number <= 0.2
-            dt = min(dt, 0.2 * min(dx, dy) ** 2 / (self.nut_max * max(1.0, 1.0 / self.prandtl_t)))
+        if self.cs > 0:
+            if not (self.nut_max >= 0.0):
+                return float("nan")
+            if self.nut_max > 0:  # the explicit eddy terms: diffusion number <= 0.2
+                dt = min(dt, 0.2 * min(dx, dy) ** 2 / (self.nut_max * max(1.0, 1.0 / self.prandtl_t)))
         return dt
 
     def _wall_basis(self, dt: float):
@@ -284,12 +296,12 @@ class Channel:
         return out
 
     def step(self, s: State, dt: float) -> State:
-        """One CN-AB2 step (variable-step AB2; AB1 on the first step). The wall
+        """One CN-AB2 step (variable-step AB2; AB1 on the first step or when the step jumps > 2x). The wall
         vorticity is solved together with the new stream function (implicit Thom condition), which keeps the
         scheme stable at diffusion numbers far above one near the plates."""
         P = self.streamfunction(s.w)
         NB, NW, _, _ = self._advection(s.b, s.w, P)
-        if s.last is not None:  # variable-step AB2
+        if s.last is not None and s.last[2] > 0.0 and dt / s.last[2] <= 2.0:  # variable-step AB2
             r = dt / s.last[2]
             AB, AW = (1 + r / 2) * NB - r / 2 * s.last[0], (1 + r / 2) * NW - r / 2 * s.last[1]
         else:
@@ -314,7 +326,7 @@ class Channel:
         return State(b_new, w_new, s.t + dt, (NB, NW, dt))
 
     def run(self, state: State, times, cfl: float = 0.35, dt_max: float = 0.02, check: int = 8,
-            min_ratio: float = 2.0**-8) -> list[State]:
+            min_ratio: float = 2.0**-8, deadline: float | None = None) -> list[State]:
         """Advance to every one of ``times`` (ascending, >= state.t). The step is re-set from the CFL number
         every ``check`` steps, from a ladder of values (dt_max / 2^(m/4)) so that the tridiagonal factors are
         reused; the last step of an interval lands on its time.
@@ -322,15 +334,24 @@ class Channel:
         A run whose CFL step falls below ``min_ratio * dt_max`` is blowing up (its velocity grows without bound
         while still finite) and raises FloatingPointError at once (v3.2.1): before, the step shrank towards zero
         and a batched ensemble with one such member never finished."""
-        out, s = [], state
+        times_arr = np.atleast_1d(np.asarray(times, dtype=float))
+        if times_arr.size:
+            if not np.all(np.isfinite(times_arr)):
+                raise ValueError("times must be finite")
+            if times_arr[0] < state.t - 1e-12 or np.any(np.diff(times_arr) < -1e-12):
+                raise ValueError("times must be non-decreasing and >= state.t")
+        out, s = [], state.copy()
         count = 0
         dt = None
-        for target in np.asarray(times, dtype=float):
+        for target in times_arr:
             while target - s.t > 1e-12:
+                if deadline is not None and count % check == 0 and time.perf_counter() > deadline:
+                    raise TimeoutError("the Boussinesq run passed its time budget")
                 if dt is None or count % check == 0:
-                    limit = min(dt_max, self.cfl_dt(s, cfl))
-                    if not limit >= min_ratio * dt_max:  # also catches NaN
+                    cfl_step = self.cfl_dt(s, cfl)
+                    if not (cfl_step >= min_ratio * dt_max):  # also catches NaN
                         raise FloatingPointError("the Boussinesq run is blowing up (its time step collapsed)")
+                    limit = min(dt_max, cfl_step)
                     m = max(0, math.ceil(4 * math.log2(dt_max / limit) - 1e-9))
                     dt = dt_max / 2 ** (m / 4)
                 step = min(dt, target - s.t)

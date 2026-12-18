@@ -253,7 +253,8 @@ def layout_2d(kind: str, m: int, seed: int = 0) -> np.ndarray:
     elif kind == "eccentric":
         unit = 0.5 * grid
     elif kind == "occluded":
-        unit = grid[(grid[:, 0] < 0.35) | (grid[:, 0] > 0.75)]
+        kept = grid[(grid[:, 0] < 0.35) | (grid[:, 0] > 0.75)]
+        unit = kept if kept.size else grid[:max(1, min(m, grid.shape[0]))]
     else:
         unit = grid
     return np.mod(unit, 1.0) * L
@@ -358,7 +359,8 @@ class ConvectionCase:
         x0, y0 = float(point[0]), float(point[1])
         nx = self.frames["b"].shape[1]
         x = np.arange(nx) * the_well.LX / nx
-        ys = np.r_[0.0, self.y, the_well.LY]
+        pad_plates = self.y[0] > 1e-12 and self.y[-1] < the_well.LY - 1e-12
+        ys = np.r_[0.0, self.y, the_well.LY] if pad_plates else np.asarray(self.y)
         H = operator(x, ys, the_well.LX, np.array([[x0, y0]]))
         c = self.problem.coefficients
         times = np.unique(np.round(obs.times, 12))
@@ -366,8 +368,8 @@ class ConvectionCase:
         clean = []
         for k in index:
             f = self.frames["b"][k]
-            padded = np.concatenate([np.full((nx, 1), c["bottom"]), f, np.full((nx, 1), c["top"])], axis=1)
-            clean.append(float((H @ padded.ravel())[0]))
+            field = np.concatenate([np.full((nx, 1), c["bottom"]), f, np.full((nx, 1), c["top"])], axis=1) if pad_plates else f
+            clean.append(float((H @ field.ravel())[0]))
         sigma = float(np.median(obs.sigma()))
         rng = np.random.default_rng(seed + 104729 + int(1000 * x0) * 7 + int(1000 * y0))
         values = np.asarray(clean) + rng.normal(0.0, sigma, len(clean))
@@ -396,7 +398,8 @@ def layout_box(kind: str, m: int, seed: int = 0, Lx: float = 4.0, Ly: float = 1.
     elif kind == "eccentric":
         grid = np.c_[0.25 * grid[:, 0], grid[:, 1]]
     elif kind == "occluded":
-        grid = grid[(grid[:, 0] < 0.35) | (grid[:, 0] > 0.75)]
+        kept = grid[(grid[:, 0] < 0.35) | (grid[:, 0] > 0.75)]
+        grid = kept if kept.size else grid[:max(1, min(m, grid.shape[0]))]
     grid[:, 1] = np.clip(grid[:, 1], 0.0, 1.0)
     return np.c_[np.mod(grid[:, 0], 1.0) * Lx, margin + grid[:, 1] * (Ly - 2 * margin)]
 
@@ -408,16 +411,18 @@ def synthetic_convection_file(Ra: float = 1e6, folder: str | None = None, fine: 
     for a 128 x 65 LF must be finer than the LF itself (v3.3.0)."""
     import os
     from pathlib import Path
+    from uuid import uuid4
 
     from .the_well import write_synthetic
 
     base = Path(folder or os.environ.get("PDE_AGENT_CACHE") or Path.home() / ".pde_agent" / "cache")
     fine = Ra > 1.01e7 if fine is None else bool(fine)
-    tag = "fine_" if fine and Ra <= 1.01e7 else ""
+    nx, ny = (256, 129) if fine else (128, 65)
+    tag = "fine_" if fine else ""
     path = base / f"rayleigh_benard_synthetic_{tag}Rayleigh_{Ra:g}_Prandtl_1.hdf5"
     if not path.exists():
-        tmp = path.with_suffix(".part")
-        write_synthetic(tmp, Ra=Ra, frames=161, nx=256 if fine else 128, ny=129 if fine else 65)
+        tmp = path.with_suffix(f".part.{os.getpid()}.{uuid4().hex[:8]}")
+        write_synthetic(tmp, Ra=Ra, frames=161, nx=nx, ny=ny)
         tmp.replace(path)
     return str(path)
 
@@ -443,12 +448,13 @@ def convection_case(path: str | None = None, trajectory: int = 0, start: float =
     data = the_well.read(path, trajectory, sel)
     x = np.arange(info.nx) * the_well.LX / info.nx
     positions = layout_box(kind, sensors, seed)
-    ys = np.r_[0.0, y, the_well.LY]
+    pad_plates = y[0] > 1e-12 and y[-1] < the_well.LY - 1e-12
+    ys = np.r_[0.0, y, the_well.LY] if pad_plates else np.asarray(y)
     H = operator(x, ys, the_well.LX, positions)
     readings = []
     for f in data["b"]:
-        padded = np.concatenate([np.full((info.nx, 1), bottom), f, np.full((info.nx, 1), top)], axis=1)
-        readings.append(H @ padded.ravel())
+        field = np.concatenate([np.full((info.nx, 1), bottom), f, np.full((info.nx, 1), top)], axis=1) if pad_plates else f
+        readings.append(H @ field.ravel())
     clean = np.concatenate(readings)
     sigma = noise * abs(bottom - top)
     rng = np.random.default_rng(seed + 7919)

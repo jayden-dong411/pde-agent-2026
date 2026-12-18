@@ -385,17 +385,34 @@ class ExperienceStore:
             work = predicted.get(spec.name)
             return work is None or not math.isfinite(cheapest) or work <= EXPLORE_RATIO * cheapest
 
+        def expected_work(spec, st):
+            return (predicted.get(spec.name, math.inf) if spec.name in predicted else st.mean_work) \
+                / max(st.success_rate, 1e-9)
+
+        # v3.4.1: the cheapest expected work among methods that already succeeded here. An untried method is
+        # explored first only when it is predicted to beat that: with the "long" tag filter, Lax-Wendroff
+        # looked untried on exam-advection-long, went before RK4-Central4 (known good and predicted 4x cheaper)
+        # and cost 43x the work (the bulk of frozen memory's 1.57x)
+        known = [expected_work(s, stats[s.name]) for s in candidates
+                 if s.name in stats and stats[s.name].success_rate >= RELIABLE]
+        best_known = min(known, default=math.inf)
+
         def key(item):
             index, spec = item
             st = stats.get(spec.name)
             work = predicted.get(spec.name, math.inf)
             if st is None:
-                # untried: optimistic when exploring and plausible, otherwise after known-good methods
-                return (0 if explore and plausible(spec) else 1, 0.0, work, -spec.order, index)
+                # untried: optimistic when exploring, plausible and predicted cheaper than every known-good
+                # method; otherwise ranked by its prediction among the reliable known methods
+                if explore and plausible(spec) and (spec.name not in predicted or work < best_known):
+                    return (0, 0.0, work, -spec.order, index)
+                if explore:
+                    return (1, 0, work, -spec.order, index)
+                return (1, 0.0, work, -spec.order, index)
             # a method that fails more often than not goes after the reliable ones; among reliable ones the
             # expected work to succeed decides (a failure costs a retry with the next method)
             unreliable = 1 if st.success_rate < RELIABLE else 0
-            expected = (work if spec.name in predicted else st.mean_work) / max(st.success_rate, 1e-9)
+            expected = expected_work(spec, st)
             if not explore:
                 # known-good methods, then untried ones, then those that failed more often than not (v3.1.1:
                 # an unreliable method used to go before every untried one)

@@ -136,33 +136,68 @@ BURGERS_MODEL_ERRORS = (0.3, -0.3)  # the assimilator's viscosity is off by this
 BURGERS_WINDOWS = 4
 
 
-def run_inversion_eval(truths=INVERSION_TRUTHS, reps: int = INVERSION_REPS, guess: float = INVERSION_GUESS,
-                       progress=None) -> dict:
-    """Coverage of the 95% intervals for alpha over ``reps`` noise draws per hidden truth, and the near-steady
-    exams (which must not come out as identified)."""
+def _inversion_job(job):
+    """One inversion of the exam (run in a worker process)."""
     from .inversion import IDENTIFIED, invert_alpha
 
-    rows = []
-    for truth in truths:
-        for r in range(int(reps)):
-            case = heat_case(seed=truth, noise_seed=10_000 + 1_000 * truth + r, alpha_guess=guess)
-            inv = invert_alpha(case.problem, case.obs)
-            row = {"truth": truth, "rep": r, "alpha": inv.alpha, "interval": list(inv.interval),
-                   "fisher": list(inv.fisher), "covers": inv.covers(case.alpha),
-                   "covers_fisher": inv.covers(case.alpha, "fisher"), "state": inv.state, "inflate": inv.inflate}
-            rows.append(row)
-            if progress:
-                progress("coverage", row)
-    steady = []
-    for seed in STEADY_SEEDS:
-        case = heat_case(seed=seed, t_final=12.0, read_from=10.0, alpha_guess=guess)
+    kind, truth, r, guess = job
+    if kind == "coverage":
+        case = heat_case(seed=truth, noise_seed=10_000 + 1_000 * truth + r, alpha_guess=guess)
         inv = invert_alpha(case.problem, case.obs)
-        row = {"seed": seed, "alpha": inv.alpha, "interval": list(inv.interval), "state": inv.state,
-               "near_steady": inv.near_steady, "flagged": inv.state != IDENTIFIED and inv.near_steady,
-               "signal": inv.signal}
-        steady.append(row)
-        if progress:
-            progress("steady", row)
+        return {"truth": truth, "rep": r, "alpha": inv.alpha, "interval": list(inv.interval),
+                "fisher": list(inv.fisher), "covers": inv.covers(case.alpha),
+                "covers_fisher": inv.covers(case.alpha, "fisher"), "state": inv.state, "inflate": inv.inflate}
+    case = heat_case(seed=truth, t_final=12.0, read_from=10.0, alpha_guess=guess)
+    inv = invert_alpha(case.problem, case.obs)
+    return {"seed": truth, "alpha": inv.alpha, "interval": list(inv.interval), "state": inv.state,
+            "near_steady": inv.near_steady, "flagged": inv.state != IDENTIFIED and inv.near_steady,
+            "signal": inv.signal}
+
+
+def run_inversion_eval(truths=INVERSION_TRUTHS, reps: int = INVERSION_REPS, guess: float = INVERSION_GUESS,
+                       progress=None, workers: int | None = None) -> dict:
+    """Coverage of the 95% intervals for alpha over ``reps`` noise draws per hidden truth, and the near-steady
+    exams (which must not come out as identified).
+
+    v3.4.1: the draws run in ``workers`` processes (default: every core), each with one BLAS thread; one draw
+    takes about 2 s single-threaded but about 11 s when BLAS spreads its small solves over 4 threads, which
+    kept this exam out of the release gate. The result is the same in any order (every draw has its own seed)."""
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+
+    from .inversion import IDENTIFIED
+
+    jobs = [("coverage", t, r, guess) for t in truths for r in range(int(reps))]
+    jobs += [("steady", seed, 0, guess) for seed in STEADY_SEEDS]
+    workers = max(1, workers or min(len(jobs), os.cpu_count() or 1))
+    if workers <= 1:
+        out = []
+        for job in jobs:
+            out.append(_inversion_job(job))
+            if progress:
+                progress(job[0], out[-1])
+    else:
+        import multiprocessing as mp
+
+        from .sandbox import ONE_THREAD
+
+        saved = {k: os.environ.get(k) for k in ONE_THREAD}
+        os.environ.update({k: "1" for k in ONE_THREAD})  # fresh (spawned) workers read these when numpy loads
+        try:
+            with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as pool:
+                out = []
+                for job, row in zip(jobs, pool.map(_inversion_job, jobs, chunksize=4)):
+                    out.append(row)
+                    if progress:
+                        progress(job[0], row)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    rows = [row for job, row in zip(jobs, out) if job[0] == "coverage"]
+    steady = [row for job, row in zip(jobs, out) if job[0] == "steady"]
     alpha = np.array([r["alpha"] for r in rows])
     summary = {
         "draws": len(rows),
@@ -386,6 +421,14 @@ CONVECTION_WINDOW = (20.0, 30.0)  # time units: 40 readings at The Well's 0.25
 CONVECTION_BUDGET = 1800.0  # seconds per case for the filter and its refits; past it the case counts as refused
 
 
+def beats_baseline(a: float | None, b: float | None) -> bool | None:
+    """Whether the agent's error ``a`` beats a baseline's ``b``. v3.4.1: a baseline that produced no answer is
+    left out of the comparison (None) instead of counting as beaten; an agent with no answer never wins."""
+    if b is None:
+        return None
+    return a is not None and a < b
+
+
 def convection_row(spec: tuple, path: str | None = None, tol: float | None = None,
                    window: tuple[float, float] = CONVECTION_WINDOW, budget: float | None = CONVECTION_BUDGET,
                    lf_n: int | None = None, agent: bool = False, closure: str | None = None) -> dict:
@@ -412,6 +455,8 @@ def convection_row(spec: tuple, path: str | None = None, tol: float | None = Non
                                            {**options, "lf_n": int(lf_n or 64)})
             result = report.result
             row.update(lf_n=int(report.lf_n), rounds=len(report.rounds))
+            for r in report.rounds:  # v3.4.1: every grid the agent tried, not only the one it handed back
+                row.setdefault("grids", []).append(int(r.lf_n))
         else:
             result = assimilate_convection(case.problem, case.obs, "mf_enkf",
                                            {**options, **_convection_grid(lf_n or 64)}, verify=True, tol=tol)
@@ -426,25 +471,28 @@ def convection_row(spec: tuple, path: str | None = None, tol: float | None = Non
         s = case.score(result)  # the truth, only after the verdict
         row.update(state=v["state"], action=v["action"], predicted=v["predicted"], held_out_b=v["held_out_b"],
                    consistency=v["consistency"], coverage=v["coverage"], velocity=s["velocity"],
-                   velocity_judged=s["velocity_judged"], b=s["b"], b_judged=s["b_judged"], runtime=result.runtime,
+                   velocity_judged=s["velocity_judged"], b=s["b"], b_judged=s["b_judged"],
                    seconds_per_frame=result.info["seconds_per_frame"])
+        # v3.4.1: the time of every round (and of the refits behind each verdict), not only the last answer's
+        row["runtime"] = time.perf_counter() - started
+    row["baselines_failed"] = []
     for name in ("lf", "interp", "gappy_pod"):  # on the answer's own LF grid
         try:
             sb = case.score(assimilate_convection(case.problem, case.obs, name,
                                                  {**options, **_convection_grid(row["lf_n"])}))
         except AssimilationFailed:
             sb = {"b_judged": None, "velocity_judged": None}
+            row["baselines_failed"].append(name)
         row[f"{name}_b"] = sb["b_judged"]
         if name != "interp":
             row[f"{name}_velocity"] = sb.get("velocity_judged")
 
-    def less(a, b):
-        return a is not None and (b is None or a < b)
-
+    less = beats_baseline
     row["false_verified"] = row["state"] == VERIFIED and row["velocity_judged"] > tol
     row["beats_lf"] = less(row["velocity_judged"], row["lf_velocity"])
-    row["beats_all"] = row["beats_lf"] and less(row["velocity_judged"], row["gappy_pod_velocity"]) \
-        and less(row["b_judged"], row["interp_b"])
+    parts = [row["beats_lf"], less(row["velocity_judged"], row["gappy_pod_velocity"]),
+             less(row["b_judged"], row["interp_b"])]
+    row["beats_all"] = None if any(p is None for p in parts) else all(parts)
     return row
 
 
@@ -540,7 +588,11 @@ def run_convection_eval(folder: str | None = None, tol: float | None = None, wor
                "verified": sum(r["state"] == VERIFIED for r in rows),
                "false_verified": sum(r["false_verified"] for r in rows),
                "under_flagged": sum(r["state"] != VERIFIED for r in under), "under": len(under),
-               "beats_lf": sum(r["beats_lf"] for r in rows), "beats_all": sum(r["beats_all"] for r in rows),
+               "beats_lf": sum(bool(r["beats_lf"]) for r in rows), "beats_all": sum(bool(r["beats_all"]) for r in rows),
+               "compared_lf": sum(r["beats_lf"] is not None for r in rows),
+               "compared_all": sum(r["beats_all"] is not None for r in rows),
+               "baselines_failed": sum(bool(r["baselines_failed"]) for r in rows),
+               "agent_seconds": sum(r["runtime"] for r in rows),
                "failed": sum(r["failed"] is not None for r in rows),
                "refined": sum(r["lf_n"] > 64 for r in rows), "lf_n": lf_n or 64, "agent": agent,
                "closure": closure or "cap",

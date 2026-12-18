@@ -2,6 +2,22 @@
 
 每个版本都发布在 [GitHub Releases](https://github.com/jayden-dong411/pde-agent-2026/releases)，发布说明就是下面对应版本的内容。
 
+## v3.6.1 — 2026-12-18
+
+全仓 Bug 修复（P0/P1/P2）与网页“稀疏同化”过程/结果交互增强，保持 100% 离线零外部依赖。
+
+### 修正
+
+- **数据读取与 Boussinesq 内核**：`the_well._h5py()` 改抛 `ImportError` 让 CLI/Web 正确捕获；修复 `open_file()` 正则吞掉 `.hdf5` 点号导致小数 `Prandtl` 真实文件崩溃、`read()` 乱序/重复帧 `h5py` 报错及单帧 `__str__` 越界；修复 `boussinesq.State.copy()` 标量 `float.copy()`、`Channel.run()` `NaN` 守卫失效与变步长 AB2 步长比失稳、壁面无滑移 `u = 0` 缺失及整数去混叠。
+- **对流同化与主动传感**：修复 `_verdict_evidence()` 在异步传感器留出折缺帧时的崩溃与错帧打分、`convection_verdict()` `None` 格式化、`coverage_gap()` 空传感器、` _distance`/`_interp` 周期取模、`_opts()`（`lf_n`）与 `time_budget` 透传、帧匹配容差统一、`convection_sensing` 在 `sigma = 0` 处 `0/0` 污染、`to_grid()` Nyquist 缩放与 `_spun_up()` 缓存键。
+- **Agent、评测与 CLI**：修正对流 `DAReport.text()` 新息一致性文案与 `to_dict()` `rec.why`；区分超时与发散，修正 `Smagorinsky` Ra 守卫；修复 `da_exam` 非 Chebyshev 网格重复拼板与高 Ra 缓存撞名/原子写入；修复 `da_eval` `sensing_row` 预算与 `refined` 统计；补全 CLI `--data` 与 2D `--add` 闭环。
+- **Web 端修复**：修正 `_da_lock` 锁边界、稳态 `inversion` 揭晓误判绿标、`hi/lo` 门槛诊断、`DA_ACTIONS.out_of_budget`、Fisher `-Infinity` SVG 报错、切反演残留旧曲线、切“我的数据”泄漏 `da.prev`、全覆盖 `0/0` 崩溃、公式悬停/点击冲突与补测失败回滚。
+
+### 新增
+
+- **异步同化进度与取消**：`/api/assimilate/start` 接入 `JobManager`，实时汇报帧推进与留出折进度并支持取消。
+- **过程与结果增强**：1D 诊断表新增 `r* / r_need` 可辨识模态行；对流新增多轮网格对比表、`u` / `|u|` 速度视图、`Ra` / 闭合策略 / 补测策略选项及 ④ 图 `G(s)` 期望收益热图；支持“我的数据”直接反演 `α` 与一键填入示例 JSON + CSV；1D/2D 补齐点击放传感器沙盒与误差场独立色标切换。
+
 ## v3.6.0 — 2026-12-18
 
 网页“稀疏同化”标签从“只给结论”改成“把过程摆出来”：每一帧模型预报了什么、读数把它改了多少、最后得到什么；agent 每一步怎么决定、判定的每个指标是多少、门槛是多少；先盲测，再揭晓隐藏真值，给 agent 事前的判定打分。页面仍然完全离线，没有引入任何外部库。

@@ -477,10 +477,11 @@ def convection_row(spec: tuple, path: str | None = None, tol: float | None = Non
         # v3.4.1: the time of every round (and of the refits behind each verdict), not only the last answer's
         row["runtime"] = time.perf_counter() - started
     row["baselines_failed"] = []
+    baseline_opts = {k: v for k, v in options.items() if k != "time_budget"}
     for name in ("lf", "interp", "gappy_pod"):  # on the answer's own LF grid
         try:
             sb = case.score(assimilate_convection(case.problem, case.obs, name,
-                                                 {**options, **_convection_grid(row["lf_n"])}))
+                                                 {**baseline_opts, **_convection_grid(row["lf_n"])}))
         except AssimilationFailed:
             sb = {"b_judged": None, "velocity_judged": None}
             row["baselines_failed"].append(name)

@@ -422,8 +422,9 @@ def _convection(view, obs, tol, options, memory, say, started, budget: int = BUD
                 break
             if is_timeout or not can_refine:
                 if rounds:  # every grid tried failed: say which, for the exam's row
+                    why_all = "都未能完成" if is_timeout else "的低保真都发散了"
                     exc = AssimilationFailed(f"{'、'.join(f'{r.lf_n}×{r.lf_n // 2 + 1}' for r in rounds)} 和 "
-                                             f"{grid['nx']}×{grid['ny']} 都未能完成（{exc}）")
+                                             f"{grid['nx']}×{grid['ny']} {why_all}（{exc}）")
                 exc.lf_n, exc.rounds = nx, len(rounds) + 1
                 raise exc
             rounds.append(DARound(nx, UNVERIFIED, None, None, math.nan, None,

@@ -362,6 +362,17 @@ class PDEAgent:
                                      memory=self.da_memory, loso=loso,
                                      emit=lambda stage, text: self._emit(stage, text))
 
+    def assimilate_on_budget(self, problem: PDEProblem, obs, tol: float | None = None, budget=None, measure=None,
+                             lf_coefficients: dict | None = None, options: dict | None = None):
+        """v3.8.0: assimilation on a budget of compute seconds and sensors (``da_budget.Budget``): every round the
+        agent refines the LF model or adds a sensor, whichever is expected to cut the error estimate more per
+        share of budget. ``measure(obs, where)`` reads a new sensor (without it the agent only recommends).
+        Returns a ``da_budget.BudgetReport``; what each action bought is remembered for next time."""
+        from .da_budget import assimilate_on_budget
+
+        return assimilate_on_budget(problem, obs, tol, budget, measure, lf_coefficients, options, memory=self.da_memory,
+                                    emit=lambda stage, text: self._emit(stage, text))
+
     def ask(self, text: str, tol: float = 1e-3) -> SolveReport:
         """Solve a problem described in natural language (needs a language model)."""
         if self.brain is None:

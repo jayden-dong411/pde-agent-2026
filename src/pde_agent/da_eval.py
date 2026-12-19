@@ -1004,3 +1004,222 @@ def regression_calibration(rows: list[dict], error_key: str, tol: float) -> dict
     mapped = [{"state": r["state"], "error": r.get(error_key), "predicted": r.get("predicted"), "tol": tol}
               for r in rows]
     return {"set": "regression", **calibrate(mapped)}
+
+
+# --- v3.8.0: compute and sensors on one budget ---------------------------------------------------------------
+
+BUDGET_SENSORS = 3  # sensors the agent may add (read from the hidden truth, with the exam's noise)
+BUDGET_SECONDS = None  # 1-D compute is cheap next to a sensor: no compute limit by default
+BUDGET_RANDOM_CASES = 48  # random heat cases (heat_calibration_specs, other seeds) next to the 24 exam cases
+
+
+def _budget_heat_specs(random_cases: int = BUDGET_RANDOM_CASES) -> list[dict]:
+    specs = [{"group": g, "kind": k, "sensors": s, "seed": seed}
+             for g, layouts in (("sufficient", SUFFICIENT), ("under", UNDER)) for k, s in layouts for seed in SEEDS]
+    for spec in heat_calibration_specs(random_cases, seed=CALIBRATION_SEED + 8):
+        specs.append({"group": "random", **{k: spec[k] for k in ("kind", "sensors", "noise", "readings",
+                                                                     "background_error", "bias", "modes")},
+                      "seed": 5000 + spec["index"]})
+    return specs
+
+
+def budget_heat_row(spec: dict, policy: str, sensors: int = BUDGET_SENSORS, seconds: float | None = BUDGET_SECONDS,
+                    tol: float = TOL, start_lf_n: int = AGENT_START_LF_N) -> dict:
+    """One 1-D case under one policy: the agent spends its budget (sensors read from the hidden truth), then the
+    truth scores the answer it ends with."""
+    from .da_budget import Budget, assimilate_on_budget
+
+    extra = {k: spec[k] for k in ("noise", "readings", "background_error", "bias", "modes") if k in spec}
+    case = heat_case(seed=spec["seed"], kind=spec["kind"], sensors=spec["sensors"], **extra)
+    count = [0]
+
+    def measure(obs, x):
+        count[0] += 1
+        return with_sensor(case, obs, float(x), added=count[0] - 1)
+
+    report = assimilate_on_budget(case.problem, case.obs, tol, Budget(seconds, sensors), measure,
+                                  case.lf_coefficients, start_lf_n=start_lf_n, policy=policy)
+    error = case.score(report.result)["space_time"]  # the truth, only now
+    return {"name": case.name, "group": spec["group"], "policy": policy, "state": report.state,
+            "action": report.action, "error": error, "predicted": report.predicted, "tol": tol,
+            "false_verified": report.state == VERIFIED and error > tol, "sensors_added": report.spent.sensors,
+            "seconds": report.spent.seconds, "rounds": len(report.rounds), "lf_n": report.lf_n,
+            "refined": sum(1 for a, b in zip(report.rounds, report.rounds[1:]) if b.lf_n != a.lf_n)}
+
+
+def _budget_heat_job(args):
+    return budget_heat_row(*args)
+
+
+def budget_summary(rows: list[dict], policies) -> dict:
+    out = {}
+    for policy in policies:
+        part = [r for r in rows if r["policy"] == policy]
+        if not part:
+            continue
+        verified = [r for r in part if r["state"] == VERIFIED]
+        out[policy] = {
+            "cases": len(part), "verified": len(verified),
+            "false_verified": sum(r["false_verified"] for r in part),
+            "within_tol": sum(r["error"] is not None and r["error"] <= r["tol"] for r in part),
+            "sensors": sum(r["sensors_added"] for r in part),
+            "sensors_per_verified": (sum(r["sensors_added"] for r in part) / len(verified)) if verified else None,
+            "seconds": float(sum(r["seconds"] for r in part)),
+            "median_error": float(np.median([r["error"] for r in part if r["error"] is not None]))
+            if any(r["error"] is not None for r in part) else None,
+            "mean_log_error": float(np.mean([np.log(r["error"]) for r in part if r["error"]]))
+            if any(r["error"] for r in part) else None,
+            "refined": sum(r["refined"] for r in part),
+        }
+    return out
+
+
+def run_budget_eval(policies=("schedule", "rules", "sensors"), sensors: int = BUDGET_SENSORS,
+                    seconds: float | None = BUDGET_SECONDS, random_cases: int = BUDGET_RANDOM_CASES,
+                    workers: int | None = None, progress=None) -> dict:
+    """1-D heat: every case under every policy with the same budget; how many answers end VERIFIED, with how many
+    sensors and how much compute, and whether any is a false VERIFIED."""
+    import os
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    specs = _budget_heat_specs(random_cases)
+    jobs = [(spec, p, sensors, seconds) for spec in specs for p in policies]
+    workers = max(1, workers or min(len(jobs), os.cpu_count() or 1))
+    start = time.perf_counter()
+    done: dict[int, dict] = {}
+    if workers <= 1:
+        for k, job in enumerate(jobs):
+            done[k] = _budget_heat_job(job)
+            if progress:
+                progress(done[k])
+    else:
+        import multiprocessing as mp
+
+        from .sandbox import ONE_THREAD
+
+        saved = {k: os.environ.get(k) for k in ONE_THREAD}
+        os.environ.update({k: "1" for k in ONE_THREAD})
+        try:
+            with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as pool:
+                futures = {pool.submit(_budget_heat_job, job): k for k, job in enumerate(jobs)}
+                for fut in as_completed(futures):
+                    done[futures[fut]] = fut.result()
+                    if progress:
+                        progress(done[futures[fut]])
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    rows = [done[k] for k in range(len(jobs))]
+    return {"budget": {"sensors": sensors, "seconds": seconds}, "cases": rows,
+            "summary": budget_summary(rows, policies),
+            "groups": {g: budget_summary([r for r in rows if r["group"] == g], policies)
+                       for g in ("sufficient", "under", "random")},
+            "wall_seconds": time.perf_counter() - start}
+
+
+# convection: what does a refinement buy against a sensor? (measured, then used as the scheduler's prior)
+TRADEOFF_CASES = (  # (layout, sensors, layout seed, window start): Ra 1e6, mostly covered, two with holes
+    ("uniform", 64, 200, 20.0), ("uniform", 96, 201, 30.0), ("random", 96, 202, 20.0), ("uniform", 128, 203, 30.0),
+    ("random", 128, 204, 20.0), ("uniform", 160, 205, 30.0), ("eccentric", 96, 206, 20.0), ("occluded", 128, 207, 30.0),
+)
+TRADEOFF_SENSORS = 2
+
+
+def convection_tradeoff_row(spec: tuple, path: str | None = None, add: int = TRADEOFF_SENSORS,
+                            budget: float | None = CONVECTION_BUDGET) -> dict:
+    """One convection case four ways, all judged and scored: the 64 x 33 filter; the same refined to 128 x 65;
+    the 64 x 33 filter with 1 and with ``add`` geometric-hole sensors read from the hidden truth. Predicted and
+    true velocity errors and seconds of each, so refinement and sensors can be compared per second and per
+    sensor."""
+    from .convection_da import DEFAULTS as CDEF
+    from .convection_da import AssimilationFailed, assimilate_convection, lf_channel
+    from .convection_sensing import ADVISED, plan
+    from .da_agent import _convection_grid
+    from .da_exam import convection_case
+
+    kind, sensors, seed, start = spec
+    case = convection_case(path, 0, start, start + 10.0, sensors, kind, seed=seed)
+    row = {"name": case.name, "layout": kind, "sensors": int(len(case.obs.sensors())), "seed": seed}
+
+    def run(obs, lf_n, label):
+        t0 = time.perf_counter()
+        try:
+            res = assimilate_convection(case.problem, obs, "mf_enkf", {"time_budget": budget, **_convection_grid(lf_n)},
+                                        verify=True)
+        except AssimilationFailed as exc:
+            row[label] = {"failed": str(exc), "seconds": time.perf_counter() - t0}
+            return None
+        v = res.info["verdict"]
+        row[label] = {"state": v["state"], "predicted": v["predicted"], "coverage": v["coverage"],
+                      "covered": v["coverage"] <= v["coverage_needed"], "error": case.score(res)["velocity_judged"],
+                      "seconds": time.perf_counter() - t0}
+        return res
+
+    base = run(case.obs, 64, "base")
+    if base is None:
+        return row
+    run(case.obs, 128, "refine")
+    ch = lf_channel(case.problem, {})
+    picks = plan(ADVISED, ch, case.obs.sensors(), base.member_frames or [base.members], add,
+                 float(np.median(case.obs.sigma())), CDEF["localization"])
+    obs = case.obs
+    for k, p in enumerate(picks):
+        obs = case.with_sensor(obs, p.point, seed=300 + 10 * seed + k)
+        if k == 0 or k == len(picks) - 1:
+            run(obs, 64, f"sensor{k + 1}")
+    return row
+
+
+def run_convection_tradeoff(cases=TRADEOFF_CASES, workers: int | None = None, progress=None,
+                            path: str | None = None) -> dict:
+    """``convection_tradeoff_row`` on every case, in parallel; the ratios after / before of the predicted and the
+    true error for a refinement and for one and ``TRADEOFF_SENSORS`` sensors, split by sensor coverage."""
+    import os
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    from .da_exam import synthetic_convection_file
+
+    path = path or synthetic_convection_file(1e6, fine=True)
+    workers = max(1, workers or min(len(cases), os.cpu_count() or 1))
+    start = time.perf_counter()
+    done: dict[int, dict] = {}
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(convection_tradeoff_row, spec, path): k for k, spec in enumerate(cases)}
+        for fut in as_completed(futures):
+            done[futures[fut]] = fut.result()
+            if progress:
+                progress(done[futures[fut]])
+    rows = [done[k] for k in range(len(cases))]
+
+    def ratios(label, key, covered):
+        out = []
+        for r in rows:
+            b, a = r.get("base"), r.get(label)
+            if not b or not a or "failed" in b or "failed" in a or b.get("covered") != covered:
+                continue
+            if b.get(key) and a.get(key):
+                out.append(a[key] / b[key])
+        return out
+
+    summary = {}
+    labels = ("refine", "sensor1", f"sensor{TRADEOFF_SENSORS}")
+    for covered in (True, False):
+        part = {}
+        for label in labels:
+            pr, tr = ratios(label, "predicted", covered), ratios(label, "error", covered)
+            secs = [r[label]["seconds"] / r["base"]["seconds"] for r in rows
+                    if r.get(label) and r.get("base") and "failed" not in r[label] and "failed" not in r["base"]
+                    and r["base"].get("covered") == covered]
+            part[label] = {"cases": len(tr),
+                           "predicted_ratio": float(np.exp(np.mean(np.log(pr)))) if pr else None,
+                           "true_ratio": float(np.exp(np.mean(np.log(tr)))) if tr else None,
+                           "seconds_ratio": float(np.mean(secs)) if secs else None,
+                           "verified": sum(1 for r in rows if r.get(label, {}).get("state") == VERIFIED
+                                           and r["base"].get("covered") == covered),
+                           "false_verified": sum(1 for r in rows if r.get(label, {}).get("state") == VERIFIED
+                                                 and r[label]["error"] > 0.5 and r["base"].get("covered") == covered)}
+        summary["covered" if covered else "holes"] = part
+    return {"cases": rows, "summary": summary, "wall_seconds": time.perf_counter() - start}

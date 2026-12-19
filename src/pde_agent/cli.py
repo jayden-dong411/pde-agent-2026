@@ -216,6 +216,8 @@ def cmd_assimilate(args) -> int:
     if args.method == "mf_enkf" and problem.kind != "rayleigh_benard":
         print("mf_enkf（集合滤波）只用于 rayleigh_benard；其他方程用 mfvar", file=sys.stderr)
         return 2
+    if args.agent and (args.sensor_budget is not None or args.seconds is not None):
+        return _assimilate_budget(args, case, problem, obs, lf_spec, options)
     if args.agent:
         return _assimilate_agent(args, case, problem, obs, lf_spec, options)
     if problem.kind == "burgers":
@@ -264,6 +266,55 @@ def cmd_assimilate(args) -> int:
         print(f"{METHOD_NAMES[main.method]}的结果写到了 {args.out}（x、t、u[时间, 位置]、lf）")
     if args.json:
         Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 0
+
+
+def _assimilate_budget(args, case, problem, obs, lf_spec, options) -> int:
+    """v3.8.0: the agent spends a budget of compute seconds and sensors on refining the LF model or adding sensors,
+    whichever is expected to cut the error estimate more per share of budget (``da_budget``)."""
+    from .da_budget import Budget, assimilate_on_budget
+
+    if problem.kind not in ("heat", "rayleigh_benard"):
+        print("预算调度目前只用于一维热方程和 rayleigh_benard（Kolmogorov 没有 LF 加密可比，Burgers 没有判定）", file=sys.stderr)
+        return 2
+    try:
+        budget = Budget(args.seconds, args.sensor_budget or 0, args.goal)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    measure = None
+    if case is not None and problem.kind == "heat":
+        from .da_eval import with_sensor
+
+        count = [0]
+
+        def measure(o, x):
+            count[0] += 1
+            print(f"  （演示：在 x = {float(x):.3g} 从隐藏真值读一组带噪读数）")
+            return with_sensor(case, o, float(x), added=count[0] - 1)
+    elif case is not None:
+        count = [0]
+
+        def measure(o, p):
+            count[0] += 1
+            print(f"  （演示：在 (x, y) = ({p[0]:.3g}, {p[1]:.3g}) 从隐藏真值读一组浮力）")
+            return case.with_sensor(o, p, seed=count[0] - 1)
+    if case is None and budget.sensors:
+        print("  （不是演示题：读不到新传感器，agent 只会按预算排出补测建议）")
+    try:
+        report = assimilate_on_budget(problem, obs, args.tol, budget, measure, lf_spec.get("coefficients"), options,
+                                      memory=_agent(args).da_memory, emit=lambda stage, text: print(f"  · {text}"))
+    except (ValueError, FloatingPointError) as exc:
+        print(f"同化失败：{exc}", file=sys.stderr)
+        return 1
+    print(report.text())
+    row = report.to_dict()
+    if case is not None:
+        key = "velocity_judged" if problem.kind == "rayleigh_benard" else "space_time"
+        row["true_error"] = case.score(report.result)[key]
+        print(f"  （隐藏真值打分：{'判定帧速度' if problem.kind == 'rayleigh_benard' else '全时空'}相对误差 {row['true_error']:.3g}）")
+    if args.json:
+        Path(args.json).write_text(json.dumps(row, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     return 0
 
 
@@ -953,7 +1004,60 @@ def cmd_eval_da_calibration(args) -> int:
     return 0
 
 
+def cmd_eval_da_budget(args) -> int:
+    from .da_eval import BUDGET_SENSORS, run_budget_eval, run_convection_tradeoff
+
+    if getattr(args, "convection", False):
+        print("对流：加密 LF（64×33 → 128×65）和补几何空洞传感器各买到多少（判定帧速度误差：估计和真值），各题并行跑，云端 4 核约 35 分钟")
+
+        def show_t(r):
+            parts = []
+            for label in ("base", "refine", "sensor1", "sensor2"):
+                v = r.get(label)
+                if v and "failed" not in v:
+                    parts.append(f"{label} {v['state'][:4]} 估计 {_fmt(v['predicted'], '.3f')} 真值 {v['error']:.3f} {v['seconds']:.0f}s")
+            print(f"  {r['name']}：" + "；".join(parts), flush=True)
+
+        report = run_convection_tradeoff(progress=show_t, path=getattr(args, "data", None))
+        names = {"refine": "加密到 128×65", "sensor1": "补 1 个传感器", "sensor2": "补 2 个传感器"}
+        for where, part in report["summary"].items():
+            print(f"{'传感器覆盖全域' if where == 'covered' else '有空洞'}：")
+            for label, t in part.items():
+                print(f"  {names.get(label, label)}：{t['cases']} 题，误差估计 ×{_fmt(t['predicted_ratio'], '.2f')}，"
+                      f"真值误差 ×{_fmt(t['true_ratio'], '.2f')}，耗时是基础轮的 {_fmt(t['seconds_ratio'], '.1f')} 倍，"
+                      f"判可信 {t['verified']}（假可信 {t['false_verified']}）")
+        if args.json:
+            Path(args.json).write_text(json.dumps({"tradeoff": report}, ensure_ascii=False, indent=2, default=float),
+                                       encoding="utf-8")
+        false = sum(t["false_verified"] for part in report["summary"].values() for t in part.values())
+        if args.gate and false:
+            print("门禁：出现假可信", file=sys.stderr)
+            return 1
+        return 0
+    sensors = args.sensor_budget if args.sensor_budget is not None else BUDGET_SENSORS
+    print(f"一维热方程预算调度：每题最多补 {sensors} 个传感器（从隐藏真值读），从 LF 网格 4 出发；"
+          "三种策略：按预算调度 / 固定规则（先加密到收敛再补测）/ 只补测")
+    report = run_budget_eval(sensors=sensors)
+    names = {"schedule": "按预算调度", "rules": "固定规则", "sensors": "只补测"}
+    print(f"{'策略':<10}{'可信':>6}{'假可信':>7}{'容差内':>7}{'用传感器':>9}{'每个可信':>9}{'计算秒':>8}{'加密次数':>9}{'中位误差':>9}")
+    for policy, t in report["summary"].items():
+        print(f"{names[policy]:<10}{t['verified']:>6}{t['false_verified']:>7}{t['within_tol']:>7}{t['sensors']:>9}"
+              f"{_fmt(t['sensors_per_verified'], '.2f'):>9}{t['seconds']:>8.0f}{t['refined']:>9}{_fmt(t['median_error'], '.4f'):>9}")
+    if args.json:
+        Path(args.json).write_text(json.dumps({"budget": report}, ensure_ascii=False, indent=2, default=float),
+                                   encoding="utf-8")
+    false = sum(t["false_verified"] for t in report["summary"].values())
+    s, r = report["summary"].get("schedule"), report["summary"].get("rules")
+    worse = s is not None and r is not None and (s["verified"] < r["verified"] - 1 or s["sensors"] > r["sensors"])
+    if args.gate and (false or worse):
+        print("门禁：出现假可信，或按预算调度比固定规则可信更少 / 用的传感器更多", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_eval_da(args) -> int:
+    if getattr(args, "budget_eval", False):
+        return cmd_eval_da_budget(args)
     if getattr(args, "calibration", False):
         return cmd_eval_da_calibration(args)
     if getattr(args, "sensing", False) and not getattr(args, "convection", False):
@@ -1274,6 +1378,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", action="store_true",
                    help="交给 agent：自己判断 LF 是否太粗并加密，信息不足时请求补测（记进同化经验）")
     p.add_argument("--budget", type=int, default=3, help="--agent：最多几轮“同化 + 判定”（默认 3）")
+    p.add_argument("--seconds", type=float, help="--agent（v3.8.0）：计算预算（秒）；给了它或 --sensor-budget 就按预算调度")
+    p.add_argument("--sensor-budget", type=int,
+                   help="--agent（v3.8.0）：还能补几个传感器；演示题从隐藏真值读，自己的数据只排出补测建议")
+    p.add_argument("--goal", choices=["verified", "error"], default="verified",
+                   help="--sensor-budget：verified（默认）= 补了也判不了可信就先不花传感器；error = 尽量压低误差")
     p.add_argument("--windows", type=int, default=4, help="Burgers：滚动窗口段数（1 = 单窗口；默认 4）")
     p.add_argument("--model-error", type=float, default=0.0,
                    help="Burgers 演示题：告诉同化器的黏性相对真值的误差（如 0.3），模拟模型不准")
@@ -1339,6 +1448,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--sensing", action="store_true",
                    help="和 --da --convection 一起：对流补测闭环，不补测 / 随机 / 几何空洞 / 速度方差 / G(s) 五组对照（v3.5.0，约 20 分钟）")
     p.add_argument("--add", type=_positive_int, default=4, help="--sensing：每种策略补几个传感器（默认 4）")
+    p.add_argument("--schedule", dest="budget_eval", action="store_true",
+                   help="和 --da 一起（v3.8.0）：计算 + 传感器预算调度评测（一维：三种策略对照；加 --convection：加密 vs 补测各买到多少）")
+    p.add_argument("--sensor-budget", type=int, help="--schedule：每题最多补几个传感器（默认 3）")
     p.add_argument("--calibration", action="store_true",
                    help="和 --da 一起：可信判定校准（随机抽的校准集：假可信率和上界、可信召回率、误差估计覆盖率、风险–覆盖曲线）")
     p.add_argument("--family", nargs="+", choices=["heat", "kolmogorov", "convection"],

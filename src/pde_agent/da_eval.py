@@ -478,6 +478,9 @@ def convection_row(spec: tuple, path: str | None = None, tol: float | None = Non
                    consistency=v["consistency"], coverage=v["coverage"], velocity=s["velocity"],
                    velocity_judged=s["velocity_judged"], b=s["b"], b_judged=s["b_judged"],
                    seconds_per_frame=result.info["seconds_per_frame"])
+        if v.get("scales") and s.get("scales"):  # v3.9.0: per-scale verdicts, scored like the velocity's
+            row["scales"] = {k: {"state": q["state"], "predicted": q["predicted"], "tol": q["tol"],
+                                 "error": s["scales"][k]} for k, q in v["scales"].items()}
         # v3.4.1: the time of every round (and of the refits behind each verdict), not only the last answer's
         row["runtime"] = time.perf_counter() - started
     row["baselines_failed"] = []
@@ -1223,3 +1226,168 @@ def run_convection_tradeoff(cases=TRADEOFF_CASES, workers: int | None = None, pr
                                                  and r[label]["error"] > 0.5 and r["base"].get("covered") == covered)}
         summary["covered" if covered else "holes"] = part
     return {"cases": rows, "summary": summary, "wall_seconds": time.perf_counter() - start}
+
+
+# --- v3.9.0: high-Ra ablation and per-scale verdicts (convection) -------------------------------------------
+
+SCALE_RAS = (1e6, 1e7, 1e8)
+SCALE_SENSORS = (64, 128)
+SCALE_GRIDS = (64, 128)
+SCALE_WINDOWS = ((20.0, 30.0), (30.0, 40.0))
+SCALE_BUDGET = 3600.0  # a 128 x 65 run at Ra 1e8 with its refits takes 15-30 min on the cloud's cores
+SCALE_RANDOM_CASES = 40  # random draws at 64 x 33 for the calibration (one in five at Ra 1e8)
+
+
+def scale_ablation_specs(ras=SCALE_RAS, sensors=SCALE_SENSORS, grids=SCALE_GRIDS, windows=SCALE_WINDOWS) -> list[dict]:
+    """The ablation grid: Ra x uniform sensors x LF grid x closure (``cap`` always, ``smagorinsky`` where the
+    grid's cap is below Ra, else the two are the same run) x window. Layout seeds 400 on."""
+    from .convection_da import DEFAULTS as CDEF
+    from .da_agent import _convection_grid
+
+    specs = []
+    for Ra in ras:
+        for n in sensors:
+            for lf in grids:
+                cap = float(CDEF["ra_cap"]) * ((_convection_grid(lf)["ny"] - 1) / 32.0) ** 3
+                for closure in (("cap", "smagorinsky") if Ra > cap else ("cap",)):
+                    for w, (t0, t1) in enumerate(windows):
+                        specs.append({"set": "ablation", "Ra": Ra, "kind": "uniform", "sensors": n, "lf_n": lf,
+                                      "closure": closure, "start": t0, "end": t1, "noise": 0.01,
+                                      "seed": 400 + w})
+    for k, s in enumerate(specs):
+        s["index"] = k
+    return specs
+
+
+def scale_random_specs(count: int = SCALE_RANDOM_CASES, seed: int = CALIBRATION_SEED) -> list[dict]:
+    """Random 64 x 33 cases for calibrating the per-scale verdicts: v3.7.0's convection draw (Ra 1e6 / 1e7),
+    with every fifth case at Ra 1e8 instead. Layout seeds 100 on, as there (the same cases where Ra matches)."""
+    specs = []
+    for s in convection_calibration_specs(count, seed):
+        s = dict(s, set="random", lf_n=64, closure="cap")
+        if s["index"] % 5 == 4:
+            s["Ra"] = 1e8
+        specs.append(s)
+    return specs
+
+
+def scale_row(spec: dict, budget: float | None = SCALE_BUDGET, path: str | None = None) -> dict:
+    """One case: the filter with the velocity verdict and the per-scale verdicts, the plain LF run on the same
+    grid as the baseline, then the hidden truth's errors of the velocity and every quantity."""
+    from .convection_da import AssimilationFailed, assimilate_convection
+    from .convection_da import score as cscore
+    from .convection_scales import SCALES
+    from .da_agent import _convection_grid
+    from .da_exam import convection_case, synthetic_convection_file
+
+    t0 = time.perf_counter()
+    path = path or synthetic_convection_file(float(spec["Ra"]), fine=True)
+    case = convection_case(path, int(spec.get("trajectory", 0)), spec["start"], spec["end"], spec["sensors"],
+                           spec["kind"], noise=spec["noise"], seed=spec["seed"])
+    opts = {"time_budget": budget, "closure": spec.get("closure", "cap"), **_convection_grid(int(spec["lf_n"]))}
+    row = {**spec, "name": case.name, "failed": None}
+    try:
+        lf = assimilate_convection(case.problem, case.obs, "lf", opts)
+        row["lf"] = cscore(lf, case.truth_on(lf))
+    except AssimilationFailed as exc:
+        row["lf"] = {"failed": str(exc)}
+    try:
+        res = assimilate_convection(case.problem, case.obs, "mf_enkf", opts, verify=True)
+    except AssimilationFailed as exc:
+        row.update(failed=str(exc), runtime=time.perf_counter() - t0)
+        return row
+    v = res.info["verdict"]
+    s = cscore(res, case.truth_on(res))
+    row.update(Ra_lf=res.info["Ra_lf"], consistency=v["consistency"], coverage=v["coverage"],
+               covered=v["coverage"] is not None and v["coverage"] <= v["coverage_needed"], held_out_b=v["held_out_b"],
+               velocity={"state": v["state"], "predicted": v["predicted"], "error": s["velocity_judged"], "tol": v["tol"]},
+               truth={"nu": s["scales"]["nu_true"], "ke": s["scales"]["ke_true"]},
+               seconds_per_frame=res.info["seconds_per_frame"], runtime=time.perf_counter() - t0)
+    for k in SCALES:
+        q = v["scales"][k]
+        row[k] = {"state": q["state"], "predicted": q["predicted"], "error": s["scales"][k], "tol": q["tol"],
+                  "estimate": q["estimate"], "reasons": q["reasons"]}
+    return row
+
+
+def _scale_part(rows: list[dict], key: str) -> dict:
+    """Verdict counts and estimate coverage of one quantity (``velocity`` or a scale) over ``rows``."""
+    from .convection_scales import TOLS
+
+    done = [r for r in rows if r.get(key) and r[key].get("error") is not None]
+    out = {"cases": len(done), "failed": sum(1 for r in rows if r.get("failed"))}
+    for state in (VERIFIED, "candidate", UNVERIFIED):
+        sel = [r for r in done if r[key]["state"] == state]
+        out[state] = len(sel)
+        out[f"{state}_good"] = sum(1 for r in sel if r[key]["error"] <= r[key]["tol"])
+    tol = TOLS.get(key, 0.5)
+    out["false_verified"] = out[VERIFIED] - out[f"{VERIFIED}_good"]
+    out["within_tol"] = sum(1 for r in done if r[key]["error"] <= r[key]["tol"])
+    ratios = [r[key]["error"] / r[key]["predicted"] for r in done if r[key].get("predicted")]
+    out["true_over_predicted"] = {"median": float(np.median(ratios)) if ratios else None,
+                                  "max": float(np.max(ratios)) if ratios else None,
+                                  "share_le_1": float(np.mean(np.asarray(ratios) <= 1.0)) if ratios else None}
+    out["median_error"] = float(np.median([r[key]["error"] for r in done])) if done else None
+    lf = [r["lf"].get("scales", {}).get(key) if key != "velocity" else r["lf"].get("velocity_judged")
+          for r in done if r.get("lf") and "failed" not in r["lf"]]
+    lf = [e for e in lf if e is not None]
+    out["median_lf_error"] = float(np.median(lf)) if lf else None
+    out["tol"] = tol if key != "velocity" else (done[0][key]["tol"] if done else None)
+    return out
+
+
+def scale_summary(rows: list[dict]) -> dict:
+    """Per quantity: everything, then split by whether the LF ran the true Ra (``biased``: it ran a capped Ra),
+    and the ablation table by (Ra, sensors, grid, closure)."""
+    from .convection_scales import SCALES
+
+    keys = ("velocity",) + SCALES
+    out = {"all": {k: _scale_part(rows, k) for k in keys}}
+    from .convection_scales import model_biased
+
+    biased = [r for r in rows if r.get("Ra_lf") is not None and model_biased(r)]
+    true_ra = [r for r in rows if r.get("Ra_lf") is not None and not model_biased(r)]
+    out["biased"] = {k: _scale_part(biased, k) for k in keys}
+    out["true_ra"] = {k: _scale_part(true_ra, k) for k in keys}
+    for half in ("tune", "test"):
+        sel = [r for r in rows if r.get("set") == "random" and r.get("split") == half]
+        out[half] = {k: _scale_part(sel, k) for k in keys}
+    table = {}
+    for r in rows:
+        if r.get("set") != "ablation":
+            continue
+        key = f"Ra {r['Ra']:.0e} | {r['sensors']} 传感器 | LF {r['lf_n']} | {r['closure']}"
+        table.setdefault(key, []).append(r)
+    out["ablation"] = {key: {k: _scale_part(rs, k) for k in keys} for key, rs in table.items()}
+    return out
+
+
+def run_scales(specs: list[dict] | None = None, workers: int | None = None, progress=None,
+               log: str | None = None) -> dict:
+    """``scale_row`` on every spec (default: the ablation grid then the random draw), in parallel; slowest
+    first. ``log``: a JSON-lines file that gets each row as it finishes."""
+    import json
+    import os
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    from .da_exam import synthetic_convection_file
+
+    specs = specs if specs is not None else scale_ablation_specs() + scale_random_specs()
+    for Ra in sorted({float(s["Ra"]) for s in specs}):
+        synthetic_convection_file(Ra, fine=True)  # once, before the workers race for it
+    order = sorted(range(len(specs)), key=lambda k: -(specs[k]["lf_n"] ** 3 * (2 if specs[k]["Ra"] > 1e7 else 1)))
+    workers = max(1, workers or min(len(specs), os.cpu_count() or 1))
+    start = time.perf_counter()
+    done: dict[int, dict] = {}
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(scale_row, specs[k]): k for k in order}
+        for fut in as_completed(futures):
+            row = fut.result()
+            done[futures[fut]] = row
+            if log:
+                with open(log, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row, ensure_ascii=False, default=float) + "\n")
+            if progress:
+                progress(row)
+    rows = [done[k] for k in range(len(specs))]
+    return {"cases": rows, "summary": scale_summary(rows), "wall_seconds": time.perf_counter() - start}

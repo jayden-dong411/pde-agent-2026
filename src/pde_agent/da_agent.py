@@ -160,6 +160,7 @@ class DAReport:
     lf_n: int = START_LF_N
     memory_hint: int | None = None
     window: dict | None = None  # v3.7.0: the time window the verdict speaks about (verdict_calibration.verdict_window)
+    scales: dict | None = None  # v3.9.0 (convection): the per-scale verdicts (large-scale circulation, Nu, KE)
 
     def std(self) -> np.ndarray | None:
         """Posterior std of every point of the field (levels, nodes), if there is a posterior."""
@@ -184,6 +185,14 @@ class DAReport:
                 parts.append(f"LF 加密一倍的变化 {r.lf_change:.2g}")
             lines.append(f"  第 {k} 轮：{'，'.join(parts)} → {r.decision}")
         lines += [f"  · {r}" for r in self.reasons]
+        if self.scales:
+            lines.append("  分尺度判定（同一时间窗）：")
+            for q in self.scales.values():
+                est = f"，估计值 {q['estimate']:.4g}" if q.get("estimate") is not None else ""
+                pred = f"误差估计 {q['predicted']:.3g}" if q.get("predicted") is not None else "没有误差估计"
+                why = f"（{q['reasons'][-1]}）" if q["state"] != VERIFIED and q.get("reasons") else ""
+                lines.append(f"    {q['name']}：{STATE_NAMES.get(q['state'], q['state'])}，{pred}，"
+                             f"tol {q['tol']:g}{est}{why}")
         if self.recommendation is not None:
             lines.append("  " + self.recommendation.text())
         return "\n".join(lines)
@@ -192,7 +201,7 @@ class DAReport:
         rec = self.recommendation
         return {"state": self.state, "action": self.action, "tol": self.tol, "lf_n": self.lf_n,
                 "rounds": [r.to_dict() for r in self.rounds], "reasons": self.reasons, "runtime": self.runtime,
-                "memory_hint": self.memory_hint, "window": self.window,
+                "memory_hint": self.memory_hint, "window": self.window, "scales": self.scales,
                 "verdict": None if self.verdict is None else {
                     "predicted": self.verdict.evidence.predicted, "loso": self.verdict.evidence.loso,
                     "misfit": self.verdict.evidence.misfit, "r_star": self.verdict.evidence.r_star,
@@ -484,7 +493,8 @@ def _convection(view, obs, tol, options, memory, say, started, budget: int = BUD
         reasons.insert(0, picked)
     action = DONE if v["state"] == VERIFIED else v["action"]
     report = DAReport(view, tol, v["state"], action, result, recommendation=rec, rounds=rounds, reasons=reasons,
-                      lf_n=int(result.info["nx"]), runtime=time.perf_counter() - started, window=v.get("window"))
+                      lf_n=int(result.info["nx"]), runtime=time.perf_counter() - started, window=v.get("window"),
+                      scales=v.get("scales"))
     if memory is not None:
         memory.add({"signature": view.signature(), "tol": tol, "lf_n": report.lf_n, "state": report.state,
                     "action": action, "rounds": len(rounds), "method": result.method, "misfit": result.obs_misfit,

@@ -552,6 +552,7 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
             trace = dict(r["trace"], spread_u=r["spread_u"], consistency=r["consistency"])
             if verify:
                 info.update(_verdict_evidence(view, obs, ch, opts, r, sigma))
+                info["scales"] = _scale_evidence(view, ch, r, judged_members, info.pop("_refits", []), info)
                 info.update(_advice(ch, obs, judged_members or ([members] if members is not None else []),
                                     float(np.median(sigma)), float(opts["localization"]),
                                     str(opts.get("sensing") or "")))
@@ -603,8 +604,10 @@ def _verdict_evidence(view, obs, ch, opts, main: dict, sigma) -> dict:
                   "spread_u_rel": float(np.sqrt(np.mean(np.asarray(main["spread_u"])[judged] ** 2))) / max(scale_u, 1e-12),
                   "held_out_b": None, "predicted": None}
 
+    refits: list[dict] = []  # v3.9.0: the held-out refits' means on the main window, for the per-scale estimates
+
     def finish() -> dict:
-        out = {**common, **per[main_share]}
+        out = {**common, **per[main_share], "_refits": refits}
         if len(shares) > 1:
             out["windows"] = {f"{s:g}": {**common, **per[s]} for s in shares}
         return out
@@ -625,6 +628,8 @@ def _verdict_evidence(view, obs, ch, opts, main: dict, sigma) -> dict:
         out_mask = np.isin(index, order[k::folds])
         train = obs.subset(np.nonzero(~out_mask)[0])
         r = _filter(view, train, ch, opts, int(opts["seed"]) + 101 * (k + 1), sigma[~out_mask], times=times)
+        jm = judged_of[main_share]
+        refits.append({"b": r["b"][jm], "u": r["u"][jm], "v": r["v"][jm]})
         for s, judged in judged_of.items():
             a = acc[s]
             a["vel_num"] += float(np.sum((r["u"][judged] - main["u"][judged]) ** 2
@@ -649,6 +654,16 @@ def _verdict_evidence(view, obs, ch, opts, main: dict, sigma) -> dict:
         per[s].update(held_out_b=held, spread_b_rel=spread_b_rel, calibration=calibration, refit_u=refit_u,
                       predicted=max(per[s]["spread_u_rel"] * calibration, refit_u))
     return finish()
+
+
+def _scale_evidence(view, ch: Channel, main: dict, members: list, refits: list, info: dict) -> dict:
+    """v3.9.0: estimate and error estimate of the large-scale circulation, Nu and kinetic energy on the judged
+    frames (``convection_scales``)."""
+    from . import convection_scales as cs
+
+    judged = _judged(main["times"], float(info.get("judge_share", DEFAULTS["judge_share"])))
+    mean = {k: main[k][judged] for k in ("b", "u", "v")}
+    return cs.evidence(mean, members, refits, ch.y, coefficients(view), info.get("calibration"))
 
 
 def _disagreement(ch: Channel, members, obs: ObservationSet) -> list[float] | None:
@@ -730,7 +745,14 @@ def convection_verdict(result: ConvectionResult, tol: float | None = None) -> di
             "consistency": consistency, "coverage": gap, "coverage_needed": needed, "reasons": reasons,
             "recommend": info.get("recommend") if state != VERIFIED else None, "recommend_why": info.get("recommend_why"),
             "recommend_gain": info.get("recommend_gain"), "recommend_strategy": info.get("recommend_strategy"),
-            "judged_from": info.get("judged_from"), "window": convection_window(info)}
+            "judged_from": info.get("judged_from"), "window": convection_window(info),
+            "scales": _scales_verdict(info, tol)}
+
+
+def _scales_verdict(info: dict, tol: float) -> dict | None:
+    from .convection_scales import scale_verdicts
+
+    return scale_verdicts(info, velocity_tol=tol) if info.get("scales") else None
 
 
 def convection_window(info: dict) -> dict:
@@ -775,6 +797,12 @@ def score(result: ConvectionResult, truth: dict, judged_share: float = DEFAULTS[
         ref = np.stack([truth["u"], truth["v"]])
         out["velocity"] = relative_l2(vel, ref)
         out["velocity_judged"] = relative_l2(vel[:, judged], ref[:, judged])
+        if result.info.get("Ra") and result.info.get("Pr"):  # v3.9.0: the per-scale quantities
+            from .convection_scales import score as scale_score
+
+            flow = {"kappa": (float(result.info["Ra"]) * float(result.info["Pr"])) ** -0.5,
+                    "bottom": float(plates[0]), "top": float(plates[1])}
+            out["scales"] = scale_score(result, truth, judged, flow)
     return out
 
 

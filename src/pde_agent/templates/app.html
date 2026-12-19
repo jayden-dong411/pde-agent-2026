@@ -2347,8 +2347,31 @@ function renderDiag(r) {
   $("da-diag").replaceChildren(sectionTitle("诊断", "点指标名看它是怎么算的"),
     el("table", { class: "da-table" }, el("thead", {}, el("tr", {}, el("th", {}, "指标"), el("th", {}, "当前值"), el("th", {}, "门槛"), el("th", {}, "结果"))),
       el("tbody", {}, ...rows)));
+  const scaleBox = scaleTable(r);
+  if (scaleBox) $("da-diag").append(scaleBox);
   const [head, next] = daConclusion(r);
   $("da-summary").replaceChildren(el("p", {}, el("b", {}, head)), el("p", {}, next));
+}
+
+// v3.9.0: the per-scale verdicts (convection): the same window, each quantity with its own estimate and tolerance
+function scaleTable(r) {
+  const sc = r.verdict && r.verdict.scales;
+  if (!sc) return null;
+  const truth = da.revealed && r.true_scales ? r.true_scales : null;
+  const rows = Object.entries(sc).map(([k, q]) => {
+    const st = (DA_STATES[q.state] || [q.state])[0];
+    const cls = q.state === "verified" ? "ok" : q.state === "candidate" ? "warn" : "bad";
+    const cells = [el("td", {}, el("details", {}, el("summary", {}, q.name), el("p", { class: "hint" }, q.reasons.join("；") || "每一项检查都过了"))),
+      el("td", { class: "da-num" }, q.estimate === null || q.estimate === undefined ? "–" : fmt(q.estimate)),
+      el("td", { class: "da-num" }, fmt(q.predicted)), el("td", { class: "da-num" }, fmt(q.tol)),
+      el("td", {}, el("span", { class: "da-chip " + cls }, st))];
+    if (r.demo) cells.push(el("td", { class: "da-num" }, truth ? fmt(truth[k]) : "揭晓后显示"));
+    return el("tr", {}, ...cells);
+  });
+  const head = [el("th", {}, "量"), el("th", {}, "估计值"), el("th", {}, "误差估计"), el("th", {}, "容差"), el("th", {}, "判定")];
+  if (r.demo) head.push(el("th", {}, "真值误差"));
+  return el("div", {}, sectionTitle("分尺度判定", "整个速度场判不了可信时，大尺度环流、Nu、动能可能还判得了：各用自己的误差估计和容差"),
+    el("table", { class: "da-table" }, el("thead", {}, el("tr", {}, ...head)), el("tbody", {}, ...rows)));
 }
 
 // --- the agent's decisions as clickable steps ---

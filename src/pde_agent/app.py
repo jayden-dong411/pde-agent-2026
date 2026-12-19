@@ -339,6 +339,8 @@ def da_report_json_convection(report, obs, case=None) -> dict:
         score = case.score(result)
         out["true_error"] = float(score["velocity_judged"])
         out["true_b"] = float(score["b_judged"])
+        if score.get("scales"):  # v3.9.0
+            out["true_scales"] = {k: float(score["scales"][k]) for k in ("lsc", "nu", "ke")}
         if lf is not None:
             lf_res = type(result)("lf", result.x, result.y, result.times, lf["b"], lf["u"], lf["v"])
             out["true_error_lf"] = float(case.score(lf_res)["velocity_judged"])

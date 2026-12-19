@@ -533,8 +533,19 @@ def _assimilate_convection(args, case, problem, obs, options) -> int:
         if v["recommend"] is not None and v["state"] != "verified":
             print(f"  建议补测：在 (x, y) = ({v['recommend'][0]:.2f}, {v['recommend'][1]:.2f}) 加一个浮力传感器"
                   f"（{v['recommend_why'] or '速度集合分歧最大的地方'}）")
+        if v.get("scales"):  # v3.9.0
+            mine = [r for r in rows if r["method"] == method]
+            truth_scales = (mine[0].get("true_error") or {}).get("scales") if mine and case is not None else None
+            print("分尺度判定（同一时间窗）：")
+            for k, q in v["scales"].items():
+                est = f"，估计值 {q['estimate']:.4g}" if q.get("estimate") is not None else ""
+                line = (f"  {q['name']}：{STATE_NAMES[q['state']]}，误差估计 {_fmt(q['predicted'], '.3g')}，"
+                        f"tol {q['tol']:g}{est}")
+                if truth_scales:
+                    line += f"；真值误差 {truth_scales[k]:.3g}"
+                print(line)
         rows.append({"method": "verdict", **{k: v[k] for k in ("state", "action", "tol", "predicted", "held_out_b",
-                                                                   "consistency", "coverage", "recommend")}})
+                                                                   "consistency", "coverage", "recommend", "scales")}})
     if args.out:
         np.savez(args.out, x=main.x, y=main.y, t=main.times, b=main.b,
                  **({"u": main.u, "v": main.v} if main.u is not None else {}))
@@ -897,10 +908,88 @@ def cmd_eval_da_convection(args) -> int:
                                    encoding="utf-8")
     low = [c for c in s["curve"] if c["Ra"] <= 1e6 * 1.01]
     worse = any(c["velocity"] is None or c["lf"] is None or c["velocity"] >= c["lf"] for c in low)
-    if args.gate and (s["false_verified"] or s["under_flagged"] < s["under"] or worse):
-        print("门禁：出现假可信、欠观测题被判可信，或 Ra ≤ 1e6 时 EnKF 的速度误差中位数没赢 LF", file=sys.stderr)
+    scale_false = _print_scale_counts(report["cases"])
+    if args.gate and (s["false_verified"] or s["under_flagged"] < s["under"] or worse or scale_false):
+        print("门禁：出现假可信（含分尺度判定）、欠观测题被判可信，或 Ra ≤ 1e6 时 EnKF 的速度误差中位数没赢 LF",
+              file=sys.stderr)
         return 1
     return 0
+
+
+def cmd_eval_da_scales(args) -> int:
+    """v3.9.0: the high-Ra ablation (Ra x sensors x LF grid x closure) and the per-scale verdicts' calibration."""
+    from .convection_scales import NAMES, SCALES
+    from .da_eval import run_scales, scale_ablation_specs, scale_random_specs
+    from .identifiability import STATE_NAMES
+
+    specs = scale_ablation_specs(ras=tuple(args.ra) if args.ra else (1e6, 1e7, 1e8)) + scale_random_specs()
+    print(f"对流高 Ra 消融 + 分尺度判定：{len(specs)} 题（消融网格 + 随机校准题），各题并行跑；"
+          "128×65 的题每题 15–30 分钟，云端 4 核合计约 1.5 小时")
+
+    def show(r):
+        if r.get("failed"):
+            print(f"  {r['name']}（LF {r['lf_n']}，{r['closure']}）：没算完：{r['failed']}", flush=True)
+            return
+        parts = [f"{NAMES[k]} {STATE_NAMES[r[k]['state']]} 估 {_fmt(r[k]['predicted'], '.3f')} 真 {r[k]['error']:.3f}"
+                 for k in ("velocity",) + SCALES]
+        print(f"  {r['name']}（LF {r['lf_n']}，{r['closure']}）：" + "；".join(parts), flush=True)
+
+    report = run_scales(specs, progress=show)
+    summ = report["summary"]
+
+    def cell(q):
+        return (f"{q[VERIFIED_KEY]}/{q['candidate']}/{q['unverified']} {_fmt(q['median_error'], '.3f')}"
+                f"（LF {_fmt(q['median_lf_error'], '.3f')}）")
+
+    print("消融（每格：可信/候选/拒答 判定帧真值误差中位（纯 LF 的））：")
+    keys = ("velocity",) + SCALES
+    print("  配置".ljust(44) + "".join(f"{NAMES[k]:<26}" for k in keys))
+    for name, part in summ["ablation"].items():
+        print(f"  {name:<42}" + "".join(f"{cell(part[k]):<28}" for k in keys))
+    false = 0
+    for label, group in (("全部", "all"), ("LF 按真实 Ra 跑", "true_ra"), ("LF 降了 Ra（有模型偏差）", "biased"),
+                         ("随机题 tune 半", "tune"), ("随机题 test 半", "test")):
+        print(f"{label}：")
+        for k in keys:
+            q = summ[group][k]
+            if not q["cases"]:
+                continue
+            r = q["true_over_predicted"]
+            print(f"  {NAMES[k]}（tol {_fmt(q['tol'], 'g')}）：{q['cases']} 题，可信 {q[VERIFIED_KEY]}（假 {q['false_verified']}），"
+                  f"候选 {q['candidate']}（合格 {q['candidate_good']}），拒答 {q['unverified']}（其实合格 {q['unverified_good']}）；"
+                  f"真值 ÷ 估计 中位 {_fmt(r['median'], '.2f')} 最大 {_fmt(r['max'], '.2f')}，≤ 1 的占 {_fmt(r['share_le_1'], '.0%')}")
+        if group == "all":
+            false = sum(summ["all"][k]["false_verified"] for k in keys)
+    if args.json:
+        Path(args.json).write_text(json.dumps({"scales": report}, ensure_ascii=False, indent=2, default=float),
+                                   encoding="utf-8")
+    if args.gate and false:
+        print("门禁：出现假可信", file=sys.stderr)
+        return 1
+    return 0
+
+
+VERIFIED_KEY = "verified"
+
+
+def _print_scale_counts(rows: list[dict]) -> int:
+    """v3.9.0: per-scale verdict counts of the exam rows; returns the number of false VERIFIED among them."""
+    from .convection_scales import NAMES, SCALES
+
+    false = 0
+    parts = []
+    for k in SCALES:
+        qs = [r["scales"][k] for r in rows if r.get("scales")]
+        if not qs:
+            continue
+        ver = [q for q in qs if q["state"] == "verified"]
+        bad = sum(1 for q in ver if q["error"] > q["tol"])
+        false += bad
+        cand = [q for q in qs if q["state"] == "candidate"]
+        parts.append(f"{NAMES[k]} 可信 {len(ver)}（假 {bad}）/ 候选 {len(cand)} / 拒答 {len(qs) - len(ver) - len(cand)}")
+    if parts:
+        print("分尺度判定（v3.9.0）：" + "；".join(parts))
+    return false
 
 
 CAL_NAMES = {"heat": "1D 热方程", "kolmogorov": "2D Kolmogorov", "convection": "Rayleigh–Bénard 对流"}
@@ -1065,6 +1154,8 @@ def cmd_eval_da(args) -> int:
         return 2
     if getattr(args, "convection", False) and getattr(args, "sensing", False):
         return cmd_eval_da_sensing(args)
+    if getattr(args, "convection", False) and getattr(args, "scales", False):
+        return cmd_eval_da_scales(args)
     if getattr(args, "convection", False):
         return cmd_eval_da_convection(args)
     if getattr(args, "kolmogorov", False):
@@ -1448,6 +1539,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--sensing", action="store_true",
                    help="和 --da --convection 一起：对流补测闭环，不补测 / 随机 / 几何空洞 / 速度方差 / G(s) 五组对照（v3.5.0，约 20 分钟）")
     p.add_argument("--add", type=_positive_int, default=4, help="--sensing：每种策略补几个传感器（默认 4）")
+    p.add_argument("--scales", action="store_true",
+                   help="和 --da --convection 一起（v3.9.0）：高 Ra 消融（Ra × 传感器 × LF 网格 × 闭合）和分尺度判定"
+                        "（大尺度环流、Nu、动能）的校准，约 1.5 小时")
     p.add_argument("--schedule", dest="budget_eval", action="store_true",
                    help="和 --da 一起（v3.8.0）：计算 + 传感器预算调度评测（一维：三种策略对照；加 --convection：加密 vs 补测各买到多少）")
     p.add_argument("--sensor-budget", type=int, help="--schedule：每题最多补几个传感器（默认 3）")

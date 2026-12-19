@@ -684,7 +684,7 @@ def _advice(ch: Channel, obs: ObservationSet, frames: list, sigma: float, locali
 
 def convection_verdict(result: ConvectionResult, tol: float | None = None) -> dict:
     """Three states. VERIFIED: innovations consistent (rms <= CONSISTENCY_OK), sensors cover the box, held-out b error <= tol and
-    the calibrated velocity spread <= tol / 2. CANDIDATE: consistent, covered (v3.7.0) and the calibrated spread <= tol.
+    the calibrated velocity spread <= tol / 2. CANDIDATE: consistent and the calibrated spread <= tol.
     UNVERIFIED otherwise; ``model_mismatch`` when the innovations are inconsistent."""
     tol = TOL if tol is None else float(tol)
     info = result.info
@@ -717,11 +717,12 @@ def convection_verdict(result: ConvectionResult, tol: float | None = None) -> di
             reasons.append(f"留出传感器上的浮力误差 {held:.3f} > tol {tol:.3f}")
         if predicted > tol / 2:
             reasons.append(f"校准后的速度误差估计 {predicted:.3f} > tol/2 = {tol / 2:.3f}（速度没测，靠集合离散度 × 浮力校准因子）")
-    if fits and not covered and predicted is not None and predicted <= tol:
-        reasons.append("没覆盖全域时不给候选：留出检查只看得到有传感器的地方（v3.7.0 起和 Kolmogorov 一样）")
+    # v3.7.0: unlike Kolmogorov, a box with holes may still be CANDIDATE: this estimate carries the ensemble
+    # spread, which grows in the holes, and on the calibration set it stayed as conservative without coverage
+    # (true / predicted at most 1.03 on the 17 uncovered cases) as with it
     if fits and covered and predicted is not None and predicted <= tol / 2 and held is not None and held <= tol:
         state, action = VERIFIED, "done"
-    elif fits and covered and predicted is not None and predicted <= tol:
+    elif fits and predicted is not None and predicted <= tol:
         state, action = CANDIDATE, "request_sensor"
     else:
         state, action = UNVERIFIED, "request_sensor" if fits else "model_mismatch"

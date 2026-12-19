@@ -175,7 +175,8 @@ def _fake(predicted, misfit, gap):
 def test_verdict_states():
     assert kolmogorov_verdict(_fake(0.2, 1.1, 0.4), 0.5)["state"] == VERIFIED
     gap = kolmogorov_verdict(_fake(0.2, 1.1, 2.0), 0.5)  # a held-out check inside a crowd says nothing outside it
-    assert gap["state"] == CANDIDATE and gap["action"] == "request_sensor"
+    # v3.7.0: not even CANDIDATE (the calibration set found 7 of 9 such answers past the tolerance)
+    assert gap["state"] == UNVERIFIED and gap["action"] == "request_sensor"
     assert kolmogorov_verdict(_fake(0.4, 1.1, 0.4), 0.5)["state"] == CANDIDATE
     assert kolmogorov_verdict(_fake(0.8, 1.1, 0.4), 0.5)["state"] == UNVERIFIED
     bad = kolmogorov_verdict(_fake(0.1, 3.0, 0.4), 0.5)

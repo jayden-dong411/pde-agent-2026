@@ -852,7 +852,110 @@ def cmd_eval_da_convection(args) -> int:
     return 0
 
 
+CAL_NAMES = {"heat": "1D 热方程", "kolmogorov": "2D Kolmogorov", "convection": "Rayleigh–Bénard 对流"}
+CAL_METRIC = {"heat": "全时空场的相对 L2", "kolmogorov": "末窗涡量的相对 L2", "convection": "判定帧速度的相对 L2"}
+CAL_GATE_UPPER = 0.05  # --gate: the false-verified rate's 95% upper bound must stay below this
+CAL_GATE_COVERAGE = 0.95  # --gate: true error <= predicted / SAFETY in at least this share of the cases
+
+
+def _pct(x) -> str:
+    return "–" if x is None else f"{100 * x:.1f}%"
+
+
+def _print_calibration(family: str, c: dict, window: str | None, tol: float) -> None:
+    st = c["states"]
+    q = c["ratio_quantiles"] or {}
+    print(f"判定：可信 {st['verified']} / 候选 {st['candidate']} / 拒答 {st['unverified']}；"
+          f"真值误差在容差内的 {c['good']} 题（全答时的风险 {_pct(c['base_risk'])}）")
+    print(f"假可信率 {c['false_verified']}/{c['verified']} = {_pct(c['false_verified_rate'])}"
+          f"（95% 上界 {_pct(c['false_verified_upper'])}）；可信召回率 {_pct(c['verified_recall'])}"
+          f"（真值合格的题里判为可信的比例）；候选里真值合格 {c['candidate_good']}/{c['candidates']}，"
+          f"拒答里其实合格 {c['refused_good']}/{c['refused']}")
+    if c["estimates"]:
+        print(f"误差估计覆盖率：真值 ≤ 估计 {_pct(c['estimate_coverage'])}，≤ 估计 ÷ {c['safety']:g} "
+              f"{_pct(c['estimate_coverage_safety'])}；真值 ÷ 估计 中位 {q['median']:.2f}，90% 分位 {q['q90']:.2f}，"
+              f"最大 {q['max']:.2f}；只看估计时不出错的门槛 估计/容差 ≤ {_fmt(c['safe_threshold'], '.2f')}"
+              f"（现在可信要 ≤ {c['safety']:g}，另有其他检查）")
+    print(f"  {'估计/容差':<12}{'题数':>5}{'真值/容差中位':>14}{'超容差':>8}")
+    for b in c["reliability"]:
+        name = "没有估计" if b.get("no_estimate") else (f"[{b['from']:g}, {b['to']:g})" if b["to"] != float("inf")
+                                                       else f"≥ {b['from']:g}")
+        print(f"  {name:<12}{b['cases']:>5}{_fmt(b['median_error_over_tol'], '.2f'):>14}"
+              f"{(str(b['missed']) + '/' + str(b['cases'])) if b['cases'] else '–':>8}")
+    pts = "  ".join(f"{100 * p['coverage']:.0f}%:{_pct(p['risk'])}" for p in c["curve_points"])
+    print(f"风险–覆盖曲线（先答最有把握的：可信 → 候选 → 拒答，同一判定里按 估计/容差 从小到大）：{pts}")
+    op = c["operating_points"]
+    print(f"AURC {_fmt(c['aurc'], '.4f')}（按真值误差排的理想顺序 {_fmt(c['aurc_oracle'], '.4f')}，全答 {_pct(c['base_risk'])}）；"
+          f"只答可信：覆盖 {_pct(op['verified']['coverage'])}，风险 {_pct(op['verified']['risk'])}；"
+          f"可信 + 候选：覆盖 {_pct(op['verified_or_candidate']['coverage'])}，风险 {_pct(op['verified_or_candidate']['risk'])}")
+
+
+def cmd_eval_da_calibration(args) -> int:
+    from .da_eval import CALIBRATION_FAMILIES, run_calibration
+
+    families = tuple(args.family or CALIBRATION_FAMILIES)
+    counts = {f: args.cases for f in families} if args.cases else None
+    print("可信判定校准：每类方程随机抽题（布局、传感器数、噪声、读数、种子都和评测题不重复），"
+          "先判定，再拿隐藏真值打分；每类按题号分成两半（tune / test）")
+    seen = [0]
+
+    def show(r):
+        seen[0] += 1
+        if r["family"] != "heat" or seen[0] % 50 == 0:
+            print(f"  [{seen[0]}] {CAL_NAMES[r['family']]} {r['name']}：{r['state']}，真值 {_fmt(r.get('error'), '.3f')}，"
+                  f"估计 {_fmt(r.get('predicted'), '.3f')}，{r['runtime']:.0f} 秒"
+                  + (f"  ← 没算完：{r['failed']}" if r.get("failed") else ""), flush=True)
+
+    try:
+        report = run_calibration(families, counts, progress=show, folder=getattr(args, "data", None))
+    except (ImportError, OSError, ValueError) as exc:
+        print(f"校准跑不了：{exc}", file=sys.stderr)
+        return 1
+    failures = []
+    for family, part in report["families"].items():
+        rows, summ = part["cases"], part["summary"]
+        if not rows:
+            continue
+        tol = rows[0]["tol"]
+        window = {"heat": "整个时空场（含初值）", "kolmogorov": "最后一个 4D-Var 窗口",
+                  "convection": "最后 25% 的读数帧"}[family]
+        print()
+        print(f"== {CAL_NAMES[family]}：{len(rows)} 题，容差 {tol:g}（{CAL_METRIC[family]}）"
+              + (f"；判定时间窗：{window}" if window else ""))
+        _print_calibration(family, summ["all"], window, tol)
+        sp = summ["splits"]
+        if {"tune", "test"} <= set(sp):
+            a, b = sp["tune"], sp["test"]
+            print(f"两半对照：tune 假可信 {a['false_verified']}/{a['verified']}、召回 {_pct(a['verified_recall'])}、"
+                  f"不出错门槛 {_fmt(a['safe_threshold'], '.2f')}；test 假可信 {b['false_verified']}/{b['verified']}、"
+                  f"召回 {_pct(b['verified_recall'])}、不出错门槛 {_fmt(b['safe_threshold'], '.2f')}")
+        if summ.get("windows"):
+            print("判定时间窗对照（同一批留出重跑，只换判定看的帧；真值误差也在同一段上算）：")
+            print(f"  {'时间窗':<10}{'可信':>5}{'假可信':>7}{'95%上界':>9}{'召回':>8}{'覆盖(÷0.5)':>11}{'AURC':>8}")
+            for key, w in summ["windows"].items():
+                label = "全部帧" if float(key) >= 1 else f"最后 {100 * float(key):.0f}%"
+                print(f"  {label:<10}{w['verified']:>5}{w['false_verified']:>7}{_pct(w['false_verified_upper']):>9}"
+                      f"{_pct(w['verified_recall']):>8}{_pct(w['estimate_coverage_safety']):>11}{_fmt(w['aurc'], '.3f'):>8}")
+        c = summ["all"]
+        if c["verified"] and (c["false_verified_upper"] or 0) > CAL_GATE_UPPER:
+            failures.append(f"{CAL_NAMES[family]} 假可信率 95% 上界 {_pct(c['false_verified_upper'])} > {_pct(CAL_GATE_UPPER)}")
+        if c["estimate_coverage_safety"] is not None and c["estimate_coverage_safety"] < CAL_GATE_COVERAGE:
+            failures.append(f"{CAL_NAMES[family]} 真值 ≤ 估计÷{c['safety']:g} 只有 {_pct(c['estimate_coverage_safety'])}"
+                            f" < {_pct(CAL_GATE_COVERAGE)}")
+    print(f"\n总耗时 {report['wall_seconds']:.0f} 秒")
+    if args.json:
+        Path(args.json).write_text(json.dumps({"calibration": report}, ensure_ascii=False, indent=2, default=float),
+                                   encoding="utf-8")
+        print(f"详细结果已写入 {args.json}")
+    if args.gate and failures:
+        print("门禁：" + "；".join(failures), file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_eval_da(args) -> int:
+    if getattr(args, "calibration", False):
+        return cmd_eval_da_calibration(args)
     if getattr(args, "sensing", False) and not getattr(args, "convection", False):
         print("--sensing 需要搭配 --convection 使用（例：pde-agent eval --da --convection --sensing）", file=sys.stderr)
         return 2
@@ -1236,6 +1339,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--sensing", action="store_true",
                    help="和 --da --convection 一起：对流补测闭环，不补测 / 随机 / 几何空洞 / 速度方差 / G(s) 五组对照（v3.5.0，约 20 分钟）")
     p.add_argument("--add", type=_positive_int, default=4, help="--sensing：每种策略补几个传感器（默认 4）")
+    p.add_argument("--calibration", action="store_true",
+                   help="和 --da 一起：可信判定校准（随机抽的校准集：假可信率和上界、可信召回率、误差估计覆盖率、风险–覆盖曲线）")
+    p.add_argument("--family", nargs="+", choices=["heat", "kolmogorov", "convection"],
+                   help="--calibration：只跑这几类（默认全部；heat 约 1 分钟，kolmogorov、convection 各十几分钟）")
+    p.add_argument("--cases", type=_positive_int, help="--calibration：每类抽多少题（默认 heat 400，kolmogorov 24，convection 32）")
     p.add_argument("--reps", type=_positive_int, default=100, help="--inversion 每个真值重复多少次噪声（默认 100）")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")
     p.set_defaults(func=cmd_eval)

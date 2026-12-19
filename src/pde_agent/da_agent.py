@@ -60,6 +60,7 @@ from .identifiability import (
 )
 from .observation import ObservationSet, relative_l2
 from .problem import PDEProblem
+from .verdict_calibration import verdict_window
 
 START_LF_N = DEFAULTS["lf_n"]
 BUDGET = 3  # assimilate-and-judge rounds at most
@@ -158,6 +159,7 @@ class DAReport:
     runtime: float = 0.0
     lf_n: int = START_LF_N
     memory_hint: int | None = None
+    window: dict | None = None  # v3.7.0: the time window the verdict speaks about (verdict_calibration.verdict_window)
 
     def std(self) -> np.ndarray | None:
         """Posterior std of every point of the field (levels, nodes), if there is a posterior."""
@@ -167,6 +169,8 @@ class DAReport:
 
     def text(self) -> str:
         lines = [f"判定：{STATE_NAMES.get(self.state, self.state)}；下一步：{ACTION_NAMES[self.action]}"]
+        if self.window:
+            lines.append(f"  判定时间窗：{self.window['text']}")
         for k, r in enumerate(self.rounds, start=1):
             parts = [f"LF 网格 {r.lf_n}", STATE_NAMES.get(r.state, r.state)]
             if r.predicted is not None:
@@ -188,7 +192,7 @@ class DAReport:
         rec = self.recommendation
         return {"state": self.state, "action": self.action, "tol": self.tol, "lf_n": self.lf_n,
                 "rounds": [r.to_dict() for r in self.rounds], "reasons": self.reasons, "runtime": self.runtime,
-                "memory_hint": self.memory_hint,
+                "memory_hint": self.memory_hint, "window": self.window,
                 "verdict": None if self.verdict is None else {
                     "predicted": self.verdict.evidence.predicted, "loso": self.verdict.evidence.loso,
                     "misfit": self.verdict.evidence.misfit, "r_star": self.verdict.evidence.r_star,
@@ -285,7 +289,7 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
         action = REQUEST_SENSOR
         break
     report = DAReport(view, tol, verdict.state, action, result, verdict, judged, rounds=rounds, reasons=reasons,
-                      lf_n=lf_n, memory_hint=hint)
+                      lf_n=lf_n, memory_hint=hint, window=verdict_window("heat", t_final=float(view.t_final)))
     contradicted = verdict.evidence.misfit > MISFIT_BAD  # out of budget with the data contradicting the model
     if action in (REQUEST_SENSOR, OUT_OF_BUDGET) and verdict.state != VERIFIED and not contradicted:
         from .active_sensing import recommend
@@ -359,7 +363,7 @@ def _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started) 
                                      f"传感器覆盖全域（最大空洞 {v['coverage']:.2f}）"]
     action = DONE if v["state"] == VERIFIED else v["action"]
     report = DAReport(view, tol, v["state"], action, result, recommendation=rec, rounds=rounds, reasons=reasons,
-                      lf_n=int(result.info["lf_n"]), runtime=time.perf_counter() - started)
+                      lf_n=int(result.info["lf_n"]), runtime=time.perf_counter() - started, window=v.get("window"))
     if memory is not None:
         memory.add({"signature": view.signature(), "tol": tol, "lf_n": report.lf_n, "state": report.state,
                     "action": action, "rounds": 1, "method": result.method, "misfit": result.obs_misfit,
@@ -480,7 +484,7 @@ def _convection(view, obs, tol, options, memory, say, started, budget: int = BUD
         reasons.insert(0, picked)
     action = DONE if v["state"] == VERIFIED else v["action"]
     report = DAReport(view, tol, v["state"], action, result, recommendation=rec, rounds=rounds, reasons=reasons,
-                      lf_n=int(result.info["nx"]), runtime=time.perf_counter() - started)
+                      lf_n=int(result.info["nx"]), runtime=time.perf_counter() - started, window=v.get("window"))
     if memory is not None:
         memory.add({"signature": view.signature(), "tol": tol, "lf_n": report.lf_n, "state": report.state,
                     "action": action, "rounds": len(rounds), "method": result.method, "misfit": result.obs_misfit,

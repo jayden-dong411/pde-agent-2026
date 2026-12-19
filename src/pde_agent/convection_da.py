@@ -18,7 +18,8 @@ Why a filter and not 4D-Var here: the readings come every 0.25 time units, conve
 few units, and the LF model's implicit solves would need their own adjoint. The filter gets the cross-variable
 covariance from the ensemble for free.
 
-The verdict (``convection_verdict``) speaks about the last ``judge_share`` of the frames: the velocity is never
+The verdict (``convection_verdict``) speaks about the last ``judge_share`` of the frames (default 25%, stated in
+the verdict's ``window`` since v3.7.0; ``judge_shares`` measures other windows from the same refits): the velocity is never
 observed, so its error estimate is the larger of (a) the ensemble's velocity spread, scaled up by how far the
 ensemble under-states the buoyancy error at held-out sensors, and (b) how far the velocity of refits without a
 third of the sensors strays from the answer (they see fewer sensors, so this errs high: 1.1-1.8 times the true
@@ -48,6 +49,7 @@ DEFAULTS = {
     "inflation": 0.7,  # RTPS: share of the spread the analysis removed that is given back
     "folds": 3,  # held-out refits for the verdict
     "judge_share": 0.25,  # the verdict speaks about the last quarter of the frames
+    "judge_shares": (),  # v3.7.0: other windows to measure the same evidence on (e.g. (0.5, 1.0)); see ``windows``
     "coverage": 0.3,  # every grid point within this distance of a sensor, for VERIFIED
     "pod_modes": 24,
     "seed": 0,
@@ -527,7 +529,7 @@ def assimilate_convection(problem: PDEProblem, obs: ObservationSet, method: str 
     times, time_inv = np.unique(np.round(obs.times, 12), return_inverse=True)
     Ra = coefficients(view)["Ra"]
     info = {"nx": ch.nx, "ny": ch.ny, "frames": int(times.size), "Ra": Ra, "Ra_lf": ch.Ra, "Pr": ch.Pr,
-            "closure": lf_closure(view, opts), "smagorinsky": ch.cs}
+            "closure": lf_closure(view, opts), "smagorinsky": ch.cs, "judge_share": float(opts["judge_share"])}
     u = v = None
     members = None
     judged_members: list = []
@@ -574,32 +576,48 @@ def _judged(times: np.ndarray, share: float) -> np.ndarray:
 
 
 def _verdict_evidence(view, obs, ch, opts, main: dict, sigma) -> dict:
-    """Held-out b error, the ensemble's b spread there, the velocity spread, innovation consistency, coverage."""
+    """Held-out b error, the ensemble's b spread there, the velocity spread, innovation consistency, coverage.
+
+    v3.7.0: the same evidence for every share in ``opts["judge_shares"]`` too (from the same held-out refits, so
+    no extra filter runs), under ``windows``; the top-level keys stay those of ``judge_share``."""
     times = main["times"]
-    judged = _judged(times, float(opts["judge_share"]))
-    t_judged = times[judged]
+    main_share = float(opts["judge_share"])
+    shares = [main_share] + [float(s) for s in (opts.get("judge_shares") or ()) if float(s) != main_share]
+    for s in shares:
+        if not (math.isfinite(s) and 0.0 < s <= 1.0):
+            raise ValueError("judge_share must be in (0, 1]")
+    judged_of = {s: _judged(times, s) for s in shares}
     sensors = obs.sensors()
     folds = int(opts["folds"])
-    out = {"judged_from": float(t_judged[0])}
     gap, far = coverage_gap(ch, sensors)
     hole = gap > float(opts["coverage"]) and far is not None
-    out.update(coverage=gap, coverage_needed=float(opts["coverage"]),
-               recommend=far if hole else None,
-               recommend_why=f"补最大的空洞：那里离最近的传感器 {gap:.2f}" if hole else None)
-    out["consistency_judged"] = float(np.sqrt(np.mean(np.asarray(main["consistency"])[judged] ** 2)))
-    scale_u = float(np.sqrt(np.mean(main["u"][judged] ** 2 + main["v"][judged] ** 2)))
-    out["spread_u_rel"] = float(np.sqrt(np.mean(np.asarray(main["spread_u"])[judged] ** 2))) / max(scale_u, 1e-12)
-    if folds < 2 or sensors.shape[0] < 2 * folds:
-        out["held_out_b"] = None
-        out["predicted"] = None
+    common = dict(coverage=gap, coverage_needed=float(opts["coverage"]),
+                  recommend=far if hole else None,
+                  recommend_why=f"补最大的空洞：那里离最近的传感器 {gap:.2f}" if hole else None)
+    per: dict[float, dict] = {}
+    for s, judged in judged_of.items():
+        scale_u = float(np.sqrt(np.mean(main["u"][judged] ** 2 + main["v"][judged] ** 2)))
+        per[s] = {"judged_from": float(times[judged[0]]), "judged_to": float(times[-1]),
+                  "judged_frames": int(judged.size), "frames_total": int(times.size), "judge_share": s,
+                  "consistency_judged": float(np.sqrt(np.mean(np.asarray(main["consistency"])[judged] ** 2))),
+                  "spread_u_rel": float(np.sqrt(np.mean(np.asarray(main["spread_u"])[judged] ** 2))) / max(scale_u, 1e-12),
+                  "held_out_b": None, "predicted": None}
+
+    def finish() -> dict:
+        out = {**common, **per[main_share]}
+        if len(shares) > 1:
+            out["windows"] = {f"{s:g}": {**common, **per[s]} for s in shares}
         return out
+
+    if folds < 2 or sensors.shape[0] < 2 * folds:
+        return finish()
     order = np.random.default_rng(int(opts["seed"]) + 7).permutation(sensors.shape[0])
     index = obs.sensor_index()
     conduction = ch.bottom + (ch.top - ch.bottom) * obs.coords[:, 1] / ch.Ly
-    num = den = spread2 = 0.0
-    count = 0
-    vel_num = 0.0
-    vel_den = float(np.sum(main["u"][judged] ** 2 + main["v"][judged] ** 2))
+    acc = {s: {"num": 0.0, "den": 0.0, "spread2": 0.0, "count": 0, "vel_num": 0.0,
+               "vel_den": float(np.sum(main["u"][judged] ** 2 + main["v"][judged] ** 2))}
+           for s, judged in judged_of.items()}
+    obs_t = np.round(obs.times, 12)
     progress = opts.get("_progress")
     for k in range(folds):
         if progress:
@@ -607,28 +625,30 @@ def _verdict_evidence(view, obs, ch, opts, main: dict, sigma) -> dict:
         out_mask = np.isin(index, order[k::folds])
         train = obs.subset(np.nonzero(~out_mask)[0])
         r = _filter(view, train, ch, opts, int(opts["seed"]) + 101 * (k + 1), sigma[~out_mask], times=times)
-        vel_num += float(np.sum((r["u"][judged] - main["u"][judged]) ** 2 + (r["v"][judged] - main["v"][judged]) ** 2))
-        test = np.nonzero(out_mask & np.isin(np.round(obs.times, 12), np.round(t_judged, 12)))[0]
-        if test.size == 0:
+        for s, judged in judged_of.items():
+            a = acc[s]
+            a["vel_num"] += float(np.sum((r["u"][judged] - main["u"][judged]) ** 2
+                                         + (r["v"][judged] - main["v"][judged]) ** 2))
+            test = np.nonzero(out_mask & np.isin(obs_t, np.round(times[judged], 12)))[0]
+            if test.size == 0:
+                continue
+            f_index = np.searchsorted(times, obs_t[test] - 1e-9)
+            H = operator(ch.x, ch.y, ch.Lx, obs.coords[test])
+            pred = np.asarray([H[j] @ r["b"][f_index[j]].ravel() for j in range(test.size)]).ravel()
+            a["num"] += float(np.sum((pred - obs.values[test]) ** 2 - sigma[test] ** 2))
+            a["den"] += float(np.sum((obs.values[test] - conduction[test]) ** 2))
+            a["spread2"] += float(np.sum(np.asarray(r["spread_b"])[f_index] ** 2))
+            a["count"] += test.size
+    for s, a in acc.items():
+        if a["count"] == 0:
             continue
-        f_index = np.searchsorted(times, np.round(obs.times[test], 12) - 1e-9)
-        H = operator(ch.x, ch.y, ch.Lx, obs.coords[test])
-        pred = np.asarray([H[j] @ r["b"][f_index[j]].ravel() for j in range(test.size)]).ravel()
-        num += float(np.sum((pred - obs.values[test]) ** 2 - sigma[test] ** 2))
-        den += float(np.sum((obs.values[test] - conduction[test]) ** 2))
-        spread2 += float(np.sum(np.asarray(r["spread_b"])[f_index] ** 2))
-        count += test.size
-    if count == 0:
-        out["held_out_b"] = None
-        out["predicted"] = None
-        return out
-    held = math.sqrt(max(num, 0.0) / max(den, 1e-300))
-    spread_b_rel = math.sqrt(spread2 / max(den, 1e-300))
-    calibration = max(1.0, held / max(spread_b_rel, 1e-12))
-    refit_u = math.sqrt(vel_num / folds / max(vel_den, 1e-300))
-    out.update(held_out_b=held, spread_b_rel=spread_b_rel, calibration=calibration, refit_u=refit_u,
-               predicted=max(out["spread_u_rel"] * calibration, refit_u))
-    return out
+        held = math.sqrt(max(a["num"], 0.0) / max(a["den"], 1e-300))
+        spread_b_rel = math.sqrt(a["spread2"] / max(a["den"], 1e-300))
+        calibration = max(1.0, held / max(spread_b_rel, 1e-12))
+        refit_u = math.sqrt(a["vel_num"] / folds / max(a["vel_den"], 1e-300))
+        per[s].update(held_out_b=held, spread_b_rel=spread_b_rel, calibration=calibration, refit_u=refit_u,
+                      predicted=max(per[s]["spread_u_rel"] * calibration, refit_u))
+    return finish()
 
 
 def _disagreement(ch: Channel, members, obs: ObservationSet) -> list[float] | None:
@@ -697,6 +717,9 @@ def convection_verdict(result: ConvectionResult, tol: float | None = None) -> di
             reasons.append(f"留出传感器上的浮力误差 {held:.3f} > tol {tol:.3f}")
         if predicted > tol / 2:
             reasons.append(f"校准后的速度误差估计 {predicted:.3f} > tol/2 = {tol / 2:.3f}（速度没测，靠集合离散度 × 浮力校准因子）")
+    # v3.7.0: unlike Kolmogorov, a box with holes may still be CANDIDATE: this estimate carries the ensemble
+    # spread, which grows in the holes, and on the calibration set it stayed as conservative without coverage
+    # (true / predicted at most 1.03 on the 17 uncovered cases) as with it
     if fits and covered and predicted is not None and predicted <= tol / 2 and held is not None and held <= tol:
         state, action = VERIFIED, "done"
     elif fits and predicted is not None and predicted <= tol:
@@ -707,7 +730,32 @@ def convection_verdict(result: ConvectionResult, tol: float | None = None) -> di
             "consistency": consistency, "coverage": gap, "coverage_needed": needed, "reasons": reasons,
             "recommend": info.get("recommend") if state != VERIFIED else None, "recommend_why": info.get("recommend_why"),
             "recommend_gain": info.get("recommend_gain"), "recommend_strategy": info.get("recommend_strategy"),
-            "judged_from": info.get("judged_from")}
+            "judged_from": info.get("judged_from"), "window": convection_window(info)}
+
+
+def convection_window(info: dict) -> dict:
+    """The time window the verdict speaks about (v3.7.0): the last ``judge_share`` of the reading frames."""
+    from .verdict_calibration import verdict_window
+
+    share = info.get("judge_share")
+    if share is None:
+        share = DEFAULTS["judge_share"]
+    return verdict_window("convection", t0=info.get("judged_from"), t1=info.get("judged_to"),
+                          frames=info.get("judged_frames"), total=info.get("frames_total"), share=float(share))
+
+
+def verdicts_by_window(result: ConvectionResult, tol: float | None = None) -> dict[str, dict]:
+    """The verdict on each window measured (``judge_shares``, v3.7.0), keyed by the share ("0.25", "0.5", "1")."""
+    windows = result.info.get("windows")
+    if not windows:
+        share = result.info.get("judge_share", DEFAULTS["judge_share"])
+        return {f"{float(share):g}": convection_verdict(result, tol)}
+    out = {}
+    for key, evidence in windows.items():
+        view = ConvectionResult(result.method, result.x, result.y, result.times, result.b, result.u, result.v,
+                                result.runtime, result.obs_misfit, {**result.info, **evidence})
+        out[key] = convection_verdict(view, tol)
+    return out
 
 
 # --- scoring against a truth (exams only) ---------------------------------------------------------------
@@ -731,4 +779,5 @@ def score(result: ConvectionResult, truth: dict, judged_share: float = DEFAULTS[
 
 
 __all__ = ["METHODS", "DEFAULTS", "TOL", "AssimilationFailed", "ConvectionResult", "assimilate_convection", "convection_verdict", "lf_channel",
+           "convection_window", "verdicts_by_window",
            "operator", "to_grid", "coverage_gap", "score", "wall_nodes", "coefficients"]

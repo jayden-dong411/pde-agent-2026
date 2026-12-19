@@ -33,6 +33,7 @@ jobs:
       # the assimilation exam: no reconstruction judged VERIFIED may miss its tolerance
       - run: pde-agent eval --da --gate --json eval-da.json
       - run: pde-agent eval --da --calibration --family heat --gate --json eval-calibration.json
+      - run: pde-agent eval --da --schedule --gate --json eval-schedule.json
       - run: pde-agent eval --da --inversion --gate
       - run: pde-agent eval --da --burgers --gate
       - run: pde-agent eval --da --agent --gate
@@ -47,3 +48,4 @@ jobs:
             eval.json
             eval-da.json
             eval-calibration.json
+            eval-schedule.json

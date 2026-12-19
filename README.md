@@ -47,7 +47,7 @@
 
 这一方向直接复用了 `pde-agent` 的三项既有底座：**本地确定性求解器集群**提供真实 LF 先验、**无真值三态契约与交叉验证**升级为逆问题可辨识性裁判、**自主小实验策略**延伸为“加密 LF 还是请求补测”的预算调度。
 
-### 当前已落地的同化能力（截至 v3.7.0，全部纯 numpy / scipy，CPU 可跑）
+### 当前已落地的同化能力（截至 v3.8.0，全部纯 numpy / scipy，CPU 可跑）
 
 | 场景 | 版本 | 方法与机制 | 关键验收结果 |
 | --- | --- | --- | --- |
@@ -213,6 +213,7 @@ pde-agent eval --da --convection --gate                                     # �
 pde-agent eval --da --convection --agent                                    # 对流 agent（v3.3.0）：需要时把 LF 加密到 128×65
 pde-agent eval --da --convection --sensing                                  # 对流主动补测闭环（v3.5.0）：五种策略对照
 pde-agent eval --da --calibration                                          # 可信判定校准（v3.7.0）：假可信率上界、可信召回率、风险–覆盖曲线
+pde-agent assimilate --demo d --layout eccentric --seed 1 --agent --sensor-budget 2   # 按预算调度（v3.8.0）：加密还是补测，按每份预算的收益挑
 
 # 下面这些需要大模型（见“接入大模型”）
 pde-agent ask "在 [0,1] 上解 u_t = 0.01 u_xx，初值 sin(pi x)，两端为 0，算到 t = 1"
@@ -324,7 +325,7 @@ v2.3.0 的结果（激波题改用积分形式残差和熵条件验证后）：
 
 **中文自然语言解析**：`src/pde_agent/parse_fixtures.py` 里有 21 句中文题目描述和它们的正确理解（Poisson、热、对流、波动，二维，非零边界，给出精确解，Burgers 和反应扩散两个新方程，5 句 ODE）。评分看的是意思不是写法：方程类型、区域、终止时间、边界类型、系数要对，源项、初值、初速度、精确解在区域内取点比较，Dirichlet 边界值只比边界上的值；新方程要起新的类型名，并且算子和源项一起在测试函数上比较（改错反应项、丢掉非线性项都查得出来）；ODE 比较右端项、初值、终止时间和精确解，未知量可以换顺序。评分器自己也有测试：把正确答案的每个数学字段逐个改错（114 处），必须全部判错。云端没有 API key，这部分的测试用的是模拟大模型；用你自己的 key 跑 `pde-agent eval --parse` 就是真实成绩。
 
-### 稀疏同化与参数反演评测门禁（v2.8.0 – v3.7.0）
+### 稀疏同化与参数反演评测门禁（v2.8.0 – v3.8.0）
 
 v2.8.0 起新增了一套带隐藏真值的同化评测集（运行期同化入口严禁访问真值），CI 与发布流程全部纳入门禁：
 
@@ -340,9 +341,11 @@ pde-agent eval --da --convection --agent [--data …]   # v3.3.0：agent 需要�
 pde-agent eval --da --convection --closure smagorinsky --ra 1e8   # v3.4.0：高 Ra 时按真实 Ra 跑并加涡粘（默认 cap = 降 Ra）
 pde-agent eval --da --convection --sensing                       # v3.5.0：补测闭环，五种补测策略对照（约 20 分钟）
 pde-agent eval --da --calibration [--family heat kolmogorov convection]   # v3.7.0：随机校准集上的判定校准（heat 进 CI，全量约 17 分钟）
+pde-agent eval --da --schedule --gate                                     # v3.8.0：按预算调度 vs 固定规则 vs 只补测（1D 72 题，进 CI）
+pde-agent eval --da --schedule --convection                               # v3.8.0：对流加密和补测各买到多少（8 题，约 35 分钟）
 ```
 
-全量门禁实测结果（截至 v3.7.0）：
+全量门禁实测结果（截至 v3.8.0）：
 
 | 门禁命令 | 最新实测结果 |
 | --- | --- |
@@ -356,6 +359,8 @@ pde-agent eval --da --calibration [--family heat kolmogorov convection]   # v3.7
 | `pde-agent eval --da --convection --agent`（v3.3.0，合成 Ra 1e6，256×129 真值，不进 CI） | 均匀 126 传感器：64×33 误差 0.282（候选）→ 加密到 128×65 后 **0.058（可信）**；均匀 64 传感器：0.469（拒答）→ **0.230（候选）**；4 道有空洞或欠观测的题不加密、直接请求补测；**6/6** 全赢三个基线，假可信 **0/1**；云端 4 核总耗时 971 秒，最慢 15.8 秒/帧 |
 | `pde-agent eval --da --convection --sensing`（v3.5.0，合成 Ra 1e6，12 布局 × 补 4 点，不进 CI） | 五种策略对照：几何空洞最优（平均误差 0.561 → **0.459**，中位 **0.408**，7/12 最佳），速度方差次之（0.470），随机基本无效（0.552）；补测后 **0 假可信** |
 | `pde-agent eval --da --calibration`（v3.7.0，随机校准集，和评测题不重复；heat 部分进 CI） | 1D 热方程 400 题：假可信 **0/133**（95% 上界 **2.2%**），可信召回 40%，99.2% 的题真值 ≤ 2 × 估计；2D Kolmogorov 24 题：0 可信，修掉“有空洞也给候选”后候选 **6/6** 合格；对流 32 题：可信 2（0 假，题太少定不了比例）、候选 5/5 合格，误差估计偏保守（真值最多超估计 3%）。判定时间窗：1D 整个时空场、Kolmogorov 最后一个 4D-Var 窗口、对流最后 25% 的帧，现在每个判定都写明 |
+| `pde-agent eval --da --schedule --gate`（v3.8.0，1D 72 题，每题最多补 3 个传感器，进 CI） | 按预算调度：可信 **49**、假可信 **0**、用传感器 **43** 个（每个可信 0.88 个）；固定规则（先加密到收敛再补测）：可信 49、用传感器 102 个；只补测：可信 25、用传感器 166 个。代价：调度把补了也到不了可信的传感器省下来，72 题里 67 题真值在容差内（固定规则 72 题），没到的都判为候选或拒答 |
+| `pde-agent eval --da --schedule --convection`（v3.8.0，合成 Ra 1e6 8 题，不进 CI） | 加密 64×33 → 128×65：误差估计 ×0.28（覆盖全域，真值 ×0.12，4 题里 3 题变可信）/ ×0.73（有空洞，真值 ×0.59），耗时约 12 倍；补 1 个几何空洞传感器 ×1.01 / ×1.10，补 2 个 ×0.92 / ×0.93；0 假可信。对流上算力远比 1–2 个传感器划算 |
 
 **The Well 真数据（v3.2.1，在 Mac 上用原生 arm64 Python 跑，总耗时 180 秒）**：`pde-agent eval --da --convection --data ~/pde_data/the_well/rayleigh_benard/data`。用的是 test 目录下的文件，每个 Ra 取 5 条轨迹，各放 128 和 64 个均匀传感器，另加 2 道欠观测题，共 12 道。
 
@@ -515,6 +520,22 @@ report = PDEAgent().assimilate(problem, obs, tol=0.1, budget=3)
 report.state, report.action      # verified / candidate / unverified；done / request_sensor / model_mismatch / out_of_budget
 report.recommendation            # 需要补测时：下一个传感器的位置和补测后的预测误差
 report.result.u, report.std()    # 重构场和后验标准差
+```
+
+按预算调度（v3.8.0）：给 agent 计算秒数和还能补的传感器个数，它每轮把“加密 LF”和“补一个传感器”都估一遍（预计把误差估计降到多少、花多少秒和几个传感器），挑每份预算收益最大的一步；默认目标是“可信”，补了也到不了可信的传感器不花：
+
+```bash
+pde-agent assimilate --demo d --layout eccentric --seed 1 --agent --sensor-budget 2   # 估出补 x = 0.88 比加密划算 → 补 1 个 → 可信
+pde-agent assimilate --demo d --agent --seconds 30 --sensor-budget 3 --goal error     # 目标改成误差最低：传感器用到底
+pde-agent eval --da --schedule --gate                                                 # 72 题三种策略对照（进 CI，约 2 分钟）
+pde-agent eval --da --schedule --convection                                           # 对流：加密和补测各买到多少（约 35 分钟）
+```
+
+```python
+from pde_agent.da_budget import Budget
+report = PDEAgent().assimilate_on_budget(problem, obs, tol=0.1, budget=Budget(seconds=60, sensors=3), measure=read_sensor)
+report.state, report.action, report.spent   # 判定、下一步、实际花掉的秒数和传感器
+report.rounds[0].options                     # 每轮估过的选项：预计误差、花费、每份预算的收益
 ```
 
 二维 Kolmogorov 流（v3.1.0）：128² 真值藏起来，同化器只用自己的 64² 模型、32² 偏 Re 的低保真和稀疏涡量传感器；网页“稀疏同化”标签选“2D Kolmogorov 流”可以看热图：
@@ -768,7 +789,7 @@ v1.0.0 修复了通读 v0.13.0 代码时发现的错误。完整说明（包括�
 
 ## 路线图
 
-项目主线为**无高保真全场真值的多保真稀疏数据同化**（详见 [docs/ROADMAP.md](docs/ROADMAP.md) 与 [docs/MULTI_FIDELITY_DA_PLAN.md](docs/MULTI_FIDELITY_DA_PLAN.md)）。截至 `v3.6.0`，已完成全部 1D 闭环、2D Kolmogorov 湍流、The Well Rayleigh–Bénard 对流考场与按轮加密 LF、高 Ra 涡粘与复核修复、对流五策略补测闭环以及网页全过程透明化展示；接下来进入第二段演进路线（`v3.7.0 → v3.10.0`）。
+项目主线为**无高保真全场真值的多保真稀疏数据同化**（详见 [docs/ROADMAP.md](docs/ROADMAP.md) 与 [docs/MULTI_FIDELITY_DA_PLAN.md](docs/MULTI_FIDELITY_DA_PLAN.md)）。截至 `v3.8.0`，已完成全部 1D 闭环、2D Kolmogorov 湍流、The Well Rayleigh–Bénard 对流考场与按轮加密 LF、高 Ra 涡粘与复核修复、对流五策略补测闭环、网页全过程透明化展示、判定校准和算力 / 传感器预算调度；第二段演进路线（`v3.7.0 → v3.10.0`）还剩 v3.9.0 和 v3.10.0。
 
 ```mermaid
 flowchart TD
@@ -790,9 +811,9 @@ flowchart TD
         V36["v3.6.0 网页展示同化全过程（四视图回放、盲测揭晓、诊断表）"]
         V31 --> V32 --> V33 --> V34 --> V35 --> V36
     end
-    subgraph C["第二段路线：astra 评审后排期（规划中）"]
-        V37["v3.7.0 可信度校准（下一步）— 覆盖率、召回率、风险-覆盖曲线"]
-        V38["v3.8.0 算力与传感器联合预算调度"]
+    subgraph C["第二段路线：astra 评审后排期（进行中）"]
+        V37["v3.7.0 可信度校准（已完成）— 假可信率上界、召回率、风险-覆盖曲线"]
+        V38["v3.8.0 算力与传感器联合预算调度（已完成）— 1D 同样可信少用 58% 传感器"]
         V39["v3.9.0 高 Ra 消融与分尺度判定（环流 / Nu / 动能）"]
         V310["v3.10.0 空间/时间误差诊断与离线 Oracle 选法对照"]
         V37 --> V38 --> V39 --> V310
@@ -811,8 +832,8 @@ flowchart TD
 
 ### 接下来（v3.6.0 之后）
 
-- [ ] **v3.7.0：可信度校准** — 系统度量覆盖率、假可信率、可信召回率与风险–覆盖曲线；The Well 现有 24 个案例作为回归集；明确写出判定所用的时间窗（当前只看最后 25% 帧）。
-- [ ] **v3.8.0：计算量与传感器联合预算调度** — 把“加密低保真”与“补放传感器”纳入同一预算框架权衡性价比，并改进 `G(s)` 协方差估计。
+- [x] **v3.7.0：可信度校准** — 系统度量覆盖率、假可信率、可信召回率与风险–覆盖曲线；The Well 现有 24 个案例作为回归集；明确写出判定所用的时间窗（当前只看最后 25% 帧）。
+- [x] **v3.8.0：计算量与传感器联合预算调度** — 把“加密低保真”与“补放传感器”纳入同一预算框架权衡性价比（`G(s)` 协方差估计没有改进，对流补测收益改用实测比例）。
 - [ ] **v3.9.0：高 Ra 消融与分尺度判定** — 面向强湍流按大尺度环流、Nu 与动能做分尺度物理判定。
 - [ ] **v3.10.0：空间 / 时间误差诊断与离线 Oracle 对照** — 补齐 `(n, time_factor)` 双重加密诊断、CFL 减半重试，修正长时间平流代价模型（消除 `test/advection-long` 约 2.5× 偏差）并建立离线 Oracle 选法对照。
 - [ ] **后续演进（按需独立发布）**
@@ -838,6 +859,8 @@ flowchart TD
 - [x] v3.4.1：按外部复核修 5 处（涡粘缓存键、补测不落在板上、评测记账、反演进门禁、经验退化 1.57 → 1.04 倍）
 - [x] v3.5.0：对流补测闭环：`convection_sensing`（G(s)、逐个选点）、`eval --da --convection --sensing` 五组对照、网页模拟补测
 - [x] v3.6.0：网页“稀疏同化”展示过程：四视图回放、公式高亮、决策时间线、诊断表、曲线、不确定性层、盲测揭晓打分、点图补测、α 似然曲线
+- [x] v3.7.0：判定校准：随机校准集上的假可信率上界、可信召回率、风险–覆盖曲线，判定时间窗写明；Kolmogorov 有空洞不再给候选
+- [x] v3.8.0：算力和传感器一起按预算调度：每轮估“加密 LF”和“补一个传感器”的收益和花费，挑每份预算收益最大的；`eval --da --schedule`
 
 #### 正向求解、验证与自学进化（v0.10.0 – v2.5.0）
 

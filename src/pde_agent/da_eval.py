@@ -25,6 +25,7 @@ from .assimilate import assimilate
 from .da_exam import heat_case
 from .identifiability import TOL, UNVERIFIED, VERIFIED, assess, posterior
 from .observation import ObservationSet, sample
+from .verdict_calibration import verdict_window
 
 SUFFICIENT = (("uniform", 6), ("random", 8), ("occluded", 6))
 UNDER = (("eccentric", 6), ("eccentric", 4), ("uniform", 2))
@@ -101,7 +102,9 @@ def run_da_eval(tol: float = TOL, seeds=SEEDS, progress=None) -> dict:
                 rows.append(row)
                 if progress:
                     progress(row)
-    return {"tol": tol, "cases": [asdict(r) for r in rows], "summary": summarize(rows, tol)}
+    cases = [asdict(r) for r in rows]
+    return {"tol": tol, "cases": cases, "summary": summarize(rows, tol),
+            "calibration": regression_calibration(cases, "error", tol)}
 
 
 def summarize(rows: list[DACaseResult], tol: float = TOL) -> dict:
@@ -399,7 +402,8 @@ def run_kolmogorov_eval(tol: float | None = None, cases=KOLMOGOROV_CASES, worker
                                                       ("interp", "interp_velocity"), ("gappy_pod", "gappy_pod_velocity"))},
         "max_seconds_per_frame": max(r["seconds_per_frame"] for r in rows),
     }
-    return {"tol": tol, "cases": rows, "summary": summary}
+    return {"tol": tol, "cases": rows, "summary": summary,
+            "calibration": regression_calibration(rows, "last_window", tol)}
 
 
 # --- v3.2.0: Rayleigh-Benard convection, buoyancy readings only ---------------------------------------------
@@ -601,7 +605,10 @@ def run_convection_eval(folder: str | None = None, tol: float | None = None, wor
                "closure": closure or "cap",
                "max_seconds_per_frame": max((r["seconds_per_frame"] for r in rows if r["seconds_per_frame"] is not None),
                                             default=None), "curve": curve}
-    return {"tol": tol, "cases": rows, "summary": summary}
+    # v3.7.0: The Well's 24 cases (and the synthetic exam) are a regression set: these numbers check that the
+    # verdict did not break, the rates themselves come from ``run_calibration``
+    return {"tol": tol, "cases": rows, "summary": summary,
+            "calibration": regression_calibration(rows, "velocity_judged", tol)}
 
 
 # --- v3.5.0: convection active sensing, closed loop ----------------------------------------------------
@@ -730,3 +737,270 @@ def run_convection_sensing_eval(cases=SENSING_CASES, add: int = SENSING_ADD, wor
                "false_verified_after": sum(bool(r.get("false_verified_after")) for r in rows),
                "wall_seconds": time.perf_counter() - start}
     return {"cases": rows, "summary": summary}
+
+
+# --- v3.7.0: calibration of the three-state verdict ------------------------------------------------------
+#
+# The exams above are regression sets: a few fixed cases, chosen by hand. Calibration needs many cases drawn
+# apart from them (other seeds, layouts, sensor counts, noise levels, reading counts), each scored against its
+# hidden truth only after the verdict is fixed. ``verdict_calibration.calibrate`` turns the rows into the
+# false-verified rate (with its upper bound), verified recall, estimate coverage, reliability and the
+# risk-coverage curve. Every set is split in halves (tune / test) by the case index, so a margin read off one
+# half can be checked on the other.
+
+CALIBRATION_SEED = 20_261_219  # draws the calibration cases (apart from every exam's seeds)
+HEAT_CALIBRATION_CASES = 400
+KOLMOGOROV_CALIBRATION_CASES = 24
+CONVECTION_CALIBRATION_CASES = 32
+CONVECTION_WINDOWS = ((10.0, 20.0), (20.0, 30.0), (30.0, 40.0))  # time windows of the synthetic file
+JUDGE_SHARES = (0.25, 0.5, 1.0)  # convection: the verdict's time window, as a share of the last frames
+
+
+def _split_of(index: int) -> str:
+    return "tune" if index % 2 == 0 else "test"
+
+
+def heat_calibration_specs(count: int = HEAT_CALIBRATION_CASES, seed: int = CALIBRATION_SEED) -> list[dict]:
+    """``count`` 1-D heat cases at random: layout, 2-10 sensors, noise 0.5-5% of the scale, 10-40 readings per
+    sensor, background error 0.15-0.5, LF coefficient bias 20-100%, 4-8 initial modes. Case seeds from 1000 on
+    (the exams use 0-3)."""
+    from .observation import LAYOUTS
+
+    rng = np.random.default_rng(seed)
+    specs = []
+    for k in range(int(count)):
+        specs.append({"index": k, "split": _split_of(k), "seed": 1000 + k,
+                      "kind": str(rng.choice(LAYOUTS)), "sensors": int(rng.integers(2, 11)),
+                      "noise": float(rng.choice([0.005, 0.01, 0.02, 0.05])),
+                      "readings": int(rng.choice([10, 20, 40])),
+                      "background_error": float(np.round(rng.uniform(0.15, 0.5), 3)),
+                      "bias": float(np.round(rng.uniform(0.2, 1.0), 3)), "modes": int(rng.integers(4, 9))})
+    return specs
+
+
+def heat_calibration_row(spec: dict, tol: float = TOL) -> dict:
+    """One 1-D heat calibration case: the verdict first, then (only then) the hidden error."""
+    start = time.perf_counter()
+    case = heat_case(seed=spec["seed"], sensors=spec["sensors"], kind=spec["kind"], noise=spec["noise"],
+                     readings=spec["readings"], background_error=spec["background_error"], bias=spec["bias"],
+                     modes=spec["modes"])
+    result, verdict, _ = assess(case.problem, case.obs, tol, case.lf_coefficients)
+    error = case.score(result)["space_time"]
+    return {**spec, "family": "heat", "name": case.name, "state": verdict.state, "tol": tol, "error": error,
+            "predicted": verdict.evidence.predicted, "loso": verdict.evidence.loso, "misfit": verdict.evidence.misfit,
+            "window": verdict_window("heat", t_final=case.problem.t_final),
+            "runtime": time.perf_counter() - start}
+
+
+def kolmogorov_calibration_specs(count: int = KOLMOGOROV_CALIBRATION_CASES, seed: int = CALIBRATION_SEED) -> list[dict]:
+    """``count`` 2-D Kolmogorov cases at random: layout, 36-256 sensors, noise 0.5-2%, background error
+    0.2-0.4. Flow seeds from 100 on (the exam uses 0-1)."""
+    from .observation import LAYOUTS
+
+    rng = np.random.default_rng(seed + 1)
+    return [{"index": k, "split": _split_of(k), "seed": 100 + k, "kind": str(rng.choice(LAYOUTS)),
+             "sensors": int(rng.choice([36, 64, 100, 144, 196, 256])),
+             "noise": float(rng.choice([0.005, 0.01, 0.02])),
+             "background_error": float(np.round(rng.uniform(0.2, 0.4), 3))} for k in range(int(count))]
+
+
+def kolmogorov_calibration_row(spec: dict, tol: float | None = None) -> dict:
+    """One 2-D calibration case: 4D-Var with its verdict on the last window, then the hidden error there."""
+    from .da_exam import kolmogorov_case
+    from .kolmogorov_da import TOL as KTOL
+    from .kolmogorov_da import assimilate_kolmogorov
+
+    tol = KTOL if tol is None else float(tol)
+    start = time.perf_counter()
+    case = kolmogorov_case(seed=spec["seed"], sensors=spec["sensors"], kind=spec["kind"], noise=spec["noise"],
+                           background_error=spec["background_error"], t_final=KOLMOGOROV_T)
+    result = assimilate_kolmogorov(case.problem, case.obs, "mfvar", case.lf_coefficients, verify=True, tol=tol)
+    v = result.info["verdict"]
+    error = case.score(result)["last_window"]  # the truth, only now
+    return {**spec, "family": "kolmogorov", "name": case.name, "state": v["state"], "tol": tol, "error": error,
+            "predicted": v["predicted"], "misfit": v["misfit"], "coverage": v["coverage"], "window": v["window"],
+            "runtime": time.perf_counter() - start}
+
+
+def convection_calibration_specs(count: int = CONVECTION_CALIBRATION_CASES, seed: int = CALIBRATION_SEED) -> list[dict]:
+    """``count`` convection cases at random on the synthetic files: two in three at Ra 1e6, the rest at Ra 1e7
+    (where the 64 x 33 LF runs at a capped Ra), a 10-unit window of the 40, 32-192 buoyancy sensors, noise
+    0.5-2% of the plate difference. The layouts lean to uniform and random (70%): a draw of 16-128 sensors in any
+    layout put 20 of 24 cases far past the tolerance, where every verdict is an easy refusal; calibration needs
+    cases near the decision. Layout seeds from 100 on (the exams use 0-2)."""
+    rng = np.random.default_rng(seed + 2)
+    specs = []
+    for k in range(int(count)):
+        window = CONVECTION_WINDOWS[int(rng.integers(len(CONVECTION_WINDOWS)))]
+        specs.append({"index": k, "split": _split_of(k), "seed": 100 + k, "Ra": 1e6 if k % 3 != 2 else 1e7,
+                      "start": window[0], "end": window[1],
+                      "kind": str(rng.choice(["uniform", "random", "eccentric", "occluded"], p=[0.35, 0.35, 0.15, 0.15])),
+                      "sensors": int(rng.choice([32, 64, 96, 128, 160, 192])),
+                      "noise": float(rng.choice([0.005, 0.01, 0.02]))})
+    return specs
+
+
+def convection_calibration_row(spec: dict, tol: float | None = None, path: str | None = None,
+                               shares=JUDGE_SHARES, budget: float | None = CONVECTION_BUDGET) -> dict:
+    """One convection calibration case: the filter with its verdict on every window in ``shares`` (same refits),
+    then the hidden velocity error over each window. The row's own state is the default window's (25%)."""
+    from .convection_da import DEFAULTS as CDEF
+    from .convection_da import TOL as CTOL
+    from .convection_da import AssimilationFailed, assimilate_convection, verdicts_by_window
+    from .convection_da import score as cscore
+    from .da_exam import convection_case, synthetic_convection_file
+
+    tol = CTOL if tol is None else float(tol)
+    start = time.perf_counter()
+    path = path or synthetic_convection_file(float(spec["Ra"]), fine=True)
+    case = convection_case(path, int(spec.get("trajectory", 0)), spec["start"], spec["end"], spec["sensors"],
+                           spec["kind"], noise=spec["noise"], seed=spec["seed"])
+    row = {**spec, "family": "convection", "name": case.name, "tol": tol, "failed": None}
+    try:
+        result = assimilate_convection(case.problem, case.obs, "mf_enkf",
+                                       {"time_budget": budget, "judge_shares": tuple(shares)}, verify=True, tol=tol)
+    except AssimilationFailed as exc:
+        windows = {f"{float(s):g}": {"state": UNVERIFIED, "predicted": None, "error": None} for s in shares}
+        row.update(state=UNVERIFIED, predicted=None, error=None, failed=str(exc), by_window=windows,
+                   window=None, runtime=time.perf_counter() - start)
+        return row
+    verdicts = verdicts_by_window(result, tol)
+    truth = case.truth_on(result)
+    windows = {}
+    for key, v in verdicts.items():  # the truth, only now
+        s = cscore(result, truth, judged_share=float(key))
+        windows[key] = {"state": v["state"], "predicted": v["predicted"], "error": s["velocity_judged"],
+                        "held_out_b": v["held_out_b"], "window": v["window"]}
+    main = windows[f"{float(CDEF['judge_share']):g}"]
+    row.update(state=main["state"], predicted=main["predicted"], error=main["error"], window=main["window"],
+               consistency=result.info["verdict"]["consistency"], coverage=result.info["verdict"]["coverage"],
+               by_window=windows, runtime=time.perf_counter() - start)
+    return row
+
+
+def well_calibration_specs(folder: str, count: int = CONVECTION_CALIBRATION_CASES,
+                           seed: int = CALIBRATION_SEED) -> list[dict]:
+    """Calibration cases on The Well's files under ``folder`` (test split preferred), drawn at random: file,
+    trajectory, a 10-unit window after the first 10 units, layout, sensors, noise; layout seeds from 100 on, so
+    none repeats a regression case (``well_specs``)."""
+    from pathlib import Path
+
+    from .observation import LAYOUTS
+    from .the_well import open_file
+
+    root = Path(folder).expanduser()
+    files = sorted(root.rglob("rayleigh_benard_*.hdf5"))
+    files = [f for f in files if "test" in f.relative_to(root).parts] or files
+    if not files:
+        raise ValueError(f"no rayleigh_benard_*.hdf5 under {folder}")
+    rng = np.random.default_rng(seed + 3)
+    specs = []
+    for k in range(int(count)):
+        f = files[k % len(files)]
+        info = open_file(f)
+        t_lo, t_hi = float(info.times[0]) + 10.0, float(info.times[-1]) - 10.0
+        start = float(np.round(rng.uniform(t_lo, max(t_lo, t_hi)) * 4) / 4)
+        specs.append({"index": k, "split": _split_of(k), "seed": 100 + k, "path": str(f), "Ra": None,
+                      "trajectory": int(rng.integers(info.trajectories)), "start": start, "end": start + 10.0,
+                      "kind": str(rng.choice(LAYOUTS)), "sensors": int(rng.choice([16, 24, 32, 48, 64, 96, 128])),
+                      "noise": float(rng.choice([0.005, 0.01, 0.02]))})
+    return specs
+
+
+CALIBRATION_FAMILIES = ("heat", "kolmogorov", "convection")
+
+
+def _calibration_job(args):
+    family, spec, path = args
+    if family == "heat":
+        return heat_calibration_row(spec)
+    if family == "kolmogorov":
+        return kolmogorov_calibration_row(spec)
+    return convection_calibration_row(spec, path=spec.get("path") or path)
+
+
+def calibration_summary(rows: list[dict]) -> dict:
+    """``verdict_calibration.calibrate`` on all rows and on each split; for convection also on every window."""
+    from .verdict_calibration import calibrate, split
+
+    out = {"all": calibrate(rows), "splits": {k: calibrate(v) for k, v in sorted(split(rows).items())}}
+    if rows and "by_window" in rows[0]:
+        keys = list(rows[0]["by_window"])
+        out["windows"] = {k: calibrate([{**w["by_window"][k], "tol": w["tol"]} for w in rows]) for k in keys}
+    return out
+
+
+def run_calibration(families=CALIBRATION_FAMILIES, counts: dict | None = None, workers: int | None = None,
+                    progress=None, folder: str | None = None) -> dict:
+    """The calibration sets of ``families`` (heat, kolmogorov, convection), run in parallel processes (each one
+    single-threaded BLAS), and their calibration. ``counts`` overrides the number of cases per family;
+    ``folder``: convection cases drawn on The Well's files there (``well_calibration_specs``) instead of the
+    synthetic files."""
+    path = None
+    import os
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    makers = {"heat": heat_calibration_specs, "kolmogorov": kolmogorov_calibration_specs,
+              "convection": convection_calibration_specs}
+    counts = counts or {}
+    jobs = []
+    for family in families:
+        if family not in makers:
+            raise ValueError(f"family must be one of {CALIBRATION_FAMILIES}")
+        if family == "convection" and folder:
+            specs = well_calibration_specs(folder, counts.get(family, CONVECTION_CALIBRATION_CASES))
+        else:
+            specs = makers[family](counts[family]) if family in counts else makers[family]()
+        if family == "convection" and not folder:
+            from .da_exam import synthetic_convection_file
+
+            for Ra in sorted({s["Ra"] for s in specs}):  # make the files once, before the workers start
+                synthetic_convection_file(float(Ra), fine=True)
+        jobs += [(family, spec, path) for spec in specs]
+    workers = max(1, workers or min(len(jobs), os.cpu_count() or 1))
+    start = time.perf_counter()
+    done: dict[int, dict] = {}
+    if workers <= 1:
+        for k, job in enumerate(jobs):
+            done[k] = _calibration_job(job)
+            if progress:
+                progress(done[k])
+    else:
+        import multiprocessing as mp
+
+        from .sandbox import ONE_THREAD
+
+        saved = {k: os.environ.get(k) for k in ONE_THREAD}
+        os.environ.update({k: "1" for k in ONE_THREAD})
+        try:
+            with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as pool:
+                # the slow families first, so the cheap heat cases fill the gaps at the end
+                order = sorted(range(len(jobs)), key=lambda k: jobs[k][0] == "heat")
+                futures = {pool.submit(_calibration_job, jobs[k]): k for k in order}
+                for fut in as_completed(futures):
+                    done[futures[fut]] = fut.result()
+                    if progress:
+                        progress(done[futures[fut]])
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    rows = [done[k] for k in range(len(jobs))]
+    report = {"families": {}, "wall_seconds": time.perf_counter() - start, "seed": CALIBRATION_SEED,
+              "real_data": bool(folder)}
+    for family in families:
+        part = [r for r in rows if r["family"] == family]
+        report["families"][family] = {"cases": part, "summary": calibration_summary(part)}
+    return report
+
+
+def regression_calibration(rows: list[dict], error_key: str, tol: float) -> dict:
+    """The calibration numbers of a fixed exam (a regression set: a few hand-picked cases, so the numbers check
+    that nothing broke, they do not estimate the rates). Rows without an answer count as missed."""
+    from .verdict_calibration import calibrate
+
+    mapped = [{"state": r["state"], "error": r.get(error_key), "predicted": r.get("predicted"), "tol": tol}
+              for r in rows]
+    return {"set": "regression", **calibrate(mapped)}

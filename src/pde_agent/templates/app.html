@@ -2335,7 +2335,11 @@ function renderRounds(r) {
 
 function renderDiag(r) {
   renderRounds(r);
-  const rows = daChecks(r).map((c) => {
+  const win = (r.report && r.report.window) || (r.verdict && r.verdict.window);
+  const checks = daChecks(r);
+  if (win && win.text) checks.unshift({ name: "判定时间窗", value: win.text, need: "–", pass: null,
+    why: "可信 / 候选 / 拒答只针对这一段时间，不是整段运行。对流默认只看最后 25% 的帧（更早的帧滤波还在收敛），Kolmogorov 只看最后一个 4D-Var 窗口，一维热方程看整个时空场" });
+  const rows = checks.map((c) => {
     const mark = c.pass === null ? ["–", ""] : c.pass ? ["✓ 通过", "ok"] : c.warn ? ["◐ 只够候选", "warn"] : ["✗ 没过", "bad"];
     return el("tr", {}, el("td", {}, el("details", {}, el("summary", {}, c.name), el("p", { class: "hint" }, c.why))),
       el("td", { class: "da-num" }, c.value), el("td", { class: "da-num" }, c.need), el("td", {}, el("span", { class: "da-chip " + mark[1] }, mark[0])));
@@ -2582,7 +2586,7 @@ function renderCurves(r) {
     charts.push(daChart({ title: r.kind === "rayleigh_benard" ? "A · 速度相对误差（揭晓真值后才能算）" : r.dim === 2 ? "A · 涡量相对误差（揭晓后）" : "A · 相对误差（揭晓后）",
       x: c.t, series, lo: 0, hlines: tol ? [{ y: tol, colour: "var(--ok)", label: `容差 ${fmt(tol)}` }] : [],
       band, cursor: frameT, onPick: pick, xlabel: "t",
-      note: band ? "浅绿色背景：正式判定只看这一段（最后 25% 的帧）" : "" }));
+      note: band ? `浅绿色背景：正式判定只看这一段（${(r.verdict && r.verdict.window && r.verdict.window.text) || "最后 25% 的帧"}）` : "" }));
   } else if (r.demo) charts.push(el("p", { class: "hint da-locked" }, "误差曲线要用隐藏真值来算：揭晓真值后显示。"));
   if (c.consistency && c.consistency.length) charts.push(daChart({ title: "B · 新息一致性（读数与预报之差 ÷ 预报离散度）", x: c.t,
     series: [{ name: "每帧", y: c.consistency, colour: "var(--s2)" }], lo: 0, hlines: [{ y: 3, colour: "var(--bad)", label: "> 3：模型跟不上" }],

@@ -47,7 +47,7 @@
 
 这一方向直接复用了 `pde-agent` 的三项既有底座：**本地确定性求解器集群**提供真实 LF 先验、**无真值三态契约与交叉验证**升级为逆问题可辨识性裁判、**自主小实验策略**延伸为“加密 LF 还是请求补测”的预算调度。
 
-### 当前已落地的同化能力（截至 v3.6.1，全部纯 numpy / scipy，CPU 可跑）
+### 当前已落地的同化能力（截至 v3.7.0，全部纯 numpy / scipy，CPU 可跑）
 
 | 场景 | 版本 | 方法与机制 | 关键验收结果 |
 | --- | --- | --- | --- |
@@ -212,6 +212,7 @@ pde-agent assimilate --demo rb --equation rayleigh_benard --compare           # 
 pde-agent eval --da --convection --gate                                     # 对流门禁：Ra 1e6 / 1e7 合成数据，0 假可信
 pde-agent eval --da --convection --agent                                    # 对流 agent（v3.3.0）：需要时把 LF 加密到 128×65
 pde-agent eval --da --convection --sensing                                  # 对流主动补测闭环（v3.5.0）：五种策略对照
+pde-agent eval --da --calibration                                          # 可信判定校准（v3.7.0）：假可信率上界、可信召回率、风险–覆盖曲线
 
 # 下面这些需要大模型（见“接入大模型”）
 pde-agent ask "在 [0,1] 上解 u_t = 0.01 u_xx，初值 sin(pi x)，两端为 0，算到 t = 1"
@@ -323,7 +324,7 @@ v2.3.0 的结果（激波题改用积分形式残差和熵条件验证后）：
 
 **中文自然语言解析**：`src/pde_agent/parse_fixtures.py` 里有 21 句中文题目描述和它们的正确理解（Poisson、热、对流、波动，二维，非零边界，给出精确解，Burgers 和反应扩散两个新方程，5 句 ODE）。评分看的是意思不是写法：方程类型、区域、终止时间、边界类型、系数要对，源项、初值、初速度、精确解在区域内取点比较，Dirichlet 边界值只比边界上的值；新方程要起新的类型名，并且算子和源项一起在测试函数上比较（改错反应项、丢掉非线性项都查得出来）；ODE 比较右端项、初值、终止时间和精确解，未知量可以换顺序。评分器自己也有测试：把正确答案的每个数学字段逐个改错（114 处），必须全部判错。云端没有 API key，这部分的测试用的是模拟大模型；用你自己的 key 跑 `pde-agent eval --parse` 就是真实成绩。
 
-### 稀疏同化与参数反演评测门禁（v2.8.0 – v3.6.0）
+### 稀疏同化与参数反演评测门禁（v2.8.0 – v3.7.0）
 
 v2.8.0 起新增了一套带隐藏真值的同化评测集（运行期同化入口严禁访问真值），CI 与发布流程全部纳入门禁：
 
@@ -338,9 +339,10 @@ pde-agent eval --da --convection --data ~/pde_data/the_well/rayleigh_benard/data
 pde-agent eval --da --convection --agent [--data …]   # v3.3.0：agent 需要时把 LF 加密到 128×65（慢，不进 CI）；--lf-n 128 固定网格
 pde-agent eval --da --convection --closure smagorinsky --ra 1e8   # v3.4.0：高 Ra 时按真实 Ra 跑并加涡粘（默认 cap = 降 Ra）
 pde-agent eval --da --convection --sensing                       # v3.5.0：补测闭环，五种补测策略对照（约 20 分钟）
+pde-agent eval --da --calibration [--family heat kolmogorov convection]   # v3.7.0：随机校准集上的判定校准（heat 进 CI，全量约 17 分钟）
 ```
 
-全量门禁实测结果（截至 v3.6.0）：
+全量门禁实测结果（截至 v3.7.0）：
 
 | 门禁命令 | 最新实测结果 |
 | --- | --- |
@@ -353,6 +355,7 @@ pde-agent eval --da --convection --sensing                       # v3.5.0：补�
 | `pde-agent eval --da --convection --gate`（v3.2.0，合成数据，加 `--ra 1e6 1e7 1e8`） | 速度误差 **10/10** 赢纯 LF，假可信 **0/1**，欠观测拦下 **3/3**；中位速度误差 Ra 1e6 **0.44**（LF 1.56）、1e7 0.76（LF 1.04）、1e8 0.78（LF 1.37）；高 Ra 拒答 **100%**；最慢 1.93 秒/帧 |
 | `pde-agent eval --da --convection --agent`（v3.3.0，合成 Ra 1e6，256×129 真值，不进 CI） | 均匀 126 传感器：64×33 误差 0.282（候选）→ 加密到 128×65 后 **0.058（可信）**；均匀 64 传感器：0.469（拒答）→ **0.230（候选）**；4 道有空洞或欠观测的题不加密、直接请求补测；**6/6** 全赢三个基线，假可信 **0/1**；云端 4 核总耗时 971 秒，最慢 15.8 秒/帧 |
 | `pde-agent eval --da --convection --sensing`（v3.5.0，合成 Ra 1e6，12 布局 × 补 4 点，不进 CI） | 五种策略对照：几何空洞最优（平均误差 0.561 → **0.459**，中位 **0.408**，7/12 最佳），速度方差次之（0.470），随机基本无效（0.552）；补测后 **0 假可信** |
+| `pde-agent eval --da --calibration`（v3.7.0，随机校准集，和评测题不重复；heat 部分进 CI） | 1D 热方程 400 题：假可信 **0/133**（95% 上界 **2.2%**），可信召回 40%，99.2% 的题真值 ≤ 2 × 估计；2D Kolmogorov 24 题：0 可信，修掉“有空洞也给候选”后候选 **6/6** 合格；对流 32 题：可信 2（0 假，题太少定不了比例）、候选 4/4 合格，误差估计偏保守（真值最多超估计 3%）。判定时间窗：1D 整个时空场、Kolmogorov 最后一个 4D-Var 窗口、对流最后 25% 的帧，现在每个判定都写明 |
 
 **The Well 真数据（v3.2.1，在 Mac 上用原生 arm64 Python 跑，总耗时 180 秒）**：`pde-agent eval --da --convection --data ~/pde_data/the_well/rayleigh_benard/data`。用的是 test 目录下的文件，每个 Ra 取 5 条轨迹，各放 128 和 64 个均匀传感器，另加 2 道欠观测题，共 12 道。
 

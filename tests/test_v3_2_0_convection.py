@@ -194,7 +194,8 @@ def test_verdict_states():
     assert convection_verdict(_fake({**base, "predicted": 0.4}), 0.5)["state"] == CANDIDATE
     assert convection_verdict(_fake({**base, "predicted": 0.7}), 0.5)["state"] == UNVERIFIED
     holes = convection_verdict(_fake({**base, "coverage": 0.8, "predicted": 0.2}), 0.5)
-    assert holes["state"] == CANDIDATE and holes["reasons"]
+    # v3.7.0: a box with a hole is not even CANDIDATE: the held-out check only sees where the sensors are
+    assert holes["state"] == UNVERIFIED and holes["action"] == "request_sensor" and holes["reasons"]
     mismatch = convection_verdict(_fake({**base, "consistency_judged": 5.0, "predicted": 0.1}), 0.5)
     assert mismatch["state"] == UNVERIFIED and mismatch["action"] == "model_mismatch"
     few = convection_verdict(_fake({**base, "predicted": None, "held_out_b": None}), 0.5)

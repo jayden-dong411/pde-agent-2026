@@ -464,7 +464,8 @@ def _mfvar(g: Grid, view, obs, spans, w_b, amp0, opts, verify):
             background_w = fields[-1]  # same form: its large scales known to a share, a tail above
             amp = prior_amplitude(g, background_w, opts)
     win, fields, wobs = last
-    info = {"per_window": per_window, "last_window": {"t0": float(win.times[0]), "t1": float(win.times[-1])}}
+    info = {"per_window": per_window, "last_window": {"t0": float(win.times[0]), "t1": float(win.times[-1]),
+                                                      "frames": int(win.times.size)}}
     # the verdict speaks about the last window: coverage by the sensors that read in it, not by every sensor
     # that ever read (one that went quiet before the last window checks nothing there; v3.1.1)
     current = wobs.sensors() if wobs is not None else np.zeros((0, 2))
@@ -549,8 +550,9 @@ TOL = 0.5  # 2-D default: relative L2 of the resolved-band vorticity over the la
 def kolmogorov_verdict(result: Assimilation2D, tol: float | None = None) -> dict:
     """Three states, as in 1-D. VERIFIED: the last window's readings fitted (misfit <= 2), the sensors cover the
     square, and the held-out estimate of the last window's error <= tol / 2 (the estimate came out between 0.7
-    and 1.4 times the true error in the measurements, hence the margin). CANDIDATE: fitted and the estimate
-    <= tol. UNVERIFIED otherwise. Actions: model_mismatch (misfit), request_sensor (with a
+    and 1.4 times the true error in the measurements, hence the margin). CANDIDATE: fitted, the sensors cover the
+    square (v3.7.0: the held-out estimate only sees where the sensors are; uncovered, it came out 1.7-3.6 times
+    too low on the calibration set) and the estimate <= tol. UNVERIFIED otherwise. Actions: model_mismatch (misfit), request_sensor (with a
     place: the largest gap, or where the held-out refits disagree most)."""
     tol = TOL if tol is None else float(tol)
     info = result.info
@@ -577,16 +579,23 @@ def kolmogorov_verdict(result: Assimilation2D, tol: float | None = None) -> dict
     elif predicted > tol / 2:
         reasons.append(f"留出传感器估计的误差 {predicted:.3f} > tol/2 = {tol / 2:.3f}")
     ok = predicted is not None and predicted <= tol / 2
+    if fits and not covered and predicted is not None and predicted <= tol:
+        reasons.append("没覆盖全域时不给候选：留出估计只看得到有传感器的地方（v3.7.0 校准：没覆盖的候选 9 道里 7 道真值超容差，"
+                       "估计偏低 1.7–3.6 倍）")
     if fits and covered and ok:
         state, action = VERIFIED, "done"
-    elif fits and predicted is not None and predicted <= tol:
+    elif fits and covered and predicted is not None and predicted <= tol:
         state, action = CANDIDATE, "request_sensor"
     else:
         # a silent last window needs readings, not another model: ask for sensors (v3.1.1)
         state, action = UNVERIFIED, "request_sensor" if fits or silent else "model_mismatch"
+    last = info.get("last_window") or {}
+    from .verdict_calibration import verdict_window
+
+    window = verdict_window("kolmogorov", t0=last.get("t0"), t1=last.get("t1"), frames=last.get("frames"))
     return {"state": state, "action": action, "tol": tol, "predicted": predicted, "misfit": misfit,
             "coverage": gap, "coverage_needed": needed, "reasons": reasons, "recommend": info.get("recommend"),
-            "recommend_why": info.get("recommend_why")}
+            "recommend_why": info.get("recommend_why"), "window": window}
 
 
 def velocity_score(truth: np.ndarray, w: np.ndarray, n: int) -> float:

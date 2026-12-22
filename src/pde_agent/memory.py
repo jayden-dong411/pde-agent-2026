@@ -85,6 +85,9 @@ CALIB_K = 5
 CALIB_RADIUS = 6.0
 CALIB_PRIOR = 0.3
 CALIB_OTHER_CLASS = 2.0  # extra distance of a problem from another class of the same kind and dimension
+# raised when a cost model changes so much that measured / predicted ratios of older runs mean something else.
+# 2 (v3.10.0): long advection counts the phase error; before, its work was predicted up to ~100x too low
+COST_MODEL = 2
 _LOG_FEATURES = ("stiffness", "travel", "scale", "rate")
 
 
@@ -189,6 +192,8 @@ def clean_episode(episode) -> dict:
             "work": _number(trial.get("work"), 0.0),
             "predicted": _number(trial.get("predicted"), 0.0),
         })
+        if trial.get("cost_model") is not None:
+            clean_trials[-1]["cost_model"] = _count(trial["cost_model"], 1000)
         if trial["outcome"] == "success" and clean_trials[-1]["n"] is None:
             raise ValueError("a success needs its grid size")
     problem = episode.get("problem")
@@ -351,7 +356,10 @@ class ExperienceStore:
                 continue
             if d > CALIB_RADIUS:
                 continue
+            remodelled = str(ep.get("signature", "")).startswith("advection/") and "long" in (ep.get("tags") or [])
             for trial in ep.get("methods", []):
+                if remodelled and (trial.get("cost_model") or 1) < COST_MODEL:
+                    continue  # its ratio corrects the old model's error, which the new one no longer makes
                 predicted, work = trial.get("predicted"), trial.get("work")
                 if trial.get("outcome") != "success" or not predicted or not work:
                     continue

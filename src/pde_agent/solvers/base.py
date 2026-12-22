@@ -71,7 +71,11 @@ class SolverSpec:
     method can take (Verlet only takes separable systems). ``runner``, when
     set, does the run instead of ``solve``: a learned skill runs in its own
     limited process (``sandbox.run_skill``), which gets the whole problem and
-    hands the skill ``for_solver()`` there.
+    hands the skill ``for_solver()`` there. ``batch_runner`` runs many initial
+    states of one problem in a single such process (``trajectories.py``).
+    ``dispersion`` is the constant C of a transport scheme's phase error,
+    ``C (k h)^order`` per radian a wave of wavenumber k travels: on long runs
+    that error, not the local one, sets the grid (``features.predict``).
     """
 
     name: str
@@ -88,6 +92,8 @@ class SolverSpec:
     stability: float | None = None
     accepts: Callable[[PDEProblem], bool] | None = None
     runner: Callable[[PDEProblem, int, dict], SolveResult] | None = None
+    batch_runner: Callable | None = None  # (problem, initials, n, times, options, time_order) -> list of fields
+    dispersion: float | None = None
 
     def supports(self, problem: PDEProblem) -> bool:
         return (

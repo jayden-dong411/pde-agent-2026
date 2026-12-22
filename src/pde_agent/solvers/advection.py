@@ -138,6 +138,7 @@ SOLVERS = (
         order=2.0,
         solve=solve_lax_wendroff,
         cost=cost,
+        dispersion=(1 - 0.8**2) / 6,  # modified wavenumber at cfl 0.8
         description="Second-order Lax-Wendroff",
     ),
     SolverSpec(
@@ -148,6 +149,7 @@ SOLVERS = (
         order=4.0,
         solve=solve_rk4_central4,
         cost=cost_rk4,
+        dispersion=1 / 30 + RK4_CFL**4 / 120,  # the stencil's lag plus RK4's
         description="Method of lines: fourth-order central differences + RK4; pays off for tight tolerances and long times",
     ),
 )

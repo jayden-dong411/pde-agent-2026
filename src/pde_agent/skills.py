@@ -84,6 +84,7 @@ EXAM_VERSION = 3
 SKILL_TRAITS = {"adaptive", "dissipative", "nonoscillatory", "neural"}
 COST_STEPS = {"none", "fixed", "h", "h2"}  # time steps ~ t / (cfl * h**p), or n steps (ODE), or none (steady)
 MAX_FINAL_ERROR = 5e-2
+BATCH_TIMEOUTS = 5  # a batch of solves in one process may take this many times one solve's limit
 _SOLVER_NAME = re.compile(r"[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*")
 
 
@@ -461,16 +462,23 @@ def spec_from_meta(meta: dict, path: Path | None = None, examined: tuple[int, st
         dim, boundary = examined
         if dim in dims and boundary in boundaries:
             dims, boundaries = (dim,), (boundary,)
-    runner = None
+    runner = batch_runner = None
     if path is not None:
         path = Path(path)
 
         def runner(problem, n, options, path=path):
             return sandbox.run_skill(path, problem, n, options, timeout, sandbox.Limits(cpu_seconds=timeout))
+
+        def batch_runner(problem, initials, n, times, options, time_order, path=path):
+            # ``timeout`` is one solve's limit; a batch of short solves gets a few of them, not one each
+            limit = timeout * min(BATCH_TIMEOUTS, max(1, len(initials)))
+            return sandbox.run_skill_batch(path, problem, initials, n, times, options, time_order, limit,
+                                           sandbox.Limits(cpu_seconds=limit))
     return SolverSpec(
         name=meta["name"], kind=meta["kind"], dims=dims, boundaries=boundaries, order=meta["order"],
         solve=_not_here, description=meta["description"], origin="learned", cost=_cost_model(meta),
         traits=tuple(meta["traits"]), stability=meta["stability"], accepts=_accepts(meta), runner=runner,
+        batch_runner=batch_runner,
     )
 
 
@@ -765,6 +773,29 @@ def _run_main() -> None:
         data = {"ok": True, "result": sandbox.result_to_json(result)}
     except SolverDiverged as exc:
         data = {"ok": False, "error": "SolverDiverged", "message": str(exc)[:600]}
+    except BaseException as exc:
+        data = {"ok": False, "error": type(exc).__name__, "message": str(exc)[:600]}
+    sandbox.write_answer(answer, payload, data)
+
+
+def _batch_main() -> None:
+    """Many solves of a learned skill from different initial states, in one limited child process (v3.10.0)."""
+    from .trajectories import TrajectoryRunner, run_all
+
+    payload, answer = sandbox.read_request()
+    try:
+        module = load_module(Path(payload["path"]))
+        solve = getattr(module, "solve")
+        problem = PDEProblem.from_dict(payload["problem"]).for_solver()
+        n, times = int(payload["n"]), payload["times"]
+        initials = sandbox.decode_array(payload["initials"])
+        runner = TrajectoryRunner(solve, problem, n, times, dict(payload.get("options") or {}),
+                                  int(payload.get("time_order", 1)))
+        runs = run_all(runner, initials)
+        failed = {str(k): f"{type(r).__name__}: {r}"[:300] for k, r in enumerate(runs) if isinstance(r, Exception)}
+        fields = [r for r in runs if not isinstance(r, Exception)]
+        data = {"ok": True, "u": sandbox.encode_array(np.stack(fields)) if fields else None, "failed": failed,
+                "work": float(runner.work) if math.isfinite(runner.work) else 0.0}
     except BaseException as exc:
         data = {"ok": False, "error": type(exc).__name__, "message": str(exc)[:600]}
     sandbox.write_answer(answer, payload, data)

@@ -79,6 +79,63 @@ def heat_case(seed: int = 0, sensors: int = 6, kind: str = "uniform", alpha: flo
     return case
 
 
+# --- advection: an exact truth for an equation without an assimilation method of its own -------------------
+
+
+@dataclass
+class AdvectionCase:
+    """``u_t + c u_x = 0``, periodic on [0, 1] (v3.10.0). The truth is the initial Fourier series carried along."""
+
+    name: str
+    problem: PDEProblem  # what the assimilator sees: no exact solution, a background initial guess
+    obs: ObservationSet
+    lf_coefficients: dict
+    sines: np.ndarray = field(repr=False)  # hidden: the truth's initial amplitudes
+    cosines: np.ndarray = field(repr=False)
+    c: float = 1.0
+    layout: str = "uniform"
+
+    def truth(self, x, t) -> np.ndarray:
+        """The hidden reference field at points (x, t) (scoring only)."""
+        x, t = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(t, dtype=float))
+        out = np.zeros(x.shape)
+        for k, (a, b) in enumerate(zip(self.sines, self.cosines), start=1):
+            angle = 2 * math.pi * k * (x - self.c * t)
+            out = out + a * np.sin(angle) + b * np.cos(angle)
+        return out
+
+    def truth_on(self, x: np.ndarray, times: np.ndarray) -> np.ndarray:
+        tt, xx = np.meshgrid(times, x, indexing="ij")
+        return self.truth(xx, tt)
+
+    def score(self, result) -> dict:
+        truth = self.truth_on(result.x, result.times)
+        return {"space_time": relative_l2(result.u, truth), "final": relative_l2(result.u[-1], truth[-1])}
+
+
+def advection_case(seed: int = 0, sensors: int = 3, kind: str = "uniform", c: float = 1.0, bias: float = 0.05,
+                   t_final: float = 1.0, modes: int = 4, background_error: float = 0.3, noise: float = 0.01,
+                   readings: int = 20) -> AdvectionCase:
+    """One advection exam: amplitudes N(0, 1 / k), a background with errors N(0, background_error / k), the true
+    speed, and an LF model that carries the background at ``c (1 + bias)``."""
+    if kind not in LAYOUTS:
+        raise ValueError(f"layout must be one of {LAYOUTS}")
+    rng = np.random.default_rng(seed)
+    k = np.arange(1, modes + 1)
+    sines, cosines = rng.normal(0.0, 1.0 / k), rng.normal(0.0, 1.0 / k)
+    told_s = sines + rng.normal(0.0, background_error / k)
+    told_c = cosines + rng.normal(0.0, background_error / k)
+    terms = " + ".join(f"({float(a)!r})*sin({2 * kk}*pi*x) + ({float(b)!r})*cos({2 * kk}*pi*x)"
+                       for kk, a, b in zip(k, told_s, told_c))
+    problem = PDEProblem(kind="advection", domain=[(0.0, 1.0)], t_final=t_final, coefficients={"c": c},
+                         boundary="periodic", initial=terms, name=f"advection-da-{kind}-{sensors}-{seed}")
+    case = AdvectionCase(problem.name, problem, None, {"c": c * (1 + bias)}, sines, cosines, c, kind)
+    times = t_final * (np.arange(readings) + 1) / readings
+    top = float(np.max(np.abs(case.truth(np.linspace(0.0, 1.0, 257), 0.0))))
+    case.obs = sample(case.truth, layout(kind, sensors, seed=seed), times, noise * top, seed=seed)
+    return case
+
+
 # --- viscous Burgers: an exact truth by the Cole-Hopf transform -------------------------------------------
 
 

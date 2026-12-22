@@ -19,6 +19,20 @@ jobs:
       - run: pip install -e ".[dev,llm,deepseek,well]"
       - run: pytest -q
 
+  # The web page in a real browser: scripts that only fail in one (a wrong field name, a dead button) show up here.
+  browser:
+    runs-on: ubuntu-latest
+    env:
+      PDE_BROWSER_REQUIRED: "1"  # a missing browser fails instead of skipping
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev,browser]"
+      - run: playwright install --with-deps chromium
+      - run: pytest -q tests/test_browser.py
+
   # The evaluation gate: every answer the agent reports as a success must really meet its tolerance,
   # in each memory mode, on the held-out test set. A false success fails the build.
   eval-gate:
@@ -33,6 +47,8 @@ jobs:
       # the assimilation exam: no reconstruction judged VERIFIED may miss its tolerance
       - run: pde-agent eval --da --gate --json eval-da.json
       - run: pde-agent eval --da --calibration --family heat --gate --json eval-calibration.json
+      # any 1-D equation: a short draw (the full one, 40 of each equation, is run by hand for a release)
+      - run: pde-agent eval --da --calibration --family generic --cases 5 --gate --json eval-generic.json
       - run: pde-agent eval --da --schedule --gate --json eval-schedule.json
       - run: pde-agent eval --da --inversion --gate
       - run: pde-agent eval --da --burgers --gate
@@ -48,4 +64,5 @@ jobs:
             eval.json
             eval-da.json
             eval-calibration.json
+            eval-generic.json
             eval-schedule.json

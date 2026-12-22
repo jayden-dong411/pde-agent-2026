@@ -48,6 +48,10 @@ class RequestError(Exception):
         self.status = status
 
 
+GENERIC_DEMOS = ("advection", "wave", "convection_diffusion", "fisher_kpp")
+SKILL_DEMOS = ("convection_diffusion", "fisher_kpp")  # solved by the exam's learned skills, not the user's own
+
+
 def _da_demo(demo: dict):
     from .da_exam import burgers_case, heat_case
     from .observation import LAYOUTS
@@ -86,8 +90,12 @@ def _da_demo(demo: dict):
         steady = bool(demo.get("steady", False))
         return heat_case(seed=seed, sensors=sensors, kind=layout, t_final=12.0 if steady else 0.5,
                          read_from=10.0 if steady else 0.0, alpha_guess=0.1)
+    if equation in GENERIC_DEMOS:  # v3.11.0: equations without an assimilation method of their own
+        from .generic_exam import demo_case
+
+        return demo_case(equation, seed, sensors, layout)
     if equation != "heat":
-        raise ValueError("方程只能是 heat、burgers、kolmogorov、rayleigh_benard 或 inversion")
+        raise ValueError(f"方程只能是 heat、burgers、kolmogorov、rayleigh_benard、inversion 或 {'、'.join(GENERIC_DEMOS)}")
     return heat_case(seed=seed, sensors=sensors, kind=layout)
 
 
@@ -853,7 +861,11 @@ class AppState:
                 except (ValueError, FloatingPointError) as exc:
                     raise RequestError(f"反演失败：{exc}") from exc
             try:
-                report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options)
+                if is_demo and problem.kind in SKILL_DEMOS:
+                    report = self._assimilate_exam_skill(case, tol, options)
+                else:
+                    report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options,
+                                                   learn=bool(payload.get("learn")) and not is_demo)
             except (ValueError, FloatingPointError) as exc:
                 raise RequestError(f"同化失败：{exc}") from exc
             if problem.kind == "rayleigh_benard":
@@ -864,6 +876,18 @@ class AppState:
         finally:
             self.agent.progress = prev_progress
             self._da_lock.release()
+
+    def _assimilate_exam_skill(self, case, tol: float | None, options: dict):
+        """A demo of an equation the agent has no built-in solver for: the solver is one of the exam's learned skills,
+        examined and run like the user's own but kept out of the user's skill library."""
+        from .da_agent import assimilate_with_agent
+        from .generic_exam import shared_registry
+
+        self.agent._emit("setup", "正在让这个方程的技能考试（第一次约 5 秒）……")
+        registry, _ = shared_registry()
+        return assimilate_with_agent(case.problem, case.obs, tol, lf_coefficients=case.lf_coefficients, options=options,
+                                     memory=self.agent.da_memory, emit=self.agent._emit, registry=registry,
+                                     time_order=case.time_order)
 
     @staticmethod
     def _da_tol(payload: dict) -> float | None:

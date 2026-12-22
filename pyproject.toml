@@ -14,6 +14,7 @@ dependencies = ["numpy>=1.24", "scipy>=1.10", "sympy>=1.12"]
 llm = ["anthropic>=1.13"]
 deepseek = ["openai>=3.0"]
 dev = ["pytest>=7"]
+browser = ["playwright>=1.45"]  # the web app's browser test
 well = ["h5py>=3"]  # reading The Well (rayleigh_benard) HDF5 files
 
 [project.scripts]
@@ -26,7 +27,7 @@ version = { attr = "pde_agent.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-pde_agent = ["templates/*.py", "templates/*.html"]
+pde_agent = ["templates/*.py", "templates/*.html", "exam_skills/*.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -92,7 +92,7 @@ class SolverSpec:
     stability: float | None = None
     accepts: Callable[[PDEProblem], bool] | None = None
     runner: Callable[[PDEProblem, int, dict], SolveResult] | None = None
-    batch_runner: Callable | None = None  # (problem, initials, n, times, options, time_order) -> list of fields
+    batch_runner: Callable | None = None  # (problem, initials, n, times, options, time_order) -> (fields, work, dt)
     dispersion: float | None = None
 
     def supports(self, problem: PDEProblem) -> bool:

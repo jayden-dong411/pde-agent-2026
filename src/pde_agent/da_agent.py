@@ -27,8 +27,9 @@ if they fit better. If the registry also holds a solver for it (a learned skill)
 and the method that predicts held-out sensors better is kept.
 
 Every other 1-D time-dependent equation (v3.10.0) goes to the ensemble smoother (``ensemble_da``), which only needs
-a solver in the registry. It has no verdict yet (v3.11.0): CANDIDATE at best, UNVERIFIED when the readings are not
-fitted, the solver has not converged or the ensemble disagrees with itself by more than the tolerance allows.
+a solver in the registry. Its verdict (v3.11.0, ``generic_verdict``) knows nothing of the equation: left-out sensors,
+the ensemble's spread and the solver's own error. When only the solver's error is in the way the grid is doubled and
+the round repeated; when the information is, a sensor is recommended.
 ``options["method"]`` can force ``ensemble`` or ``dedicated``; ``auto`` keeps the dedicated method for the heat
 equation, whose posterior is what the verdict is made of.
 
@@ -77,7 +78,7 @@ LF_REFINE = 0.1  # refine the LF grid while doubling it still moves the LF field
 DONE, REQUEST_SENSOR, MODEL_MISMATCH, OUT_OF_BUDGET, NO_VERDICT = (
     "done", "request_sensor", "model_mismatch", "out_of_budget", "no_verdict")
 ACTION_NAMES = {DONE: "可信，结束", REQUEST_SENSOR: "信息不足：请按建议补测", MODEL_MISMATCH: "模型和数据对不上：补测也帮不了",
-                OUT_OF_BUDGET: "预算用完，停在这里", NO_VERDICT: "这类方程还没有可信判定，答案只供参考"}
+                OUT_OF_BUDGET: "预算用完，停在这里", NO_VERDICT: "这种算法没有可信判定，答案只供参考"}
 METHOD_CHOICES = ("auto", "dedicated", "ensemble")  # options["method"] for the 1-D equations (v3.10.0)
 DEDICATED = {"heat", "burgers", "kolmogorov", "rayleigh_benard"}  # kinds with an assimilation method of their own
 
@@ -162,7 +163,7 @@ class DAReport:
     state: str
     action: str
     result: AssimilationResult
-    verdict: Verdict | None = None
+    verdict: Verdict | None = None  # or a ``generic_verdict.GenericVerdict``
     posterior: Posterior | None = field(default=None, repr=False)  # the verdict's (its std is the band)
     recommendation: object | None = None
     rounds: list[DARound] = field(default_factory=list)
@@ -184,10 +185,12 @@ class DAReport:
         if self.window:
             lines.append(f"  判定时间窗：{self.window['text']}")
         for k, r in enumerate(self.rounds, start=1):
-            generic = r.decision.startswith("通用集合平滑")  # its grid is the solver's, its number a spread
+            generic = r.decision.startswith("通用集合平滑")  # its grid is the solver's, its ``loso`` a ratio
             parts = [f"{'求解网格' if generic else 'LF 网格'} {r.lf_n}", STATE_NAMES.get(r.state, r.state)]
             if r.predicted is not None:
-                parts.append(f"{'集合离散度' if generic else '预测误差'} {r.predicted:.3g}")
+                parts.append(f"{'误差估计' if generic else '预测误差'} {r.predicted:.3g}")
+            if generic and r.loso is not None:
+                parts.append(f"留出偏差 {r.loso:.3g}σ")
             if r.misfit is not None and math.isfinite(r.misfit):
                 if self.problem.kind == "rayleigh_benard":
                     parts.append(f"新息一致性 {r.misfit:.3g}")
@@ -215,6 +218,8 @@ class DAReport:
                 "rounds": [r.to_dict() for r in self.rounds], "reasons": self.reasons, "runtime": self.runtime,
                 "memory_hint": self.memory_hint, "window": self.window, "scales": self.scales,
                 "verdict": None if self.verdict is None else {
+                    **self.verdict.evidence.to_dict(), "loso": None, "r_star": None, "r_need": None,
+                    "reasons": self.verdict.reasons} if hasattr(self.verdict.evidence, "held") else {
                     "predicted": self.verdict.evidence.predicted, "loso": self.verdict.evidence.loso,
                     "misfit": self.verdict.evidence.misfit, "r_star": self.verdict.evidence.r_star,
                     "r_need": self.verdict.evidence.r_need, "reasons": self.verdict.reasons},
@@ -264,7 +269,10 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
         raise ValueError(f"method must be one of {', '.join(METHOD_CHOICES)}")
     own_method = view.kind in ("heat", "burgers") and view.dim == 1 and view.boundary == "dirichlet"
     if method == "ensemble" or (method == "auto" and not own_method):
-        return _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, registry, time_order)
+        if not loso:
+            options.setdefault("folds", 0)  # no left-out sensors: a candidate at best
+        return _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, registry, time_order,
+                         budget)
     if view.kind == "burgers":
         return _burgers(view, obs, tol, lf_coefficients, options, memory, say, started,
                         registry if method == "auto" else None)
@@ -341,46 +349,79 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
     return report
 
 
-def _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, registry, time_order) -> DAReport:
-    """v3.10.0: any 1-D time-dependent equation with a solver in the registry, by the ensemble smoother."""
+def _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, registry, time_order,
+              budget: int = BUDGET) -> DAReport:
+    """Any 1-D time-dependent equation with a solver in the registry (v3.10.0), judged by ``generic_verdict`` (v3.11.0).
+
+    Rounds: while the solver's own error takes too much of the tolerance, the grid is
+    doubled and everything done again, up to ``max_n`` and ``budget`` rounds."""
+    from . import generic_verdict as gv
     from .ensemble_da import DEFAULTS as ENSEMBLE
     from .ensemble_da import assimilate_ensemble
 
     say("assimilate", "通用同化：先量一遍现有求解器，再用集合平滑器只调用求解器来重构")
-    result = assimilate_ensemble(view, obs, registry, "ensemble", lf_coefficients, {**options, "_progress": say},
-                                 time_order)
-    info = result.info
+    options = {"folds": gv.FOLDS, "numerics": True, **options}
+    # the solver has to be good enough for this tolerance; a stricter default would only cost time
+    options.setdefault("numerical_tol", min(ENSEMBLE["numerical_tol"], gv.NUMERICAL_SHARE * tol / gv.NUMERICAL_LEFT))
+    max_n = int(options.get("max_n", ENSEMBLE["max_n"]))
+    rounds: list[DARound] = []
+    k = 0
+    while True:
+        result = assimilate_ensemble(view, obs, registry, "ensemble", lf_coefficients, {**options, "_progress": say},
+                                     time_order)
+        info, ev = result.info, gv.evidence(result, obs, tol)
+        verdict = gv.judge(ev)
+        predicted = ev.predicted if math.isfinite(ev.predicted) else None
+        coarse = ev.numerical > ev.numerical_limit  # readings that do not fit prove nothing yet: the solver may be why
+        again = coarse and k + 1 < max(1, int(budget)) and 2 * int(info["n"]) <= max_n
+        decision = f"通用集合平滑，{info['solver']}"
+        if coarse:
+            decision += "，求解器误差占容差太多" + (f"，网格加密到 {2 * int(info['n'])}" if again else "，不能再加密")
+        rounds.append(DARound(int(info["n"]), verdict.state, predicted, ev.held_ratio, result.obs_misfit, None, decision))
+        if not again:
+            break
+        say("refine", decision)
+        options["n"] = 2 * int(info["n"])
+        k += 1
     learned = "（大模型写的技能）" if info["origin"] == "learned" else ""
-    reasons = [f"求解器 {info['solver']}{learned}，n = {info['n']}，{info['members']} 个成员 × {info['iterations']} 次更新",
-               "通用判定还没有做（v3.11.0）：最多判候选。集合离散度可能把误差低估到真实误差的一半左右，"
-               "也看不出方程或系数写错"]
-    state, action = CANDIDATE, NO_VERDICT
-    limit = float(options.get("numerical_tol", ENSEMBLE["numerical_tol"]))
-    if info["numerical_change"] > limit:
-        state = UNVERIFIED
-        reasons.append(f"求解器还没收敛：网格加密一倍，背景解仍变化 {info['numerical_change']:.2g}（要 ≤ {limit:g}）")
-    if info["spread"] > FAR * tol:
-        state = UNVERIFIED
-        inside = np.sqrt(np.mean(result.std**2, axis=0))
-        reasons.append(f"集合离散度 {info['spread']:.2g} 远大于 tol {tol:g}：传感器给的信息不够，"
-                       f"离散度最大在 x = {result.x[int(np.argmax(inside))]:.3g}")
-    if result.obs_misfit > MISFIT_OK:
-        state, action = UNVERIFIED, MODEL_MISMATCH
-        reasons.append(f"读数只拟合到 {result.obs_misfit:.3g} 倍噪声：方程、系数、边界或求解器和数据对不上")
+    reasons = [f"求解器 {info['solver']}{learned}，n = {info['n']}，{info['members']} 个成员 × {info['iterations']} 次更新"]
+    reasons += verdict.reasons
+    if view.kind in SHOCK_KINDS:
+        reasons.append("解里可能有激波：各成员的激波位置不同，平均后会抹平；激波题没有校准过判定，最多判候选")
+        if verdict.state == VERIFIED:
+            verdict.state = CANDIDATE
+    if ev.held is not None:
+        reasons.append(f"留出检查：{ev.held['folds']} 组传感器轮流不用，偏差是预期的 {ev.held_ratio:.2f} 倍；"
+                       f"预测误差 {ev.held_error:.3g}；集合离散度 {ev.spread:.3g}")
+    n = ev.numerics or {}
+    if n.get("space") is not None:
+        reasons.append(f"求解器误差：网格加密一次变 {n['space']:.2g}（空间），时间步减半变 {n['time']:.2g}（时间）")
+    elif n:
+        reasons.append(f"求解器误差：网格加密一次共变 {n['total']:.2g}；这个求解器不接受步长上限，分不开空间和时间")
     if info["retried"]:
         reasons.append(f"有 {info['retried']} 次成员求解发散，拉回集合中心后重算")
-    if view.kind in SHOCK_KINDS:
-        reasons.append("解里可能有激波：各成员的激波位置不同，平均后会抹平")
     if time_order == 2:
         reasons.append("时间二阶的方程只修正初始位移，初速度按题目给的用")
-    spread = float(info["spread"]) if math.isfinite(info["spread"]) else None  # an answer that is 0 everywhere has none
-    rounds = [DARound(int(info["n"]), state, spread, None, result.obs_misfit, None,
-                      f"通用集合平滑，{info['solver']}")]
-    report = DAReport(view, tol, state, action, result, rounds=rounds, reasons=reasons, lf_n=int(info["n"]),
-                      runtime=time.perf_counter() - started)
+    reasons.append("前提是方程和系数写对了：写错但仍拟合得上读数的情况，现在还查不出来")
+    if verdict.state == VERIFIED:
+        action = DONE
+    elif coarse and (verdict.contradicted or verdict.unconverged or ev.predicted <= FAR * tol):
+        action = OUT_OF_BUDGET
+    elif verdict.contradicted:
+        action = MODEL_MISMATCH
+    else:
+        action = REQUEST_SENSOR
+    report = DAReport(view, tol, verdict.state, action, result, verdict, rounds=rounds, reasons=reasons,
+                      lf_n=int(info["n"]), window=verdict_window("generic", t_final=float(view.t_final)))
+    if action == REQUEST_SENSOR:
+        report.recommendation = gv.next_sensor(result, ev)
+        if report.recommendation is not None:
+            say("sensor", report.recommendation.text())
+    report.runtime = time.perf_counter() - started
     if memory is not None:  # no ``lf_n``: the grid here is the solver's, not an LF grid to start the heat rounds from
-        memory.add({"signature": view.signature(), "tol": tol, "state": state, "action": action, "rounds": 1,
-                    "method": "ensemble", "solver": info["solver"], "n": int(info["n"]), "spread": spread,
+        memory.add({"signature": view.signature(), "tol": tol, "state": report.state, "action": action,
+                    "rounds": len(rounds), "method": "ensemble", "solver": info["solver"], "n": int(info["n"]),
+                    "predicted": predicted, "spread": ev.spread if math.isfinite(ev.spread) else None,
                     "misfit": result.obs_misfit, **_sparsity(obs)})
     return report
 
@@ -444,6 +485,11 @@ def _burgers(view, obs, tol, lf_coefficients, options, memory, say, started, reg
         reasons.append(why)
         rounds.append(DARound(int(picked.info.get("n", rounds[0].lf_n)), "candidate", None, None, picked.obs_misfit,
                               None, "留出传感器比较后" + ("换成通用集合平滑" if picked is not result else "仍用专用算法")))
+    if picked.method == "ensemble":  # v3.11.0: this answer can be judged
+        report = _ensemble(view, obs, tol, lf_coefficients, {}, memory, say, started, registry, 1)
+        report.rounds = rounds + report.rounds
+        report.reasons = [why] + report.reasons
+        return report
     report = DAReport(view, tol, "candidate", NO_VERDICT, picked, rounds=rounds, reasons=reasons,
                       lf_n=rounds[0].lf_n, runtime=time.perf_counter() - started)
     if memory is not None:

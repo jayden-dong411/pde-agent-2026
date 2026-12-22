@@ -1,0 +1,92 @@
+"""The web app in a real browser (v3.11.0): the page's own script runs, so a broken handler or a wrong id fails here.
+
+Needs Playwright and a Chromium (``pip install playwright && playwright install chromium``, or point
+``PDE_CHROMIUM`` at one); without them the tests are skipped, except in CI's ``browser`` job, which sets
+``PDE_BROWSER_REQUIRED``."""
+
+import os
+import threading
+
+import pytest
+
+from pde_agent.agent import PDEAgent
+from pde_agent.app import AppState, make_server
+
+REQUIRED = bool(os.environ.get("PDE_BROWSER_REQUIRED"))
+try:
+    from playwright.sync_api import Error, expect, sync_playwright
+except ImportError:
+    if REQUIRED:
+        raise
+    pytest.skip("playwright is not installed", allow_module_level=True)
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with sync_playwright() as p:
+        try:
+            made = p.chromium.launch(executable_path=os.environ.get("PDE_CHROMIUM") or None)
+        except Error as exc:
+            if REQUIRED:
+                raise
+            pytest.skip(f"no browser: {str(exc)[:200]}")
+        yield made
+        made.close()
+
+
+@pytest.fixture
+def page(browser, tmp_path):
+    server = make_server(AppState(PDEAgent(home=tmp_path), "deepseek"), port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    tab = browser.new_page(viewport={"width": 1280, "height": 900})
+    problems: list[str] = []
+    tab.on("pageerror", lambda exc: problems.append(str(exc)))
+    tab.on("console", lambda m: problems.append(m.text) if m.type == "error" else None)
+    tab.goto(f"http://127.0.0.1:{server.server_address[1]}/#assim")
+    yield tab
+    tab.close()
+    server.shutdown()
+    server.server_close()
+    assert not problems, problems
+
+
+def _run(page):
+    page.click("#da-go")
+    expect(page.locator("#da-go")).to_be_enabled(timeout=120_000)
+    expect(page.locator("#da-error")).to_be_hidden()
+    expect(page.locator("#da-badge")).to_be_visible()
+
+
+def test_an_equation_without_a_method_of_its_own_gets_a_verdict(page):
+    page.select_option("#da-eq", "advection")
+    page.fill("#da-sensors", "5")
+    _run(page)
+    expect(page.locator("#da-badge")).to_contain_text("可信")
+    table = page.locator("#da-diag")
+    for name in ("误差估计", "留出传感器", "读数拟合", "求解器误差"):
+        expect(table).to_contain_text(name)
+    # the truth stays hidden until asked for
+    assert "隐藏真值误差" not in page.inner_text("#da-stats")
+
+
+def test_my_own_equation_and_readings(page):
+    page.click("#da-tab-data")
+    page.click("#da-fill-any")
+    assert '"advection"' in page.input_value("#da-problem")
+    _run(page)
+    expect(page.locator("#da-diag")).to_contain_text("留出传感器")
+
+
+def test_an_equation_nobody_can_solve_says_so(page):
+    page.click("#da-tab-data")
+    page.click("#da-fill-any")
+    text = page.input_value("#da-problem").replace('"advection"', '"unheard_of"')
+    page.fill("#da-problem", text)
+    page.click("#da-go")
+    expect(page.locator("#da-error")).to_be_visible(timeout=60_000)
+    expect(page.locator("#da-error")).to_contain_text("求解器")
+
+
+def test_the_heat_demo_still_works(page):
+    _run(page)
+    expect(page.locator("#da-diag")).to_contain_text("留一传感器")

@@ -187,6 +187,10 @@ def cmd_assimilate(args) -> int:
             from .da_exam import advection_case
 
             case = advection_case(seed=args.seed, sensors=3 if args.sensors is None else args.sensors, kind=args.layout)
+        elif args.equation in ("wave", "convection_diffusion", "fisher_kpp"):
+            from .generic_exam import demo_case
+
+            case = demo_case(args.equation, args.seed, 7 if args.sensors is None else args.sensors, args.layout)
         else:
             case = heat_case(seed=args.seed, sensors=6 if args.sensors is None else args.sensors, kind=args.layout)
         folder = Path(args.demo)
@@ -195,7 +199,9 @@ def cmd_assimilate(args) -> int:
         (folder / "problem.json").write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
         (folder / "sensors.csv").write_text(case.obs.to_csv(), encoding="utf-8")
         args.problem, args.obs = str(folder / "problem.json"), str(folder / "sensors.csv")
-        names = {"burgers": "黏性 Burgers", "advection": "周期对流方程", "kolmogorov": "2D Kolmogorov 流（Re 1000）",
+        names = {"burgers": "黏性 Burgers", "advection": "周期对流方程", "wave": "波动方程",
+                 "convection_diffusion": "对流扩散方程", "fisher_kpp": "Fisher–KPP 方程",
+                 "kolmogorov": "2D Kolmogorov 流（Re 1000）",
                  "rayleigh_benard": "Rayleigh–Bénard 对流（只测浮力）"}
         print(f"演示题（{names.get(args.equation, '热方程')}）写到了 {folder}/problem.json 和 "
               f"sensors.csv（{len(case.obs.sensors())} 个传感器，{args.layout} 布点；真值不写入文件，只用来在最后打分）")
@@ -331,11 +337,25 @@ def _assimilate_budget(args, case, problem, obs, lf_spec, options) -> int:
     return 0
 
 
+def _lend_exam_skill(agent: PDEAgent, case, problem) -> None:
+    """A demo whose equation only the exam's skills can solve gets that solver for this command, nothing is installed."""
+    from .generic_exam import SKILLS, shared_registry
+
+    if case is None or problem.kind not in SKILLS or agent.registry.for_problem(problem):
+        return
+    registry, equations = shared_registry()
+    if agent.equations.get(problem.kind) is None:
+        agent.equations.add(equations.get(problem.kind))
+    for spec in registry.for_problem(problem):
+        agent.registry.register(spec)
+
+
 def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
     """The agent decides: assimilate, judge, refine the LF model or ask for a sensor (``PDEAgent.assimilate``)."""
     import numpy as np
 
     agent = _agent(args)
+    _lend_exam_skill(agent, case, problem)
     agent.progress = lambda e: print(f"  · {e['text']}")
     rows = []
     for step in range(max(0, args.add if case is not None else 0) + 1):
@@ -366,7 +386,7 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
             px, py = report.recommendation.x, report.recommendation.y
             obs = with_sensor_2d(case, obs, px, py, added=step)
             print(f"  （演示：在 (x, y) = ({px:.3g}, {py:.3g}) 从隐藏真值读一组涡量，重新交给 agent）")
-        elif problem.kind == "heat":
+        elif problem.dim == 1:
             from .da_eval import with_sensor
 
             obs = with_sensor(case, obs, report.recommendation.x, added=step)
@@ -384,8 +404,9 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
     elif args.out:
         r = report.result
         std = report.std()
-        np.savez(args.out, x=r.x, t=r.times, u=r.u, lf=r.lf, **({"std": std} if std is not None else {}))
-        print(f"结果写到了 {args.out}（x、t、u[时间, 位置]、lf" + ("、std 后验标准差" if std is not None else "") + "）")
+        extra = {name: a for name, a in (("lf", r.lf), ("std", std)) if a is not None}
+        np.savez(args.out, x=r.x, t=r.times, u=r.u, **extra)
+        print(f"结果写到了 {args.out}（x、t、u[时间, 位置]" + "".join(f"、{k}" for k in extra) + "）")
     if args.json:
         Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     return 0
@@ -402,6 +423,7 @@ def _assimilate_ensemble(args, case, problem, obs, lf_spec, options) -> int:
         print("gappy_pod 只用于热方程、kolmogorov 和 rayleigh_benard；其他方程用 ensemble、interp 或 lf", file=sys.stderr)
         return 2
     agent = _agent(args)
+    _lend_exam_skill(agent, case, problem)
     main_method = "ensemble" if args.method in ("mfvar", "ensemble") else args.method
     options = {**options, "_progress": lambda stage, text: print(f"  · {text}")}
     options.pop("method", None)
@@ -435,7 +457,7 @@ def _assimilate_ensemble(args, case, problem, obs, lf_spec, options) -> int:
             line += f"{row['true_error']['space_time']:>16.3g}{row['true_error']['final']:>18.3g}"
         print(line)
     print("观测拟合：读数残差 ÷ 噪声标准差的均方根（≈1 说明拟合到噪声水平）；集合离散度：各成员的标准差 ÷ 场的量级，"
-          "是算法对误差的自估，可能低估一半左右，不能当作可信判定（通用判定在 v3.11.0 做）")
+          "是算法对误差的自估，可能偏小，不能当作可信判定；要判定请加 --agent")
     if args.out:
         extra = {name: a for name, a in (("lf", main.lf), ("std", main.std)) if a is not None}
         np.savez(args.out, x=main.x, t=main.times, u=main.u, **extra)
@@ -1059,9 +1081,12 @@ def _print_scale_counts(rows: list[dict]) -> int:
     return false
 
 
-CAL_NAMES = {"heat": "1D 热方程", "kolmogorov": "2D Kolmogorov", "convection": "Rayleigh–Bénard 对流"}
-CAL_METRIC = {"heat": "全时空场的相对 L2", "kolmogorov": "末窗涡量的相对 L2", "convection": "判定帧速度的相对 L2"}
+CAL_NAMES = {"heat": "1D 热方程", "kolmogorov": "2D Kolmogorov", "convection": "Rayleigh–Bénard 对流",
+             "generic": "任意 1D 方程（通用判定）"}
+CAL_METRIC = {"heat": "全时空场的相对 L2", "kolmogorov": "末窗涡量的相对 L2", "convection": "判定帧速度的相对 L2",
+              "generic": "全时空场的相对 L2"}
 CAL_GATE_UPPER = 0.05  # --gate: the false-verified rate's 95% upper bound must stay below this
+CAL_GATE_ENOUGH = 59  # fewer VERIFIED answers than this cannot push the bound under 5% even without a false one
 CAL_GATE_COVERAGE = 0.95  # --gate: true error <= predicted / SAFETY in at least this share of the cases
 
 
@@ -1097,6 +1122,20 @@ def _print_calibration(family: str, c: dict, window: str | None, tol: float) -> 
           f"可信 + 候选：覆盖 {_pct(op['verified_or_candidate']['coverage'])}，风险 {_pct(op['verified_or_candidate']['risk'])}")
 
 
+def _print_equations(equations: dict) -> None:
+    from .generic_exam import FAMILY_NAMES
+
+    print("分方程（误差是中位数；“隐藏”的方程完全没有参与定阈值）：")
+    print(f"  {'方程':<22}{'题数':>4}{'可信':>5}{'假可信':>6}{'召回':>8}{'误差':>9}{'低保真':>8}{'插值':>8}{'专用':>8}{'赢过两个基线':>12}")
+    for name, e in equations.items():
+        c, m = e["calibration"], e["median"]
+        label = FAMILY_NAMES[name] + ("（隐藏）" if e["split"] == "hidden" else "")
+        print(f"  {label:<20}{e['cases']:>5}{c['verified']:>6}{c['false_verified']:>7}{_pct(c['verified_recall']):>10}"
+              f"{_fmt(m['error'], '.4f'):>10}{_fmt(m['error_lf'], '.3f'):>9}{_fmt(m['error_interp'], '.3f'):>9}"
+              f"{_fmt(m['error_dedicated'], '.4f'):>9}{e['beats_baselines']:>8}/{e['cases']}"
+              + (f"  没算完 {e['failed']}" if e["failed"] else ""))
+
+
 def cmd_eval_da_calibration(args) -> int:
     from .da_eval import CALIBRATION_FAMILIES, run_calibration
 
@@ -1125,7 +1164,7 @@ def cmd_eval_da_calibration(args) -> int:
             continue
         tol = rows[0]["tol"]
         window = {"heat": "整个时空场（含初值）", "kolmogorov": "最后一个 4D-Var 窗口",
-                  "convection": "最后 25% 的读数帧"}[family]
+                  "convection": "最后 25% 的读数帧", "generic": "整个时空场（含初值）"}[family]
         print()
         print(f"== {CAL_NAMES[family]}：{len(rows)} 题，容差 {tol:g}（{CAL_METRIC[family]}）"
               + (f"；判定时间窗：{window}" if window else ""))
@@ -1136,6 +1175,8 @@ def cmd_eval_da_calibration(args) -> int:
             print(f"两半对照：tune 假可信 {a['false_verified']}/{a['verified']}、召回 {_pct(a['verified_recall'])}、"
                   f"不出错门槛 {_fmt(a['safe_threshold'], '.2f')}；test 假可信 {b['false_verified']}/{b['verified']}、"
                   f"召回 {_pct(b['verified_recall'])}、不出错门槛 {_fmt(b['safe_threshold'], '.2f')}")
+        if summ.get("equations"):
+            _print_equations(summ["equations"])
         if summ.get("windows"):
             print("判定时间窗对照（同一批留出重跑，只换判定看的帧；真值误差也在同一段上算）：")
             print(f"  {'时间窗':<10}{'可信':>5}{'假可信':>7}{'95%上界':>9}{'召回':>8}{'覆盖(÷0.5)':>11}{'AURC':>8}")
@@ -1144,7 +1185,10 @@ def cmd_eval_da_calibration(args) -> int:
                 print(f"  {label:<10}{w['verified']:>5}{w['false_verified']:>7}{_pct(w['false_verified_upper']):>9}"
                       f"{_pct(w['verified_recall']):>8}{_pct(w['estimate_coverage_safety']):>11}{_fmt(w['aurc'], '.3f'):>8}")
         c = summ["all"]
-        if c["verified"] and (c["false_verified_upper"] or 0) > CAL_GATE_UPPER:
+        if family == "generic" and c["verified"] < CAL_GATE_ENOUGH:  # a short run (CI): too few for the bound
+            if c["false_verified"]:
+                failures.append(f"{CAL_NAMES[family]} 有 {c['false_verified']} 道假可信")
+        elif c["verified"] and (c["false_verified_upper"] or 0) > CAL_GATE_UPPER:
             failures.append(f"{CAL_NAMES[family]} 假可信率 95% 上界 {_pct(c['false_verified_upper'])} > {_pct(CAL_GATE_UPPER)}")
         if c["estimate_coverage_safety"] is not None and c["estimate_coverage_safety"] < CAL_GATE_COVERAGE:
             failures.append(f"{CAL_NAMES[family]} 真值 ≤ 估计÷{c['safety']:g} 只有 {_pct(c['estimate_coverage_safety'])}"
@@ -1528,9 +1572,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="可信判定的精度要求：全时空相对 L2 误差（默认 0.1；kolmogorov 默认 0.5，见 CHANGELOG）")
     p.add_argument("--add", type=int, default=0,
                    help="演示题：判定不可信时，按建议补测几次（从隐藏真值读数），看能否翻成可信")
-    p.add_argument("--equation", choices=["heat", "burgers", "advection", "kolmogorov", "rayleigh_benard"],
+    p.add_argument("--equation", choices=["heat", "burgers", "advection", "wave", "convection_diffusion",
+                                             "fisher_kpp", "kolmogorov", "rayleigh_benard"],
                    default="heat",
-                   help="演示题的方程（默认热方程；advection = 周期对流，走通用集合平滑，默认 3 个传感器；kolmogorov = 2D 周期 Kolmogorov 流，Re 1000；"
+                   help="演示题的方程（默认热方程；advection、wave、convection_diffusion、fisher_kpp 走通用集合平滑，"
+                        "后两个的求解器是考试用的技能；kolmogorov = 2D 周期 Kolmogorov 流，Re 1000；"
                         "rayleigh_benard = 对流，只测浮力，默认 64 个传感器）")
     p.add_argument("--data", help="rayleigh_benard 演示题：The Well 的 HDF5 文件（不给就用自己求解器生成的合成文件）")
     p.add_argument("--trajectory", type=int, default=0, help="rayleigh_benard：文件里第几条轨迹（默认 0）")
@@ -1618,9 +1664,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--sensor-budget", type=int, help="--schedule：每题最多补几个传感器（默认 3）")
     p.add_argument("--calibration", action="store_true",
                    help="和 --da 一起：可信判定校准（随机抽的校准集：假可信率和上界、可信召回率、误差估计覆盖率、风险–覆盖曲线）")
-    p.add_argument("--family", nargs="+", choices=["heat", "kolmogorov", "convection"],
-                   help="--calibration：只跑这几类（默认全部；heat 约 1 分钟，kolmogorov、convection 各十几分钟）")
-    p.add_argument("--cases", type=_positive_int, help="--calibration：每类抽多少题（默认 heat 400，kolmogorov 24，convection 32）")
+    p.add_argument("--family", nargs="+", choices=["heat", "kolmogorov", "convection", "generic"],
+                   help="--calibration：只跑这几类（默认 heat、kolmogorov、convection；heat 约 1 分钟，kolmogorov、convection "
+                        "各十几分钟；generic = 六种 1D 方程的通用判定，4 核约 15 分钟）")
+    p.add_argument("--cases", type=_positive_int, help="--calibration：每类抽多少题（默认 heat 400，kolmogorov 24，convection 32，generic 每种方程 40）")
     p.add_argument("--reps", type=_positive_int, default=100, help="--inversion 每个真值重复多少次噪声（默认 100）")
     p.add_argument("--json", help="把详细结果写到这个 JSON 文件")
     p.set_defaults(func=cmd_eval)

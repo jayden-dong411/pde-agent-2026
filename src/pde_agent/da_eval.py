@@ -24,7 +24,7 @@ from .active_sensing import DEFAULT_STRATEGY, random_positions, recommend
 from .assimilate import assimilate
 from .da_exam import heat_case
 from .identifiability import TOL, UNVERIFIED, VERIFIED, assess, posterior
-from .observation import ObservationSet, sample
+from .observation import ObservationSet, relative_l2, sample
 from .verdict_calibration import verdict_window
 
 SUFFICIENT = (("uniform", 6), ("random", 8), ("occluded", 6))
@@ -910,11 +910,82 @@ def well_calibration_specs(folder: str, count: int = CONVECTION_CALIBRATION_CASE
     return specs
 
 
+GENERIC_CALIBRATION_CASES = 40  # per equation
+# Drawn apart from ``generic_exam.random_specs``'s default, which set the thresholds, and from 20_261_223 (cases seeded
+# 10_000 on): that set found one wrong VERIFIED, a rule was added because of it, so it can no longer serve as a test.
+GENERIC_TEST_SEED = 20_261_224
+
+
+def generic_calibration_specs(count: int = GENERIC_CALIBRATION_CASES, seed: int = GENERIC_TEST_SEED,
+                              families=None) -> list[dict]:
+    """``count`` random cases of each equation in ``generic_exam`` (v3.11.0). ``split``: ``tune`` for the equations
+    whose (other) cases set the verdict's thresholds, ``hidden`` for the two nobody tuned on."""
+    from .generic_exam import FAMILIES, HIDDEN_FAMILIES, random_specs
+
+    return [{**s, "equation": s["family"], "seed": s["seed"] + 10_000,
+             "split": "hidden" if s["family"] in HIDDEN_FAMILIES else "tune"}
+            for s in random_specs(count, families or FAMILIES, seed)]
+
+
+def generic_calibration_row(spec: dict, tol: float = TOL) -> dict:
+    """One case of any 1-D equation: the agent's own route (generic smoother and verdict), then the hidden errors of
+    the answer and of the baselines; for the heat equation also the dedicated method's."""
+    from .assimilate import assimilate
+    from .da_agent import assimilate_with_agent
+    from .ensemble_da import interpolate
+    from .generic_exam import generic_case, shared_registry
+
+    start = time.perf_counter()
+    case = generic_case({**spec, "family": spec["equation"]})
+    row = {**spec, "family": "generic", "name": case.name, "tol": tol, "failed": None}
+    try:
+        report = assimilate_with_agent(case.problem, case.obs, tol, lf_coefficients=case.lf_coefficients,
+                                       options={"method": "ensemble"}, registry=shared_registry()[0],
+                                       time_order=case.time_order)
+    except (ValueError, FloatingPointError, RuntimeError) as exc:
+        return {**row, "state": UNVERIFIED, "predicted": None, "error": None, "failed": str(exc)[:300],
+                "runtime": time.perf_counter() - start}
+    result, ev = report.result, report.verdict.evidence
+    runtime = time.perf_counter() - start
+    truth = case.truth_on(result.x, result.times)  # the truth, only now
+    row.update(state=report.state, action=report.action, predicted=ev.to_dict()["predicted"],
+               error=relative_l2(result.u, truth), evidence=ev.to_dict(), rounds=len(report.rounds),
+               solver=result.info["solver"], origin=result.info["origin"], window=report.window, runtime=runtime,
+               error_lf=None if result.lf is None else relative_l2(result.lf, truth),
+               error_interp=relative_l2(interpolate(case.problem.for_solver(), case.obs, result.x, result.times), truth))
+    if spec["equation"] == "heat":
+        own = assimilate(case.problem, case.obs, "mfvar", lf_coefficients=case.lf_coefficients)
+        row["error_dedicated"] = case.score(own)["space_time"]
+    row["beats_baselines"] = all(e is None or row["error"] < e for e in (row["error_lf"], row["error_interp"]))
+    return row
+
+
+def generic_summary(rows: list[dict]) -> dict:
+    """Per equation: the verdict's calibration, and how the answer does against the baselines and the dedicated method."""
+    from .verdict_calibration import calibrate
+
+    def middle(part, key):
+        values = [r[key] for r in part if r.get(key) is not None]
+        return float(np.median(values)) if values else None
+
+    out = {}
+    for name in dict.fromkeys(r["equation"] for r in rows):
+        part = [r for r in rows if r["equation"] == name]
+        out[name] = {"calibration": calibrate(part), "cases": len(part), "split": part[0]["split"],
+                     "failed": sum(r["failed"] is not None for r in part),
+                     "beats_baselines": sum(bool(r.get("beats_baselines")) for r in part),
+                     "median": {k: middle(part, k) for k in ("error", "error_lf", "error_interp", "error_dedicated")}}
+    return out
+
+
 CALIBRATION_FAMILIES = ("heat", "kolmogorov", "convection")
+ALL_CALIBRATION_FAMILIES = CALIBRATION_FAMILIES + ("generic",)  # v3.11.0; asked for by name (``--family generic``)
 
 
 def _calibration_job(args):
     family, spec, path = args
+    if family == "generic":
+        return generic_calibration_row(spec)
     if family == "heat":
         return heat_calibration_row(spec)
     if family == "kolmogorov":
@@ -927,6 +998,8 @@ def calibration_summary(rows: list[dict]) -> dict:
     from .verdict_calibration import calibrate, split
 
     out = {"all": calibrate(rows), "splits": {k: calibrate(v) for k, v in sorted(split(rows).items())}}
+    if rows and "equation" in rows[0]:
+        out["equations"] = generic_summary(rows)
     if rows and "by_window" in rows[0]:
         keys = list(rows[0]["by_window"])
         out["windows"] = {k: calibrate([{**w["by_window"][k], "tol": w["tol"]} for w in rows]) for k in keys}
@@ -935,7 +1008,7 @@ def calibration_summary(rows: list[dict]) -> dict:
 
 def run_calibration(families=CALIBRATION_FAMILIES, counts: dict | None = None, workers: int | None = None,
                     progress=None, folder: str | None = None) -> dict:
-    """The calibration sets of ``families`` (heat, kolmogorov, convection), run in parallel processes (each one
+    """The calibration sets of ``families`` (heat, kolmogorov, convection, generic), run in parallel processes (each one
     single-threaded BLAS), and their calibration. ``counts`` overrides the number of cases per family;
     ``folder``: convection cases drawn on The Well's files there (``well_calibration_specs``) instead of the
     synthetic files."""
@@ -944,12 +1017,12 @@ def run_calibration(families=CALIBRATION_FAMILIES, counts: dict | None = None, w
     from concurrent.futures import ProcessPoolExecutor, as_completed
 
     makers = {"heat": heat_calibration_specs, "kolmogorov": kolmogorov_calibration_specs,
-              "convection": convection_calibration_specs}
+              "convection": convection_calibration_specs, "generic": generic_calibration_specs}
     counts = counts or {}
     jobs = []
     for family in families:
         if family not in makers:
-            raise ValueError(f"family must be one of {CALIBRATION_FAMILIES}")
+            raise ValueError(f"family must be one of {ALL_CALIBRATION_FAMILIES}")
         if family == "convection" and folder:
             specs = well_calibration_specs(folder, counts.get(family, CONVECTION_CALIBRATION_CASES))
         else:

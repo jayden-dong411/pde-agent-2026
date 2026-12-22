@@ -35,6 +35,8 @@ from types import SimpleNamespace
 from typing import Callable
 
 import numpy as np
+import scipy.sparse as sparse
+from scipy.interpolate import CubicSpline
 
 from .assimilate import AssimilationResult, _interp, _scale, lf_problem, sigma_readings
 from .observation import ObservationSet, check_inside, k_fold_sensors, operator, relative_l2
@@ -52,16 +54,23 @@ DEFAULTS = {
     "lf_n": 16,  # LF baseline's grid intervals
     "members": 60,
     "iterations": 4,
-    "modes": 8,  # modes of the initial correction
+    "modes": 12,  # modes of the initial correction (v3.11.0: 8 left the finer ones out, unseen by the spread)
     "sigma_b": 0.5,  # prior std of the correction's first mode, relative to the field's scale
     "sigma_floor": 1e-3,  # smallest reading std used, relative to the scale
     "numerical_tol": 0.01,  # relative change of the background run on a doubled grid that counts as converged
     "time_budget": 600.0,  # seconds; a run predicted to take longer stops after its first pass
     "seed": 0,
+    # evidence for the verdict (``generic_verdict``), off unless asked for: it costs about ``folds`` more ensembles
+    "folds": 0,  # groups of sensors left out in turn
+    "numerics": False,  # measure the solver's space and time error on the answer
 }
 METHODS = ("ensemble", "interp", "lf")
 METHOD_NAMES = {"ensemble": "集合平滑（通用）", "interp": "传感器插值", "lf": "纯低保真"}
-RETRIES = 4  # a member that blows up is pulled halfway to the others and run again, this often at most
+RETRIES = 4  # a member that blows up is pulled halfway to the others and run again, this often at most; then it
+# becomes a copy of one that ran
+CANDIDATES = 39  # positions tried for the next sensor
+RUNAWAY = 100.0  # a member beyond this many times the field's scale counts as blown up: one such run (Fisher-KPP from
+# slightly negative data heads for minus infinity) wrecks the regression of all the others
 
 
 # --- set-up --------------------------------------------------------------------------------------------
@@ -83,11 +92,12 @@ def check(problem: PDEProblem, obs: ObservationSet) -> PDEProblem:
 
 def _options(options: dict | None) -> dict:
     opts = {**DEFAULTS, **(options or {})}
+    opts["numerics"] = bool(opts["numerics"])
     for name in DEFAULTS:
-        if isinstance(opts[name], bool) or not isinstance(opts[name], (int, float)):
+        if name != "numerics" and (isinstance(opts[name], bool) or not isinstance(opts[name], (int, float))):
             raise ValueError(f"{name} must be a number, got {opts[name]!r}")
     for name, low in (("n", 4), ("max_n", 4), ("nt", 2), ("lf_n", 4), ("members", 10), ("iterations", 1),
-                      ("modes", 1), ("seed", 0)):
+                      ("modes", 1), ("seed", 0), ("folds", 0)):
         opts[name] = int(opts[name])
         if opts[name] < low:
             raise ValueError(f"{name} must be at least {low}")
@@ -108,6 +118,16 @@ def time_levels(values, t_final: float) -> np.ndarray:
         if t - out[-1] > eps:
             out.append(t)
     return np.array(out if len(out) > 1 else [0.0, float(t_final)])
+
+
+def answer_levels(readings: np.ndarray, t_final: float, nt: int) -> np.ndarray:
+    """The answer's time levels: at least ``nt`` equal steps over [0, t_final], and up to twice as many if that puts
+    every reading time on a level (so the last run needs no extra stops); ``nt`` steps if nothing does."""
+    for count in range(nt, 2 * nt + 1):
+        at = readings / t_final * count
+        if np.all(np.abs(at - np.round(at)) <= 1e-9 * count):
+            return np.linspace(0.0, t_final, count + 1)
+    return np.linspace(0.0, t_final, nt + 1)
 
 
 def correction_basis(x: np.ndarray, boundary: str, modes: int) -> tuple[np.ndarray, np.ndarray]:
@@ -162,7 +182,7 @@ def choose_solver(view: PDEProblem, registry: SolverRegistry, levels: np.ndarray
         if (spec.name, n) not in runs:
             start = np.asarray(view.fn("initial")(np.linspace(a, b, n + 1), 0.0, 0.0), dtype=float)
             try:
-                (u,), work = run_trajectories(spec, view, [start], n, levels, None, time_order)
+                (u,), work, _ = run_trajectories(spec, view, [start], n, levels, None, time_order)
             except SkillRunError as exc:
                 u, work = exc, 0.0
             if isinstance(u, Exception):
@@ -215,79 +235,260 @@ def smoother_step(Z: np.ndarray, Y: np.ndarray, y: np.ndarray, sigma: np.ndarray
     return Z + (D @ B.T) @ np.linalg.solve(np.eye(members) + B @ B.T, A)
 
 
-def _ensemble(ctx) -> AssimilationResult:
-    view, obs, opts, choice = ctx.view, ctx.obs, ctx.opts, ctx.choice
-    say = opts.get("_progress") or (lambda stage, text: None)
-    began = time.perf_counter()
-    rng = np.random.default_rng(opts["seed"])
-    x = np.linspace(*view.domain[0], choice.n + 1)
-    background = np.asarray(view.fn("initial")(x, 0.0, 0.0), dtype=float)
-    basis, size = correction_basis(x, view.boundary, opts["modes"])
-    size = size * opts["sigma_b"] * ctx.scale
-    # a solver that still moves on a finer grid cannot be fitted closer than that
-    numerical = choice.change * float(np.sqrt(np.mean(choice.background**2)))
-    sigma = np.hypot(sigma_readings(obs, ctx.scale, opts), numerical)
-    retried = [0]
+def readings_operator(x: np.ndarray, obs: ObservationSet, times: np.ndarray, periodic: bool) -> sparse.csr_matrix:
+    """The readings as linear combinations of a space-time field (levels, nodes): cubic in x, linear in t.
 
-    def forward(Z: np.ndarray, levels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """The runs of all members at ``levels``; a member that blew up is pulled toward the others and run again."""
-        Z, fields, todo = Z.copy(), [None] * len(Z), list(range(len(Z)))
+    v3.11.0: linear interpolation in x (``observation.operator``) misreads the smoother's finest modes by a few
+    percent on 64 intervals, more than the noise of a good sensor."""
+    n, m = x.size - 1, len(obs)
+    if n < 3:
+        return operator(x, obs, times)
+    at = np.clip((obs.coords[:, 0] - x[0]) / (x[-1] - x[0]) * n, 0.0, n)
+    left = np.minimum(np.floor(at).astype(int), n - 1) - 1
+    if not periodic:
+        left = np.clip(left, 0, n - 3)
+    s = at - left  # position in the 4-node stencil 0, 1, 2, 3
+    wx = np.stack([-(s - 1) * (s - 2) * (s - 3) / 6, s * (s - 2) * (s - 3) / 2,
+                   -s * (s - 1) * (s - 3) / 2, s * (s - 1) * (s - 2) / 6])
+    nodes = left + np.arange(4)[:, None]
+    if periodic:
+        nodes = nodes % n
+    level = np.clip(np.searchsorted(times, obs.times, side="right") - 1, 0, times.size - 2)
+    w = np.clip((obs.times - times[level]) / (times[level + 1] - times[level]), 0.0, 1.0)
+    rows = np.tile(np.arange(m), 8)
+    cols = np.concatenate([((level + dn) * x.size + nodes).ravel() for dn in (0, 1)])
+    vals = np.concatenate([(wx * wt).ravel() for wt in (1 - w, w)])
+    return sparse.csr_matrix((vals, (rows, cols)), shape=(m, times.size * x.size))
+
+
+class _Smoother:
+    """Several ensembles that start from the same prior draws and see different readings, run side by side.
+
+    The first one sees all readings and gives the answer; the others each leave out a group of sensors and are the
+    held-out evidence of the verdict (``generic_verdict``). They share the first iteration's runs, and every later
+    iteration is one batch of all of them, so a learned skill starts one process per iteration, not one per ensemble."""
+
+    def __init__(self, ctx):
+        self.ctx, view, opts = ctx, ctx.view, ctx.opts
+        self.x = np.linspace(*view.domain[0], ctx.choice.n + 1)
+        self.background = np.asarray(view.fn("initial")(self.x, 0.0, 0.0), dtype=float)
+        self.basis, size = correction_basis(self.x, view.boundary, opts["modes"])
+        self.size = size * opts["sigma_b"] * ctx.scale
+        # a solver that still moves on a finer grid cannot be fitted closer than that
+        self.numerical = ctx.choice.change * float(np.sqrt(np.mean(ctx.choice.background**2)))
+        self.retried = 0
+        self.say = opts.get("_progress") or (lambda stage, text: None)
+
+    def initial(self, Z: np.ndarray) -> np.ndarray:
+        return self.background + (Z * self.size) @ self.basis
+
+    def sigma(self, obs: ObservationSet) -> np.ndarray:
+        return np.hypot(sigma_readings(obs, self.ctx.scale, self.ctx.opts), self.numerical)
+
+    def forward(self, Z: np.ndarray, levels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The runs of ``Z[ensemble, member, parameter]`` at ``levels``; a member that blew up is pulled toward its
+        ensemble's others and run again."""
+        ctx, shape, members = self.ctx, Z.shape, Z.shape[1]
+        Z = Z.reshape(-1, shape[-1]).copy()
+        fields, todo = [None] * len(Z), list(range(len(Z)))
         for attempt in range(RETRIES + 1):
-            answers, _ = run_trajectories(choice.spec, view, list(background + (Z[todo] * size) @ basis), choice.n,
-                                          levels, None, ctx.time_order)
+            answers, _, _ = run_trajectories(ctx.choice.spec, ctx.view, list(self.initial(Z[todo])), ctx.choice.n,
+                                             levels, None, ctx.time_order)
             failed, why = [], ""
             for i, answer in zip(todo, answers):
+                if not isinstance(answer, Exception) and np.max(np.abs(answer)) > RUNAWAY * ctx.scale:
+                    answer = ValueError(f"解长到了场的量级的 {RUNAWAY:g} 倍以上")
                 if isinstance(answer, Exception):
                     failed.append(i)
                     why = str(answer)
                 else:
                     fields[i] = answer
             if not failed:
-                return Z, np.stack(fields)
+                return Z.reshape(shape), np.stack(fields).reshape(shape[:2] + fields[0].shape)
             if attempt == RETRIES:
-                raise ValueError(f"{len(failed)} 个集合成员用 {choice.spec.name} 一直算不完：{why[:200]}")
-            good = [i for i, u in enumerate(fields) if u is not None]
-            centre = Z[good].mean(axis=0) if good else np.zeros(Z.shape[1])  # 0: the background, which did run
-            Z[failed] = centre + 0.5 * (Z[failed] - centre)
-            retried[0] += len(failed)
+                raise ValueError(f"{len(failed)} 个集合成员用 {ctx.choice.spec.name} 一直算不完：{why[:200]}")
+            for e in {i // members for i in failed}:
+                mine = range(e * members, (e + 1) * members)
+                good = [i for i in mine if fields[i] is not None]
+                centre = Z[good].mean(axis=0) if good else np.zeros(shape[-1])  # 0: the background, which did run
+                bad = [i for i in failed if i // members == e]
+                if attempt == RETRIES - 1 and good:  # the mean of runs that work need not work itself: copy one that did
+                    Z[bad] = Z[[good[j % len(good)] for j in range(len(bad))]]
+                else:
+                    Z[bad] = centre + 0.5 * (Z[bad] - centre)
+            self.retried += len(failed)
             todo = failed
         raise AssertionError("unreachable")
 
-    def readings(fields: np.ndarray, levels: np.ndarray) -> np.ndarray:
-        H = operator(x, obs, levels)
+    def readings(self, fields: np.ndarray, levels: np.ndarray, obs: ObservationSet) -> np.ndarray:
+        """``fields[member, level, node]`` at the readings of ``obs``."""
+        H = readings_operator(self.x, obs, levels, self.ctx.view.boundary == "periodic")
         return np.asarray(H @ fields.reshape(len(fields), -1).T).T
 
-    Z = rng.normal(size=(opts["members"], basis.shape[0]))
-    out_levels = np.linspace(0.0, view.t_final, opts["nt"] + 1)
+    def run(self, sets: list[ObservationSet], last_levels: np.ndarray) -> np.ndarray:
+        """The final parameters ``Z[ensemble, member, parameter]``, one ensemble per set of readings."""
+        ctx, opts = self.ctx, self.ctx.opts
+        rngs = [np.random.default_rng(opts["seed"] if e == 0 else [opts["seed"], e]) for e in range(len(sets))]
+        first = rngs[0].normal(size=(opts["members"], self.basis.shape[0]))
+        Z = np.repeat(first[None], len(sets), axis=0)
+        sigmas = [self.sigma(obs) for obs in sets]
+        for k in range(opts["iterations"]):
+            extra = f"（另有 {len(sets) - 1} 组留出传感器的集合）" if len(sets) > 1 else ""
+            self.say("assimilate", f"集合平滑第 {k + 1}/{opts['iterations']} 次更新：{opts['members']} 个成员{extra}，"
+                                   f"{ctx.choice.spec.name}，n = {ctx.choice.n}")
+            started = time.perf_counter()
+            Z_now, fields = self.forward(Z[:1] if k == 0 else Z, ctx.levels)
+            one = time.perf_counter() - started
+            # the runs still to come, the last one with more time levels
+            left = one * ((opts["iterations"] - k) * len(sets) - 1 + max(1.0, last_levels.size / ctx.levels.size))
+            if k == 0 and one + left > opts["time_budget"]:
+                raise ValueError(f"估计要 {one + left:.0f} 秒，超过时间预算 {opts['time_budget']:.0f} 秒："
+                                 f"减少 members（现在 {opts['members']}）或 nt，或者调大 time_budget")
+            out = []
+            for e, (obs, sigma, rng) in enumerate(zip(sets, sigmas, rngs)):
+                now = 0 if k == 0 else e  # the first runs are the same for every ensemble
+                Y = self.readings(fields[now], ctx.levels, obs)
+                out.append(smoother_step(Z_now[now], Y, obs.values, sigma, opts["iterations"], rng))
+            Z = np.stack(out)
+        return Z
+
+
+def _ensemble(ctx) -> AssimilationResult:
+    view, obs, opts, choice = ctx.view, ctx.obs, ctx.opts, ctx.choice
+    began = time.perf_counter()
+    smoother = _Smoother(ctx)
+    splits = list(k_fold_sensors(obs, opts["folds"])) if opts["folds"] >= 2 else []
+    out_levels = answer_levels(ctx.levels, view.t_final, opts["nt"])
     last_levels = time_levels(np.concatenate([out_levels, ctx.levels]), view.t_final)
-    for k in range(opts["iterations"]):
-        say("assimilate", f"集合平滑第 {k + 1}/{opts['iterations']} 次更新：{opts['members']} 个成员，"
-                          f"{choice.spec.name}，n = {choice.n}")
-        started = time.perf_counter()
-        Z, fields = forward(Z, ctx.levels)
-        one = time.perf_counter() - started
-        # the runs still to come, the last one with more time levels
-        left = one * (opts["iterations"] - k - 1 + max(1.0, last_levels.size / ctx.levels.size))
-        if k == 0 and one + left > opts["time_budget"]:
-            raise ValueError(f"估计要 {one + left:.0f} 秒，超过时间预算 {opts['time_budget']:.0f} 秒："
-                             f"减少 members（现在 {opts['members']}）或 nt，或者调大 time_budget")
-        Z = smoother_step(Z, readings(fields, ctx.levels), obs.values, sigma, opts["iterations"], rng)
-    say("assimilate", "用更新后的集合跑全部时间层")
-    Z, fields = forward(Z, last_levels)
-    mean, spread = fields.mean(axis=0), fields.std(axis=0, ddof=1)
-    fit = readings(mean[None], last_levels)[0]
+    Z = smoother.run([obs] + [train for train, _ in splits], last_levels)
+    smoother.say("assimilate", "用更新后的集合跑全部时间层")
+    Z0, fields = smoother.forward(Z[:1], last_levels)
+    mean, spread = fields[0].mean(axis=0), fields[0].std(axis=0, ddof=1)
+    fit = smoother.readings(mean[None], last_levels, obs)[0]
     pick = np.array([int(np.argmin(np.abs(last_levels - t))) for t in out_levels])
-    result = AssimilationResult("ensemble", x, out_levels, mean[pick], std=spread[pick])
+    result = AssimilationResult("ensemble", smoother.x, out_levels, mean[pick], std=spread[pick])
+    sigma = smoother.sigma(obs)
     result.obs_misfit = float(np.sqrt(np.mean(((fit - obs.values) / sigma) ** 2)))
     size_of_answer = float(np.linalg.norm(result.u))
     result.info.update({
-        "members": opts["members"], "iterations": opts["iterations"], "parameters": int(basis.shape[0]),
-        "retried": retried[0], "numerical_change": choice.change, "tried": choice.tried,
-        # the ensemble's own error estimate: rms std / rms field. Not a verdict (see the module notes)
+        "members": opts["members"], "iterations": opts["iterations"], "parameters": int(smoother.basis.shape[0]),
+        "numerical_change": choice.change, "tried": choice.tried,
+        # the ensemble's own error estimate: rms std / rms field. Not a verdict (see ``generic_verdict``)
         "spread": float(np.linalg.norm(result.std)) / size_of_answer if size_of_answer > 1e-300 else math.inf,
-        "smoother_seconds": time.perf_counter() - began,
     })
+    if opts["folds"] >= 2:
+        result.info["advice"] = _next_sensor(smoother, fields[0], last_levels, obs, size_of_answer, pick)
+    if splits:
+        smoother.say("verify", f"用 {len(splits)} 组留出的传感器检查答案")
+        _, held_fields = smoother.forward(Z[1:], ctx.levels)
+        result.info["held_out"] = _held_out(smoother, splits, held_fields, mean, last_levels)
+    if opts["numerics"]:
+        smoother.say("verify", "空间和时间各加密一次，量求解器的误差")
+        result.info["numerics"] = numerical_errors(view, choice.spec, smoother.initial(Z0[0].mean(axis=0)), choice.n,
+                                                   last_levels, ctx.time_order)
+    result.info.update({"retried": smoother.retried, "smoother_seconds": time.perf_counter() - began})
     return result
+
+
+def _next_sensor(smoother: _Smoother, fields: np.ndarray, levels: np.ndarray, obs: ObservationSet, size: float,
+                 pick: np.ndarray) -> dict | None:
+    """Where one more sensor, read at the same times with the same noise, would cut the ensemble's spread the most,
+    and the spread expected then (a virtual Kalman update in the members' space; no reading is made up)."""
+    members = len(fields)
+    x, taken = smoother.x, obs.sensors()[:, 0]
+    A = (fields - fields.mean(axis=0))[:, pick].reshape(members, -1) / math.sqrt(members - 1)
+    gram = A @ A.T
+    a, b = x[0], x[-1]
+    times, sigma = np.unique(np.round(obs.times, 12)), float(np.median(smoother.sigma(obs)))
+    best = None
+    for at in a + (b - a) * np.arange(1, CANDIDATES + 1) / (CANDIDATES + 1):
+        if np.min(np.abs(taken - at)) <= 0.5 * (x[1] - x[0]):
+            continue
+        new = ObservationSet(np.full(times.size, at), np.zeros(times.size), times, sigma)
+        Y = smoother.readings(fields, levels, new)
+        B = (Y - Y.mean(axis=0)) / sigma / math.sqrt(members - 1)
+        left = float(np.trace(np.linalg.solve(np.eye(members) + B @ B.T, gram)))
+        if best is None or left < best[0]:
+            best = (left, float(at))
+    if best is None or not size > 0:
+        return None
+    return {"x": best[1], "spread_after": math.sqrt(max(best[0], 0.0)) / size}
+
+
+def _held_out(smoother: _Smoother, splits, fields: np.ndarray, answer: np.ndarray, levels: np.ndarray) -> dict:
+    """What the ensembles that did not get some sensors say there, and how far their fields are from the answer.
+
+    ``ratio``: rms of the misses in units of what the ensemble expected (its spread and the noise): 1 when the spread
+    is honest. ``error``: the misses beyond the noise, relative to the readings. ``spread``: the ensembles' rms
+    spread at those points, relative to the readings. ``change``: relative L2 distance of each ensemble's mean from
+    the answer over the readings' time levels, their rms."""
+    ctx = smoother.ctx
+    at = np.array([int(np.argmin(np.abs(levels - t))) for t in ctx.levels])
+    reference = answer[at]
+    miss, expected, noise, spread, size, change, worst = 0.0, 0.0, 0.0, 0.0, 0.0, [], []
+    for (_, held), members in zip(splits, fields):
+        Y = smoother.readings(members, ctx.levels, held)
+        sigma, var = smoother.sigma(held), Y.var(axis=0, ddof=1)
+        r2 = (Y.mean(axis=0) - held.values) ** 2
+        miss += float(r2.sum())
+        noise += float(np.sum(sigma**2))
+        spread += float(var.sum())
+        expected += float(np.sum(r2 / (var + sigma**2)))
+        size += float(np.sum(held.values**2))
+        change.append(relative_l2(members.mean(axis=0), reference))
+        index = held.sensor_index()
+        worst += [math.sqrt(float(np.mean((r2 / (var + sigma**2))[index == i]))) for i in range(index.max() + 1)]
+    count = len(ctx.obs)
+    size = max(size, 1e-300)
+    return {"folds": len(splits), "ratio": math.sqrt(expected / count), "worst": max(worst),
+            "error": math.sqrt(max(0.0, miss - noise) / size), "spread": math.sqrt(spread / size),
+            "change": math.sqrt(float(np.mean(np.square(change))))}
+
+
+def numerical_errors(view: PDEProblem, spec: SolverSpec, u0: np.ndarray, n: int, levels: np.ndarray,
+                     time_order: int = 1) -> dict:
+    """How far the solver's own error moves the answer, in space and in time (v3.11.0): relative L2 changes.
+
+    Three runs from the answer's initial data: as used (step dt), the same grid with the step a doubled grid would
+    take (at most dt / 2), and the doubled grid with that same step. The first two differ by the time error only
+    (``time``), the last two by the space error only (``space``); ``total`` compares the first and the last. A solver
+    that ignores ``dt_max`` cannot be split: ``time`` and ``space`` are None and ``total`` is a plain grid doubling."""
+    a, b = view.domain[0]
+    x, fine = np.linspace(a, b, n + 1), np.linspace(a, b, 2 * n + 1)
+    u0_fine = refine_initial(x, u0, fine, view.boundary == "periodic")
+
+    def run(start, grid_n, dt_max=None):
+        options = {} if dt_max is None else {"dt_max": dt_max}
+        (u,), _, dt = run_trajectories(spec, view, [start], grid_n, levels, options, time_order)
+        if isinstance(u, Exception):
+            raise u
+        return u, dt
+
+    out = {"space": None, "time": None, "total": math.inf, "dt": None}
+    try:
+        used, dt = run(u0, n)
+        doubled, dt_fine = run(u0_fine, 2 * n)
+        out["total"], out["dt"] = relative_l2(used, doubled[:, ::2]), dt
+        if dt is None or dt_fine is None:
+            return out
+        step = min(dt / 2, dt_fine)
+        short, dt_short = run(u0, n, step)
+        if dt_short is None or dt_short > step * (1 + 1e-6):
+            return out  # the solver took its own step all the same
+        if dt_fine > step * (1 + 1e-6):
+            doubled, _ = run(u0_fine, 2 * n, step)
+        out.update(time=relative_l2(used, short), space=relative_l2(short, doubled[:, ::2]),
+                   total=relative_l2(used, doubled[:, ::2]))
+    except (RuntimeError, ArithmeticError, ValueError) as exc:  # SolverDiverged and SkillRunError included
+        out["error"] = str(exc)[:200]
+    return out
+
+
+def refine_initial(x: np.ndarray, u: np.ndarray, fine: np.ndarray, periodic: bool) -> np.ndarray:
+    """``u`` on a finer grid by a cubic spline (exact enough not to show up as solver error)."""
+    if periodic:
+        u = np.append(u[:-1], u[0])  # the two ends are the same point
+    return CubicSpline(x, u, bc_type="periodic" if periodic else "not-a-knot")(fine)
 
 
 # --- the baselines -------------------------------------------------------------------------------------
@@ -316,7 +517,7 @@ def _low_fidelity(ctx, x: np.ndarray, times: np.ndarray, coefficients: dict | No
     lf = lf_problem(ctx.view, coefficients)
     coarse = np.linspace(x[0], x[-1], n + 1)
     try:
-        (u,), _ = run_trajectories(ctx.choice.spec, lf, [lf.fn("initial")(coarse, 0.0, 0.0)], n, times, None,
+        (u,), _, _ = run_trajectories(ctx.choice.spec, lf, [lf.fn("initial")(coarse, 0.0, 0.0)], n, times, None,
                                    ctx.time_order)
     except SkillRunError:
         return None
@@ -354,14 +555,14 @@ def assimilate_ensemble(problem: PDEProblem, obs: ObservationSet, registry: Solv
         result.lf = _low_fidelity(ctx, result.x, result.times, lf_coefficients)
     else:
         x = np.linspace(*view.domain[0], choice.n + 1)
-        times = np.linspace(0.0, view.t_final, opts["nt"] + 1)
+        times = answer_levels(levels, view.t_final, opts["nt"])
         lf = _low_fidelity(ctx, x, times, lf_coefficients)
         if method == "lf" and lf is None:
             raise ValueError(f"低保真模型在 {opts['lf_n']} 个区间的网格上发散了")
         result = AssimilationResult(method, x, times, lf if method == "lf" else interpolate(view, obs, x, times), lf)
         fit = result.at(obs.coords[:, 0], obs.times)
         result.obs_misfit = float(np.sqrt(np.mean(((fit - obs.values) / sigma_readings(obs, ctx.scale, opts)) ** 2)))
-    result.info.update({"solver": choice.spec.name, "origin": choice.spec.origin, "n": choice.n, "nt": opts["nt"],
+    result.info.update({"solver": choice.spec.name, "origin": choice.spec.origin, "n": choice.n, "nt": result.times.size - 1,
                         "lf_n": opts["lf_n"], "scale": ctx.scale})
     result.runtime = time.perf_counter() - start
     return result

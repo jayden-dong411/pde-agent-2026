@@ -13,6 +13,7 @@ a run of its own from t = 0, which is dear, and only happens for a second-order 
 
 from __future__ import annotations
 
+import math
 from typing import Callable
 
 import numpy as np
@@ -43,6 +44,7 @@ class TrajectoryRunner:
         self.x = np.linspace(a, b, self.n + 1)
         self.mode: str | None = None
         self.work = 0.0
+        self.dt: float | None = None  # the largest time step the solver reported so far
         self._windows: list[PDEProblem] | None = None
 
     def __call__(self, u0=None) -> np.ndarray:
@@ -59,6 +61,8 @@ class TrajectoryRunner:
         if np.shape(result.u) != (self.n + 1,):
             raise ValueError(f"the solver returned shape {np.shape(result.u)}, expected {(self.n + 1,)}")
         self.work += float(result.work)
+        if result.dt is not None and math.isfinite(result.dt) and result.dt > 0:
+            self.dt = max(self.dt or 0.0, float(result.dt))
         return result
 
     def _run(self, u0: np.ndarray) -> np.ndarray:
@@ -106,12 +110,13 @@ def run_all(runner: TrajectoryRunner, initials) -> list:
 
 
 def run_trajectories(spec: SolverSpec, problem: PDEProblem, initials, n: int, times, options: dict | None = None,
-                     time_order: int = 1) -> tuple[list, float]:
-    """``(fields, work)``: per initial state ``u[level, node]`` at ``times``, or the exception that run ended with.
+                     time_order: int = 1) -> tuple[list, float, float | None]:
+    """``(fields, work, dt)``: per initial state ``u[level, node]`` at ``times``, or the exception that run ended with;
+    the work of them all, and the largest time step the solver reported (None if it reports none).
 
     ``initials``: arrays on the solver's own nodes (n + 1 equally spaced)."""
     initials = [np.asarray(u0, dtype=float) for u0 in initials]
     if spec.batch_runner is not None:
         return spec.batch_runner(problem, initials, int(n), [float(t) for t in times], dict(options or {}), time_order)
     runner = TrajectoryRunner(spec.run, problem, n, times, options, time_order)
-    return run_all(runner, initials), runner.work
+    return run_all(runner, initials), runner.work, runner.dt

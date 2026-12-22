@@ -200,8 +200,9 @@ Grid and result:
 - axes = grid(problem, n): n equal intervals, n + 1 nodes per dimension including both ends. For periodic problems the last node repeats the first, so return u[-1] equal to u[0] along each periodic axis.
 - Return SolveResult(u=..., grid=axes, n=n, t=problem.t_final, steps=steps, dt=dt, work=nodes*steps) with u of shape (n + 1,) * dim, u[i, j] = u(x_i, y_j) at the final time (meshgrid indexing="ij").
 - Choose the time step from stability and accuracy with time_grid(t_final, dt_target) -> (steps, dt); when dt is tied to h, the time error must shrink at least as fast as the claimed order.
+- For a 1-D time-dependent equation, better take the steps from time_segments(t_final, dt_target, options) -> [(t0, t1, steps, dt)] and hand the states to Snapshots(options, t_final) (take(t, lambda: full_state), then attach(result)), as the example does: one run then gives every time in options["save_times"], and options["dt_max"] caps the step. Sparse-data assimilation runs the solver hundreds of times and relies on it for speed.
 
-Helpers in pde_agent.skill_api: grid, mesh(axes) (meshgrid "ij"), evaluate(fn, points, t), time_grid, laplacian_1d(m, h) (sparse second difference on m interior nodes), laplacian_matrix(m, hs) (interior Laplacian in 1-D/2-D, C ordering), interior_laplacian(u, hs), check_growth(u, limit, name, step), growth_limit(*arrays), SolverDiverged, SolveResult.
+Helpers in pde_agent.skill_api: grid, mesh(axes) (meshgrid "ij"), evaluate(fn, points, t), time_grid, time_segments, Snapshots, laplacian_1d(m, h) (sparse second difference on m interior nodes), laplacian_matrix(m, hs) (interior Laplacian in 1-D/2-D, C ordering), interior_laplacian(u, hs), check_growth(u, limit, name, step), growth_limit(*arrays), SolverDiverged, SolveResult.
 
 A complete example skill:
 ```python

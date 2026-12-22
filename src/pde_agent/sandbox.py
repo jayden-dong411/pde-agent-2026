@@ -283,9 +283,10 @@ def run_skill(path: Path, problem, n: int, options: dict, timeout: float, limits
 
 
 def run_skill_batch(path: Path, problem, initials: list[np.ndarray], n: int, times: list[float], options: dict,
-                    time_order: int, timeout: float, limits: Limits | None = None) -> tuple[list, float]:
+                    time_order: int, timeout: float, limits: Limits | None = None) -> tuple[list, float, float | None]:
     """Many runs of the learned skill at ``path`` in one limited process (v3.10.0): the trajectory of every initial
-    state at ``times`` (see ``trajectories.py``), or the exception that run ended with, and the work of them all."""
+    state at ``times`` (see ``trajectories.py``), or the exception that run ended with, the work of them all, and the largest
+    time step the skill reported (None if it reported none)."""
     answer = call("pde_agent.skills:_batch_main", {
         "path": str(Path(path).resolve()), "problem": problem.to_dict(), "n": int(n),
         "initials": encode_array(np.stack(initials)), "times": [float(t) for t in times],
@@ -310,6 +311,9 @@ def run_skill_batch(path: Path, problem, initials: list[np.ndarray], n: int, tim
         if row is None:
             raise SkillRunError("技能进程返回的批量结果个数不对")
         out.append(row)
-    work = answer.get("work")
-    good_work = isinstance(work, (int, float)) and not isinstance(work, bool) and math.isfinite(work) and work >= 0
-    return out, float(work) if good_work else 0.0
+    def number(key):
+        value = answer.get(key)
+        good = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+        return float(value) if good else None
+
+    return out, number("work") or 0.0, number("dt") or None

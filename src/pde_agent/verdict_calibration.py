@@ -185,11 +185,11 @@ def verdict_window(family: str, t_final: float | None = None, t0: float | None =
     """The time window a verdict speaks about, said out loud (v3.7.0). Every family's VERIFIED is a claim about
     this window only, not about the whole run:
 
-    - heat (``identifiability``): the whole space-time field, t = 0 included;
+    - heat (``identifiability``) and any other 1-D equation (``generic_verdict``): the whole space-time field, t = 0 included;
     - Kolmogorov (``kolmogorov_da``): the last 4D-Var window, its reading frames;
     - convection (``convection_da``): the last ``judge_share`` of the reading frames (default the last 25%).
     """
-    if family == "heat":
+    if family in ("heat", "generic"):
         text = f"整个时空场 t ∈ [0, {t_final:g}]（含初值）" if t_final is not None else "整个时空场（含初值）"
         return {"family": family, "from": 0.0, "to": t_final, "frames": None, "share": 1.0, "text": text}
     if family == "kolmogorov":

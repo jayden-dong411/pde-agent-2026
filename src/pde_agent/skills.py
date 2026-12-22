@@ -795,7 +795,7 @@ def _batch_main() -> None:
         failed = {str(k): f"{type(r).__name__}: {r}"[:300] for k, r in enumerate(runs) if isinstance(r, Exception)}
         fields = [r for r in runs if not isinstance(r, Exception)]
         data = {"ok": True, "u": sandbox.encode_array(np.stack(fields)) if fields else None, "failed": failed,
-                "work": float(runner.work) if math.isfinite(runner.work) else 0.0}
+                "work": float(runner.work) if math.isfinite(runner.work) else 0.0, "dt": runner.dt}
     except BaseException as exc:
         data = {"ok": False, "error": type(exc).__name__, "message": str(exc)[:600]}
     sandbox.write_answer(answer, payload, data)

@@ -18,7 +18,7 @@
 | 8 | v3.2.1 | 2026-12-17 | 小修复 | The Well 真数据评测在 Ra 1e8 欠观测题上卡住 | 1（加时间预算和失败记录） | [#44](https://github.com/jayden-dong411/pde-agent-2026/pull/44) | `tests/test_v3_2_1_convection_hang.py`（5 个） |
 | 9 | v3.4.1 | 2026-12-18 | 外部审阅 | astra 复核 v0.1.0–v3.4.0 | 5 | [#48](https://github.com/jayden-dong411/pde-agent-2026/pull/48) | `tests/test_v3_4_1_audit_fixes.py`（6 个） |
 | 10 | v3.11.0 | 2026-12-22 | 补验收 | v3.10.0 按要求没有测试，补跑验收 | 3 | [#58](https://github.com/jayden-dong411/pde-agent-2026/pull/58) | `tests/test_v3_11_0_generic_verdict.py` |
-| 11 | v3.12.0 | 2026-12-22 | 小修复 | v3.11.0 合并后主分支的浏览器测试变红；验收新题里出现 1 道假可信 | 2 | @@PR@@ | `tests/test_browser.py`、`tests/test_v3_11_0_generic_verdict.py` |
+| 11 | v3.12.0 | 2026-12-22 | 小修复 | v3.11.0 合并后主分支的浏览器测试变红；验收新题里出现 1 道假可信 | 2 | [#59](https://github.com/jayden-dong411/pde-agent-2026/pull/59) | `tests/test_browser.py`、`tests/test_v3_11_0_generic_verdict.py` |
 
 ---
 

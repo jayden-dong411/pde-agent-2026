@@ -336,10 +336,12 @@ class FlowModel(Channel):
                 if deadline is not None and count % check == 0 and time.perf_counter() > deadline:
                     raise TimeoutError("the flow run passed its time budget")
                 if dt is None or count % check == 0:
-                    limit = self.step_limit(s, cfl)
-                    if not limit >= top * 2.0**-9:  # also catches NaN
+                    limit, natural = self.step_limit(s, cfl), top
+                    if dt_max is None and (now := self._pushed(s)) > 2 * self.speed_scale():
+                        natural = 0.02 * self.Ly / now  # driven from inside: far faster than the initial data tell
+                    if not limit >= natural * 2.0**-9:  # also catches NaN
                         raise FloatingPointError("the flow run is blowing up (its time step collapsed)")
-                    dt = top / 2 ** (max(0, math.ceil(4 * math.log2(top / min(top, limit)) - 1e-9)) / 4)
+                    dt = top / 2 ** (max(0, math.ceil(4 * math.log2(top / min(natural, limit)) - 1e-9)) / 4)
                 step = min(dt, target - s.t)
                 if target - s.t - step < 0.05 * dt:
                     step = target - s.t
@@ -351,20 +353,25 @@ class FlowModel(Channel):
             out.append(s.copy())
         return out
 
+    def _push(self, fields: dict) -> float:
+        """The speed that the force of these fields (their spread across the box) gives a parcel over the height."""
+        zero, size = np.zeros_like(self.GX), 0.0
+        args = [fields[k] if k in fields and a == "" else zero for k, a in self.needed]
+        for fn in (self.terms["v"], self.terms["u"]):
+            if fn is not None:
+                f = np.asarray(fn(*args, self.GX, self.GY, 0.0), dtype=float)
+                size = max(size, float(np.ptp(f)) or float(np.max(np.abs(f))))
+        return math.sqrt(size * self.Ly)
+
+    def _pushed(self, s: FlowState) -> float:
+        return self._push({k: self.physical(a) for k, a in s.c.items()})
+
     def speed_scale(self) -> float:
-        """A velocity of the problem's own: the momentum's push on the fields' range, over the height."""
+        """A velocity of the problem's own: the momentum's push on the initial fields' range, over the height."""
         if not hasattr(self, "_speed"):
             c, w = self.background()
-            force = self.terms["v"], self.terms["u"]
-            size = 0.0
-            zero = np.zeros_like(self.GX)
-            args = [c[k] if k in c and a == "" else zero for k, a in self.needed]
-            for fn in force:
-                if fn is not None:
-                    f = np.broadcast_to(np.asarray(fn(*args, self.GX, self.GY, 0.0), dtype=float), zero.shape)
-                    size = max(size, float(np.ptp(f)) or float(np.max(np.abs(f))))
             own = np.max(np.abs(np.stack(self.velocity(self.spectral(w)))))
-            self._speed = max(math.sqrt(size * self.Ly), float(own), self.nu / self.Ly)
+            self._speed = max(self._push(c), float(own), self.nu / self.Ly)
         return self._speed
 
 

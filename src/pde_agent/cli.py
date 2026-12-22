@@ -1294,6 +1294,74 @@ def cmd_eval_da_equations(args) -> int:
     return 1 if args.gate and s["failures"] else 0
 
 
+def cmd_eval_study(args) -> int:
+    """v4.0.0: 20 Chinese descriptions read by a language model; with ``--flow`` flows from a sentence and a CSV to the verdict."""
+    from .study_fixtures import ReferenceBrain, run_study_eval, summary
+
+    llm = None
+    if not args.reference:
+        args.learn = True
+        try:
+            brain = _brain(args)
+        except (LLMError, RuntimeError, ValueError) as exc:
+            print(f"要用大模型读描述：{exc}\n（加 --reference 用标准答案代替大模型，只检查后面的步骤）", file=sys.stderr)
+            return 2
+        home = Path(args.home) if args.home else default_home()
+        llm = {"provider": args.llm, "model": args.model, "api_key": Settings(home).key(args.llm) or None}
+    else:
+        brain = ReferenceBrain()
+    if args.flow:
+        return _eval_study_flow(args, llm)
+    names = {"right": "建模正确", "asked": "问对了", "asked_needlessly": "多问了", "wrong": "建错了", "failed": "没建成"}
+
+    def show(row):
+        print(f"  {row['name']:<22}{names[row['outcome']]}" + (f"：{row['detail']}" if row["detail"] else "")
+              + ("".join(f"\n      问：{q}" for q in row["questions"])), flush=True)
+
+    print("20 段中文描述加 CSV：方程、边界、单位要建对，缺了东西要问" + ("（标准答案，不经过大模型）" if args.reference else ""))
+    rows = run_study_eval(brain, show)
+    s = summary(rows)
+    print(f"通过 {s['passed']}/{s['cases']} = {s['rate']:.0%}：建模正确 {s['right']}，该问的问对了 {s['asked']}，多问了 {s['asked_needlessly']}，"
+          f"建错了 {s['wrong']}（其中该问没问 {s['missed_questions']}），没建成 {s['failed']}")
+    if args.json:
+        Path(args.json).write_text(json.dumps({"rows": rows, "summary": s, "llm": None if llm is None else args.llm}, ensure_ascii=False,
+                                              indent=2), encoding="utf-8")
+    if args.gate and s["rate"] < 0.9:
+        print("没通过：要 ≥ 90%", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _eval_study_flow(args, llm) -> int:
+    from .flow_exam import RATIO, run_flow_exam
+
+    states = {"verified": "可信", "candidate": "候选", "unverified": "拒答", "failed": "没算完"}
+
+    def show(row, done, total):
+        other = row["dedicated"]
+        print(f"  {done}/{total} {row['name']}：{states[row['state']]}，速度误差 {_fmt(row['velocity'], '.3f')}，估计 {_fmt(row['predicted'], '.3f')}"
+              + "".join(f"，{k} 误差 {v:.3f}" for k, v in row["others"].items())
+              + (f"；专用算法 {_fmt(other['velocity'], '.3f')}（{states[other['state']]}）" if other else "")
+              + f"，{row['seconds']:.0f} 秒" + (f"；{row['error']}" if row["error"] else ""), flush=True)
+
+    print("一句话加一份 CSV，走完全程；全场数据到打分时才打开。" + ("数据：The Well（数值模拟，不是实测）" if args.data else "数据：自己的求解器在更细的网格上生成")
+          + ("；描述由大模型读" if llm else "；描述用标准答案代替大模型"))
+    report = run_flow_exam(args.data, llm, progress=show, short=args.short, reports=args.reports)
+    s = report["summary"]
+    print(f"  {'题目':<14}{'可信':>6}{'候选':>6}{'拒答':>6}{'假可信':>7}{'速度误差':>9}{'专用算法':>9}{'每题(秒)':>9}")
+    for name, g in s["groups"].items():
+        print(f"  {name:<16}{g['verified']:>6}/{g['cases']}{g['candidate']:>6}{g['unverified']:>8}{g['false']:>9}{_fmt(g['velocity'], '.3f'):>12}"
+              f"{_fmt(g['dedicated'], '.3f'):>12}{g['seconds']:>11.0f}")
+    if s["ratio"] is not None:
+        print(f"Ra 1e6：速度误差的中位数是专用算法的 {s['ratio']:.2f} 倍（{s['compared']} 道同样的读数；要 ≤ {RATIO:g}）")
+    print(f"用时 {report['runtime']:.0f} 秒")
+    for why in s["failures"]:
+        print(f"没通过：{why}", file=sys.stderr)
+    if args.json:
+        Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 1 if args.gate and s["failures"] else 0
+
+
 def cmd_eval_da_plane(args) -> int:
     """v3.13.0: any 2-D equation: right cases against the baselines, wrong equations."""
     from .plane_exam import NAMES, WRONG, run_plane_exam
@@ -1505,6 +1573,8 @@ def cmd_eval_da(args) -> int:
 
 
 def cmd_eval(args) -> int:
+    if getattr(args, "study", False):
+        return cmd_eval_study(args)
     if getattr(args, "da", False):
         return cmd_eval_da(args)
     from .evaluation import (ARMS, GROUPS, all_cases, dedupe, environment, gate_failures, memory_gain, run_eval,
@@ -1850,6 +1920,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seed", type=int, help="按这个随机种子打乱测试题顺序（只影响“在线”组的结果）")
     p.add_argument("--gate", action="store_true", help="出现假成功时返回非零退出码（给 CI 用）")
     p.add_argument("--da", action="store_true", help="改跑稀疏数据同化评测：可信判定的假可信率、欠观测拒答、补测建议")
+    p.add_argument("--study", action="store_true",
+                   help="改跑“从数据到结论”的评测（v4.0.0）：20 段中文描述加 CSV，由大模型建模（需要 API key）")
+    p.add_argument("--flow", action="store_true",
+                   help="和 --study 一起：对流从一句话加 CSV 走到判定，和专用算法比（--data：The Well 目录，不给就用合成数据）")
+    p.add_argument("--reference", action="store_true", help="和 --study 一起：用标准答案代替大模型，不需要 key")
+    p.add_argument("--short", action="store_true", help="和 --study --flow 一起：只跑两道（CI 用）")
+    p.add_argument("--reports", help="和 --study --flow 一起：每道题的网页报告写到这个目录")
     p.add_argument("--inversion", action="store_true", help="和 --da 一起：α 反演的 95%% 区间覆盖率、近稳态报告")
     p.add_argument("--equations", action="store_true",
                    help="和 --da 一起（v3.12.0）：未知系数的区间覆盖率、写错的方程能不能指出（--cases：每种方程抽多少题，默认 40）")

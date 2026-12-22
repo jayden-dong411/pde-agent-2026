@@ -130,7 +130,9 @@ class _Members:
         fields = {}
         for name in self.names:
             span = max(float(np.ptp(first[name])), float(np.ptp(self.still[name])))
-            fields[name] = first[name] + size * (span or 1.0) * bumps()
+            if span == 0:  # uniform at first (heated from inside, say): the readings tell how large it gets
+                span = float(self.opts.get("_range") or 1.0)
+            fields[name] = first[name] + size * span * bumps()
         quick = m.speed_scale() / m.Ly
         return m.from_physical(fields, w + size * quick * bumps())
 
@@ -409,6 +411,7 @@ def assimilate_flow(problem: PDEProblem, obs: ObservationSet, tol: float | None 
     if opts["time_budget"] is not None:
         opts["_deadline"] = started + float(opts["time_budget"])
     view, observed = check(problem, obs)
+    opts["_range"] = float(np.ptp(obs.values))
     reading = read_flow(view.equation, tuple(view.coefficients), view.components)
     times = np.unique(np.round(obs.times, 12))
     interval = float(np.median(np.diff(times))) if times.size > 1 else float(times[0])

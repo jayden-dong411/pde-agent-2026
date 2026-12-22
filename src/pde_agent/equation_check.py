@@ -80,6 +80,7 @@ class Suspect:
     gain: float = 0.0  # drop of -2 log L with it (score test; the full refit where ``refitted``)
     effect: float = math.nan  # relative change of the field the readings still allow (one std of the amplitude)
     refitted: bool = False
+    shown: str = ""  # how to write the term; empty: looked up
 
     def text(self) -> str:
         within = f" ± {self.sd:.2g}" if math.isfinite(self.sd) else ""
@@ -87,7 +88,7 @@ class Suspect:
             return f"{self.what}：题目给 {self.stated:.4g}，读数更支持 {self.stated + self.amplitude:.4g}{within}"
         if self.kind == "boundary":
             return f"{self.what}：读数更支持加上 {self.amplitude:.3g}{within}"
-        return f"{self.what}：右端加上 ({self.amplitude:.3g}{within})·{_shown(self.name, self.expr)}"
+        return f"{self.what}：右端加上 ({self.amplitude:.3g}{within})·{self.shown or _shown(self.name, self.expr)}"
 
     def to_dict(self) -> dict:
         def number(v):

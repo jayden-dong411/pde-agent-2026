@@ -147,6 +147,10 @@ def cmd_solve(args) -> int:
     return EXIT_CODES[report.status]
 
 
+PLANE_NAMES = {"convection_diffusion_2d": "2D 对流扩散方程", "fisher_kpp_2d": "2D Fisher–KPP 方程",
+               "allen_cahn_2d": "2D Allen–Cahn 方程", "gray_scott": "Gray–Scott 方程（两个未知量，只测 v）"}
+
+
 def cmd_assimilate(args) -> int:
     """Sparse-data assimilation from a problem file and a sensor file (or a generated demo)."""
     import numpy as np
@@ -181,6 +185,10 @@ def cmd_assimilate(args) -> int:
             print("生成 2D Kolmogorov 演示题：128×128 真值先 spin-up 约 10 秒……")
             case = kolmogorov_case(seed=args.seed, sensors=args.sensors, kind=args.layout,
                                    t_final=args.t_final or 2.0)
+        elif args.equation in PLANE_NAMES:
+            from .plane_exam import demo_plane
+
+            case = demo_plane(args.equation, args.seed, 36 if args.sensors is None else args.sensors, args.layout)
         elif args.equation == "burgers":
             case = burgers_case(seed=args.seed, sensors=6 if args.sensors is None else args.sensors, kind=args.layout,
                                 model_error=args.model_error)
@@ -203,7 +211,7 @@ def cmd_assimilate(args) -> int:
         names = {"burgers": "黏性 Burgers", "advection": "周期对流方程", "wave": "波动方程",
                  "convection_diffusion": "对流扩散方程", "fisher_kpp": "Fisher–KPP 方程",
                  "kolmogorov": "2D Kolmogorov 流（Re 1000）",
-                 "rayleigh_benard": "Rayleigh–Bénard 对流（只测浮力）"}
+                 "rayleigh_benard": "Rayleigh–Bénard 对流（只测浮力）", **PLANE_NAMES}
         print(f"演示题（{names.get(args.equation, '热方程')}）写到了 {folder}/problem.json 和 "
               f"sensors.csv（{len(case.obs.sensors())} 个传感器，{args.layout} 布点；真值不写入文件，只用来在最后打分）")
     if not args.problem or not args.obs:
@@ -243,6 +251,8 @@ def cmd_assimilate(args) -> int:
         return _assimilate_agent(args, case, problem, obs, lf_spec, options)
     from .da_agent import DEDICATED
 
+    if problem.dim == 2 and problem.kind not in DEDICATED:
+        return _assimilate_plane(args, case, problem, obs, lf_spec, options)
     if args.method == "ensemble" or problem.kind not in DEDICATED:
         return _assimilate_ensemble(args, case, problem, obs, lf_spec, options)
     if problem.kind == "burgers":
@@ -411,6 +421,10 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
             px, py = report.recommendation.x, report.recommendation.y
             obs = with_sensor_2d(case, obs, px, py, added=step)
             print(f"  （演示：在 (x, y) = ({px:.3g}, {py:.3g}) 从隐藏真值读一组涡量，重新交给 agent）")
+        elif hasattr(case, "with_sensor"):
+            px, py = report.recommendation.x, report.recommendation.y
+            obs = case.with_sensor(obs, (px, py), seed=step)
+            print(f"  （演示：在 (x, y) = ({px:.3g}, {py:.3g}) 从隐藏真值读一组带噪读数，重新交给 agent）")
         elif problem.dim == 1:
             from .da_eval import with_sensor
 
@@ -426,6 +440,8 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
         r = report.result
         np.savez(args.out, x=r.x, t=r.times, w=r.w, lf=r.lf)
         print(f"结果写到了 {args.out}（x、t、w[帧, y, x]、lf）")
+    elif args.out and problem.dim == 2:
+        _save_plane(args.out, report.result)
     elif args.out:
         r = report.result
         std = report.std()
@@ -487,6 +503,54 @@ def _assimilate_ensemble(args, case, problem, obs, lf_spec, options) -> int:
         extra = {name: a for name, a in (("lf", main.lf), ("std", main.std)) if a is not None}
         np.savez(args.out, x=main.x, t=main.times, u=main.u, **extra)
         print(f"{METHOD_NAMES[main.method]}的结果写到了 {args.out}（x、t、u[时间, 位置]" + "".join(f"、{k}" for k in extra) + "）")
+    if args.json:
+        Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 0
+
+
+def _save_plane(path, r) -> None:
+    import numpy as np
+
+    extra = {name: a for name, a in (("lf", r.lf), ("std", r.std)) if a is not None}
+    np.savez(path, x=r.x, y=r.y, t=r.times, u=r.u, components=np.array(r.components), **extra)
+    print(f"结果写到了 {path}（x、y、t、u[时间, 未知量, y, x]" + "".join(f"、{k}" for k in extra) + "）")
+
+
+def _assimilate_plane(args, case, problem, obs, lf_spec, options) -> int:
+    """v3.13.0: any smooth 2-D equation or small system on a periodic box."""
+    from .plane_da import METHODS, assimilate_plane
+
+    names = {"ensemble": "通用二维同化", "interp": "只插值", "lf": "纯低保真"}
+    main_method = {"mfvar": "ensemble"}.get(args.method, args.method)
+    if main_method not in METHODS:
+        print("二维通用方程用 ensemble、interp 或 lf", file=sys.stderr)
+        return 2
+    options = {**options, "question": False, "_progress": lambda stage, text: print(f"  · {text}")}
+    options.pop("method", None)
+    rows, main = [], None
+    try:
+        for method in METHODS if args.compare else [main_method]:
+            result = assimilate_plane(problem, obs, args.tol, method, lf_spec.get("coefficients"), options)
+            row = {"method": method, "obs_misfit": result.obs_misfit, "runtime": result.runtime,
+                   "spread": result.info.get("spread")}
+            if case is not None:
+                row["true_error"] = case.score(result)
+            rows.append(row)
+            if method == main_method:
+                main = result
+    except (ValueError, FloatingPointError) as exc:
+        print(f"同化失败：{exc}", file=sys.stderr)
+        return 1
+    print(f"{len(obs)} 个读数，{len(obs.sensors())} 个传感器")
+    print(f"{'方法':<16}{'观测拟合':>10}{'不确定度':>10}{'耗时(秒)':>10}" + (f"{'读数量的真值误差':>16}{'全部未知量':>12}" if case is not None else ""))
+    for row in rows:
+        line = f"{names[row['method']]:<14}{_fmt(row['obs_misfit'], '.3g'):>12}{_fmt(row['spread'], '.3g'):>14}{row['runtime']:>12.2f}"
+        if case is not None:
+            line += f"{_fmt(row['true_error']['observed'], '.3g'):>18}{_fmt(row['true_error']['space_time'], '.3g'):>16}"
+        print(line)
+    print("不确定度是算法对误差的自估，不能当作可信判定；要判定请加 --agent")
+    if args.out:
+        _save_plane(args.out, main)
     if args.json:
         Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     return 0
@@ -1194,6 +1258,39 @@ def cmd_eval_da_equations(args) -> int:
     return 1 if args.gate and s["failures"] else 0
 
 
+def cmd_eval_da_plane(args) -> int:
+    """v3.13.0: any 2-D equation: right cases against the baselines, wrong equations."""
+    from .plane_exam import NAMES, WRONG, run_plane_exam
+
+    def show(row, done, total):
+        if done % 20 == 0 or done == total:
+            print(f"  {done}/{total}", file=sys.stderr, flush=True)
+
+    report = run_plane_exam(args.cases or 40, progress=show)
+    s = report["summary"]
+    t = s["totals"]
+    print("通用二维同化：误差是全时空、所有未知量合起来的相对 L2 中位数；插值只比有读数的那个未知量")
+    print(f"  {'方程':<34}{'可信':>8}{'假可信':>8}{'达标':>6}{'误差':>8}{'低保真':>8}{'读数量误差':>10}{'插值':>8}{'赢过两个基线':>12}{'每题(秒)':>10}")
+    for family, c in s["right"].items():
+        print(f"  {NAMES[family]:<34}{c['verified']:>4}/{c['cases']}{c['false']:>8}{c['good']:>8}{c['error']:>10.3f}{c['lf']:>10.3f}"
+              f"{c['observed']:>10.3f}{c['interp']:>12.3f}{c['beats']:>10}/{c['cases']}{c['seconds']:>10.1f}")
+    if t["right"]:
+        print(f"  合计可信 {t['verified']}/{t['right']}，假可信 {t['false']}"
+              + (f"（95% 上界 {t['false_upper']:.1%}）" if t["false_upper"] is not None else "")
+              + f"；方程写对却说对不上 {t['alarms']}")
+    print("写错的方程（场至少差 10%）：指出 / 回答分辨不了 / 没发现 / 判可信")
+    for kind, c in s["wrong"].items():
+        print(f"  {WRONG[kind][2]}：{c['pointed_out']}/{c['cases']}，{c['blind']}，{c['missed']}，{c['verified']}，每题 {c['seconds']:.1f} 秒")
+    if t["wrong"]:
+        print(f"  合计指出 {t['pointed_out']}/{t['wrong']} = {t['pointed_out'] / t['wrong']:.1%}，判可信 {t['wrong_verified']}")
+    print(f"用时 {report['runtime']:.0f} 秒，种子 {report['seed']}")
+    for why in s["failures"]:
+        print(f"没通过：{why}", file=sys.stderr)
+    if args.json:
+        Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 1 if args.gate and s["failures"] else 0
+
+
 def cmd_eval_da_calibration(args) -> int:
     from .da_eval import CALIBRATION_FAMILIES, run_calibration
 
@@ -1318,6 +1415,8 @@ def cmd_eval_da(args) -> int:
         return cmd_eval_da_budget(args)
     if getattr(args, "equations", False):
         return cmd_eval_da_equations(args)
+    if getattr(args, "plane", False):
+        return cmd_eval_da_plane(args)
     if getattr(args, "calibration", False):
         return cmd_eval_da_calibration(args)
     if getattr(args, "sensing", False) and not getattr(args, "convection", False):
@@ -1633,11 +1732,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--add", type=int, default=0,
                    help="演示题：判定不可信时，按建议补测几次（从隐藏真值读数），看能否翻成可信")
     p.add_argument("--equation", choices=["heat", "burgers", "advection", "wave", "convection_diffusion",
-                                             "fisher_kpp", "kolmogorov", "rayleigh_benard"],
+                                             "fisher_kpp", "kolmogorov", "rayleigh_benard",
+                                             "convection_diffusion_2d", "fisher_kpp_2d", "allen_cahn_2d", "gray_scott"],
                    default="heat",
                    help="演示题的方程（默认热方程；advection、wave、convection_diffusion、fisher_kpp 走通用集合平滑，"
                         "后两个的求解器是考试用的技能；kolmogorov = 2D 周期 Kolmogorov 流，Re 1000；"
-                        "rayleigh_benard = 对流，只测浮力，默认 64 个传感器）")
+                        "rayleigh_benard = 对流，只测浮力，默认 64 个传感器；最后四个走通用二维同化，默认 36 个传感器）")
     p.add_argument("--data", help="rayleigh_benard 演示题：The Well 的 HDF5 文件（不给就用自己求解器生成的合成文件）")
     p.add_argument("--trajectory", type=int, default=0, help="rayleigh_benard：文件里第几条轨迹（默认 0）")
     p.add_argument("--start", type=float, default=20.0, help="rayleigh_benard：读数从这个时刻之后开始（默认 20）")
@@ -1707,6 +1807,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--inversion", action="store_true", help="和 --da 一起：α 反演的 95%% 区间覆盖率、近稳态报告")
     p.add_argument("--equations", action="store_true",
                    help="和 --da 一起（v3.12.0）：未知系数的区间覆盖率、写错的方程能不能指出（--cases：每种方程抽多少题，默认 40）")
+    p.add_argument("--plane", action="store_true",
+                   help="和 --da 一起（v3.13.0）：任意二维方程的通用同化，误差、判定和写错的方程（--cases：每种方程抽多少题，默认 40）")
     p.add_argument("--burgers", action="store_true", help="和 --da 一起：Burgers 单窗口 vs 滚动窗口")
     p.add_argument("--agent", action="store_true", help="和 --da 一起：agent 自己调度（加密 LF 或请求补测）下的同化评测")
     p.add_argument("--kolmogorov", action="store_true",

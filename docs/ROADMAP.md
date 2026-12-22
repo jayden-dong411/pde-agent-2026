@@ -250,6 +250,8 @@ flowchart TD
 
 验收：至少 2 种没有专用代码的 2D 方程赢过低保真和插值，假可信为 0。其中一种建议用 The Well 的 [Gray–Scott 反应扩散](https://huggingface.co/datasets/polymathic-ai/gray_scott_reaction_diffusion)（每个测试文件 2.65 GB，还没有下载）；不下载就用自己生成的题。
 
+状态（2026-12-22）：已完成。五种没有专用代码的二维方程（对流扩散、Fisher–KPP、Allen–Cahn、Gray–Scott、黏性 Burgers）各 40 道新题：198/200 道同时赢过低保真和插值，88 道可信，0 道假可信（95% 上界 3.3%）；故意写错的 176 道指出 169 道，0 道判可信，1 道网格分辨不了、没算完。没有用 The Well 的 Gray–Scott（云端下载不到）；没有做局地化，因为每个模态都真的算，没有抽样噪声要压。只支持周期边界，v4.0.0 用对流数据验收时还需要上下固壁。详见 CHANGELOG v3.13.0。
+
 #### v4.0.0 从数据到结论
 
 目标：用户给一份 CSV 和一句话描述，agent 走完全程。

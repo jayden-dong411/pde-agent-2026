@@ -88,6 +88,21 @@ def test_an_unknown_coefficient_gets_an_interval(page):
     expect(page.locator("#da-equation")).to_contain_text("95%")
 
 
+def test_any_2d_equation_shows_maps_and_takes_a_sensor(page):
+    page.select_option("#da-eq", "convection_diffusion_2d")
+    expect(page.locator("#da-sensors")).to_have_value("36")
+    _run(page)
+    expect(page.locator("#da-diag")).to_contain_text("留出传感器")
+    maps = page.locator("#da-maps canvas")
+    expect(maps).to_have_count(3)  # low fidelity, answer, std
+    assert "隐藏真值" not in page.inner_text("#da-maps")
+    maps.nth(1).click(position={"x": 31, "y": 47})
+    page.get_by_role("button", name="把你放的 1 个补测并重算").click()
+    expect(page.locator("#da-timeline")).to_contain_text("37 个传感器", timeout=60_000)
+    page.get_by_role("button", name="揭晓隐藏真值").click()
+    expect(maps).to_have_count(5)
+
+
 def test_an_equation_with_robin_ends_is_solved(page):
     page.evaluate("location.hash = '#solve'")
     expect(page.locator("#robin-row")).to_be_hidden()

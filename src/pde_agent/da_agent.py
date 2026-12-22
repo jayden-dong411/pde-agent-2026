@@ -195,7 +195,7 @@ class DAReport:
         if self.window:
             lines.append(f"  判定时间窗：{self.window['text']}")
         for k, r in enumerate(self.rounds, start=1):
-            generic = r.decision.startswith("通用集合平滑")  # its grid is the solver's, its ``loso`` a ratio
+            generic = r.decision.startswith(("通用集合平滑", "通用二维同化"))  # its grid is the solver's, its ``loso`` a ratio
             parts = [f"{'求解网格' if generic else 'LF 网格'} {r.lf_n}", STATE_NAMES.get(r.state, r.state)]
             if r.predicted is not None:
                 parts.append(f"{'误差估计' if generic else '预测误差'} {r.predicted:.3g}")
@@ -284,6 +284,8 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
         return _convection(view, obs, tol, options, memory, say, started, budget, start_lf_n=start_lf_n)
     tol = TOL if tol is None else float(tol)  # None: the default of the problem's own kind (2-D has its own)
     options = dict(options or {})
+    if view.dim == 2:
+        return _plane(view, obs, tol, lf_coefficients, options, memory, say, started, loso)
     method = options.pop("method", None) or "auto"
     question = bool(options.pop("question", True))
     if method not in METHOD_CHOICES:
@@ -490,6 +492,59 @@ def _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, re
                     "rounds": len(rounds), "method": "ensemble", "solver": info["solver"], "n": int(info["n"]),
                     "predicted": predicted, "spread": ev.spread if math.isfinite(ev.spread) else None,
                     "misfit": result.obs_misfit, **_sparsity(obs)})
+    return report
+
+
+def _plane(view, obs, tol, lf_coefficients, options, memory, say, started, loso: bool = True) -> DAReport:
+    """Any smooth 2-D equation or small system on a periodic box (v3.13.0), judged by the same ``generic_verdict``."""
+    from . import generic_verdict as gv
+    from .plane_da import DEFAULTS as PLANE
+    from .plane_da import assimilate_plane
+
+    options.pop("method", None)
+    options.setdefault("solver_tol", min(PLANE["solver_tol"], gv.NUMERICAL_SHARE * tol / gv.NUMERICAL_LEFT / 4))
+    if not loso:
+        options["folds"] = 0
+    result = assimilate_plane(view, obs, tol, "ensemble", lf_coefficients, {**options, "_progress": say})
+    info, ev = result.info, gv.evidence(result, obs, tol)
+    ev.equation = info["equation"]
+    verdict = gv.judge(ev)
+    predicted = ev.predicted if math.isfinite(ev.predicted) else None
+    reasons = [f"二维通用求解器，{info['n']}×{info['n']} 个点；初值修正 {info['modes']} 个模态，方程一共跑了 {info['runs']} 次",
+               *verdict.reasons]
+    if ev.held is not None:
+        reasons.append(f"留出检查：{ev.held['folds']} 组传感器轮流不用，偏差是预期的 {ev.held_ratio:.2f} 倍；"
+                       f"预测误差 {ev.held_error:.3g}；场的不确定度 {ev.spread:.3g}")
+    n = ev.numerics or {}
+    reasons.append(f"求解器误差：网格加密一次变 {n['space']:.2g}（空间），时间步减半变 {n['time']:.2g}（时间）")
+    others = [c for c in result.components if c != info["observed"]]
+    if others:
+        reasons.append(f"{'、'.join(others)} 没有读数，靠方程从 {info['observed']} 的读数推出来；误差估计是所有未知量合起来的")
+    if ev.equation is None:
+        reasons.append("没有检查方程本身：前提是方程、系数和边界写对了")
+    if verdict.state == VERIFIED:
+        action = DONE
+    elif verdict.contradicted:
+        action = MODEL_MISMATCH
+    elif ev.numerical > ev.numerical_limit:
+        action = OUT_OF_BUDGET
+    else:
+        action = REQUEST_SENSOR
+    rounds = [DARound(int(info["n"]), verdict.state, predicted, ev.held_ratio, result.obs_misfit, None,
+                      f"通用二维同化，{info['solver']}")]
+    report = DAReport(view, tol, verdict.state, action, result, verdict, rounds=rounds, reasons=reasons,
+                      lf_n=int(info["n"]), window=verdict_window("generic", t_final=float(view.t_final)),
+                      equation=ev.equation)
+    if action == REQUEST_SENSOR:
+        report.recommendation = gv.next_sensor(result, ev)
+        if report.recommendation is not None:
+            say("sensor", report.recommendation.text())
+    report.runtime = time.perf_counter() - started
+    if memory is not None:
+        memory.add({"signature": view.signature(), "tol": tol, "state": report.state, "action": action, "rounds": 1,
+                    "method": "ensemble", "solver": info["solver"], "n": int(info["n"]), "predicted": predicted,
+                    "spread": ev.spread if math.isfinite(ev.spread) else None, "misfit": result.obs_misfit,
+                    **_sparsity(obs)})
     return report
 
 

@@ -48,6 +48,7 @@ jobs:
           pde-agent eval --da --calibration --family heat --gate
           pde-agent eval --da --calibration --family generic --cases 5 --gate
           pde-agent eval --da --equations --cases 5 --gate
+          pde-agent eval --da --plane --cases 3 --gate
           pde-agent eval --da --schedule --gate
           pde-agent eval --da --inversion --gate
           pde-agent eval --da --burgers --gate

@@ -913,7 +913,10 @@ def well_calibration_specs(folder: str, count: int = CONVECTION_CALIBRATION_CASE
 GENERIC_CALIBRATION_CASES = 40  # per equation
 # Drawn apart from ``generic_exam.random_specs``'s default, which set the thresholds, and from 20_261_223 (cases seeded
 # 10_000 on): that set found one wrong VERIFIED, a rule was added because of it, so it can no longer serve as a test.
-GENERIC_TEST_SEED = 20_261_224
+# 20_261_224 was the v3.11.0 set; v3.12.0 made the verdict ask about the equation too, so it got cases of its own.
+# 20_261_227 found a wrong VERIFIED (3.4 sigma of noise in the reading that mattered most): the margin for luck was
+# widened, so that set is spent too.
+GENERIC_TEST_SEED = 20_261_228
 
 
 def generic_calibration_specs(count: int = GENERIC_CALIBRATION_CASES, seed: int = GENERIC_TEST_SEED,

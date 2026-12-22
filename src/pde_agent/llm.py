@@ -77,7 +77,8 @@ PROBLEM_SCHEMA: dict[str, Any] = {
             },
         },
         "source": {"type": "string"},
-        "boundary": {"type": "string", "enum": ["dirichlet", "periodic"]},
+        "boundary": {"type": "string", "enum": ["dirichlet", "periodic", "neumann", "robin"]},
+        "robin": {"type": "array", "items": {"type": "number"}},  # optional: k at the left and the right end
         "boundary_value": {"type": "string"},
         "initial": {"type": "string"},
         "initial_velocity": {"type": "string"},
@@ -105,7 +106,8 @@ PROBLEM_SCHEMA: dict[str, Any] = {
 # a problem the model proposes for the agent to learn from (``explore.py``): PDEs only, with an exact solution
 PDE_PROBLEM_SCHEMA: dict[str, Any] = {
     **PROBLEM_SCHEMA,
-    "properties": {k: v for k, v in PROBLEM_SCHEMA["properties"].items() if k != "ode"},
+    "properties": {**{k: v for k, v in PROBLEM_SCHEMA["properties"].items() if k not in ("ode", "robin")},
+                   "boundary": {"type": "string", "enum": ["dirichlet", "periodic"]}},
 }
 PROPOSE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -170,7 +172,7 @@ Rules:
 - Write `equation` so that it can be checked: u is the unknown and f the source term, both without arguments; derivatives are written u_t, u_tt, u_x, u_xx, u_y, u_yy, u_xy; exactly one =; every product with *; only x, y, t, pi, E, the functions listed below and the coefficient names you return. Without f, "+ f" is added to the right-hand side.
 - Expressions use x, y, t, pi and sin, cos, tan, exp, log, sqrt, sinh, cosh, tanh, Abs; write powers with **. Use "" for a field that is not given or does not apply.
 - domain: one interval per spatial dimension. t_final: 0 for steady problems.
-- boundary: "dirichlet" (values prescribed on the boundary: g(x, y, t) goes in boundary_value; "" means zero, or the exact solution when one is given) or "periodic".
+- boundary: "dirichlet" (values prescribed on the boundary: g(x, y, t) goes in boundary_value; "" means zero, or the exact solution when one is given), "periodic", or in 1-D also "neumann" (the derivative along the outward normal u_n is prescribed: u_n = g; an insulated end is g = 0; u_n = -u_x at the left end and u_x at the right end) and "robin" (u_n + k*u = g with k >= 0, for example an end that loses heat to its surroundings; put [k at the left end, k at the right end] in robin). For two different values of g at the two ends write the straight line through them in x.
 - source: the right-hand side f of L(u) = f, "0" if there is none. Move every term that does not involve u to the source.
 - exact: only when the user states the exact solution.
 - notes: the assumptions you made, in Chinese.
@@ -272,6 +274,7 @@ def problem_from_reply(data: dict[str, Any]) -> PDEProblem | ODEProblem:
         coefficients={c["name"]: c["value"] for c in data.get("coefficients", [])},
         source=_blank(data.get("source", "")) or "0",
         boundary=data.get("boundary", "dirichlet"),
+        robin=tuple(data.get("robin") or (1.0, 1.0)) if data.get("boundary") == "robin" else None,
         boundary_value=_blank(data.get("boundary_value", "")),
         initial=_blank(data.get("initial", "")),
         initial_velocity=_blank(data.get("initial_velocity", "")),

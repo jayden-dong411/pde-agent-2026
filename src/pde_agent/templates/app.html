@@ -458,6 +458,9 @@ th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 #da-player input[type=range] { flex: 1 1 200px; width: auto; min-width: 160px; height: auto; padding: 0; border: 0; background: none; box-shadow: none; accent-color: var(--accent); }
 #da-player #da-t { font-family: var(--mono); font-size: 12px; min-width: 120px; }
 .da-hover { position: fixed; z-index: 50; pointer-events: none; padding: 8px 10px; border-radius: 10px; font: 12px/1.5 var(--mono); background: var(--glass-dialog); border: 1px solid var(--glass-rim); box-shadow: var(--glass-shadow); max-width: 260px; }
+.da-equation { display: flex; flex-direction: column; gap: 8px; }
+.da-equation h3 { margin: 6px 0 0; font-size: 14px; }
+.da-equation td:first-child { overflow-wrap: anywhere; }
 .da-reveal, .da-compare { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: var(--r-inner); background: var(--soft); border: 1px solid var(--soft-line); }
 .da-reveal .go { align-self: flex-start; height: 40px; padding: 0 20px; }
 .da-score { display: flex; flex-direction: column; gap: 8px; }
@@ -668,6 +671,8 @@ y2' = -y1</textarea>
               <select id="boundary">
                 <option value="dirichlet">Dirichlet</option>
                 <option value="periodic">周期</option>
+                <option value="neumann">Neumann（给法向导数）</option>
+                <option value="robin">Robin（u_n + k·u = g）</option>
               </select>
             </div>
             <div class="field">
@@ -689,6 +694,11 @@ y2' = -y1</textarea>
               <label for="exact">精确解 <span>· 可选</span></label>
               <input type="text" id="exact">
             </div>
+          </div>
+
+          <div class="field hidden" id="robin-row">
+            <label for="robin">Robin 系数 k <span>· 左端, 右端；u_n 是朝外的法向导数</span></label>
+            <input type="text" id="robin" value="1, 1" spellcheck="false">
           </div>
 
           <div class="field" id="equation-row">
@@ -748,7 +758,7 @@ y2' = -y1</textarea>
       </div>
 
       <div class="composer-foot">
-        <button class="go" id="go" type="button">
+        <button class="go" id="go" type="button" disabled>
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 2.5v11l9-5.5-9-5.5z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
           <span>求解</span>
         </button>
@@ -881,6 +891,8 @@ y2' = -y1</textarea>
       <div class="field"><label for="da-seed">种子</label><input type="number" id="da-seed" value="0" min="0" max="9999"></div>
       <div class="field hidden" id="da-me-row"><label for="da-me">黏性误差</label>
         <select id="da-me"><option value="0">无（模型准确）</option><option value="0.3" selected>+30%</option><option value="-0.3">−30%</option></select></div>
+      <div class="field hidden" id="da-told-row"><label for="da-told">告诉 agent 的系数</label>
+        <select id="da-told"><option value="right" selected>准确值</option><option value="off">写错：大 1.5 倍</option><option value="unknown">不确定，让它反演</option></select></div>
       <div class="field hidden" id="da-steady-row"><label for="da-steady">读数时段</label>
         <label class="check"><input type="checkbox" id="da-steady"> 只在接近稳态时读（t ∈ (10, 12]）</label></div>
       <div class="field hidden" id="da-ra-row"><label for="da-ra">Rayleigh 数</label>
@@ -895,6 +907,10 @@ y2' = -y1</textarea>
         <textarea id="da-problem" spellcheck="false" placeholder='{"problem": {"kind": "heat", "domain": [[0, 1]], "t_final": 0.5, "coefficients": {"alpha": 0.05}, "initial": "sin(pi*x)", "boundary_value": "0"}}'></textarea></div>
       <div class="field"><label for="da-csv">读数 CSV <span>· 表头 x,t,value[,sigma]（2D 为 x,y,t,value[,sigma]）</span></label>
         <textarea id="da-csv" spellcheck="false" placeholder="x,t,value,sigma&#10;0.25,0.1,0.61,0.01&#10;…"></textarea></div>
+      <div class="field"><label for="da-unknown">不确定的系数 <span>· 可不填；题目里写猜测值，最多 3 个</span></label>
+        <input type="text" id="da-unknown" spellcheck="false" autocomplete="off" placeholder="例如 c, D"></div>
+      <div class="field"><label for="da-candidates">候选方程 <span>· 可不填；每行一个，比较哪个更符合读数</span></label>
+        <textarea id="da-candidates" class="short" rows="3" spellcheck="false" placeholder="u_t = D*u_xx&#10;u_t + c*u_x = D*u_xx"></textarea></div>
       <div class="da-controls" style="grid-column: 1 / -1">
         <button type="button" class="plain-btn" id="da-fill-sample">填入示例：热方程</button>
         <button type="button" class="plain-btn" id="da-fill-any">填入示例：对流方程</button>
@@ -906,7 +922,7 @@ y2' = -y1</textarea>
       <div class="field" id="da-tol-field"><label for="da-tol">精度要求 <span id="da-tol-note">· 全时空相对 L2</span></label><input type="number" id="da-tol" value="0.1" min="0.001" max="1" step="0.01"></div>
       <div class="field" id="da-budget-field"><label for="da-budget">预算</label>
         <select id="da-budget"><option value="1">1 轮</option><option value="2">2 轮</option><option value="3" selected>3 轮</option><option value="4">4 轮</option><option value="6">6 轮</option></select></div>
-      <button type="button" class="go" id="da-go">交给 agent 同化</button>
+      <button type="button" class="go" id="da-go" disabled>交给 agent 同化</button>
       <button type="button" class="plain-btn hidden" id="da-cancel">取消</button>
     </div>
     <p class="status hidden" id="da-status" role="status"></p>
@@ -918,6 +934,7 @@ y2' = -y1</textarea>
       <div class="da-step hidden" id="da-step"></div>
       <div class="da-compare hidden" id="da-rounds"></div>
       <div class="da-diag" id="da-diag"></div>
+      <div class="da-equation hidden" id="da-equation"></div>
       <div class="stats" id="da-stats"></div>
       <div class="da-sec"><h3>过程</h3><span class="hint">鼠标停在图上看数值</span></div>
       <div class="da-formula hidden" id="da-formula"></div>
@@ -1075,7 +1092,8 @@ function updateEquation() {
   let form = eq ? eq.form : (typed ? `${typed}（新方程，求解时可以让大模型学）` : `${$("kind").value}（还不会：填上方程，求解时可以让大模型学）`);
   if (eq && dims === 1) form = form.replace(/\((\w+_xx) \+ \w+_yy\)/, "$1").replace(/\s*\+\s*\w+_yy/, "");
   $("formula").replaceChildren(...(eq ? formula(form) : [form]));
-  const bc = $("boundary").value === "periodic" ? "周期" : "Dirichlet";
+  const bc = { periodic: "周期", neumann: "Neumann", robin: "Robin" }[$("boundary").value] || "Dirichlet";
+  $("robin-row").classList.toggle("hidden", $("boundary").value !== "robin");
   $("eq-tag").textContent = `${$("kind").value} · ${["一", "二", "三"][dims - 1] || dims}维 · ${bc}`;
   const vars = ["x", "y", "z"];
   const parts = domain.map((d, i) => `${vars[i]} ∈ [${d[0]}, ${d[1]}]`);
@@ -1095,7 +1113,7 @@ function showConditions(timeDependent) {
   const exact = $("exact").value.trim();
   const rows = [["源项 f", $("source").value.trim() || "0"]];
   if (timeDependent) rows.push(["初值", $("initial").value.trim() || (exact ? null : "（没填）")]);
-  if ($("boundary").value !== "periodic") rows.push(["边界值", $("boundary_value").value.trim() || (exact ? null : "0")]);
+  if ($("boundary").value !== "periodic") rows.push([{ neumann: "边界上的 u_n", robin: "u_n + k·u" }[$("boundary").value] || "边界值", $("boundary_value").value.trim() || (exact ? null : "0")]);
   if ($("kind").value === "wave") rows.push(["初速度", $("initial_velocity").value.trim() || (exact ? null : "0")]);
   rows.push(["精确解", exact || "（没有，用 Richardson 估计误差）"]);
   $("conds").replaceChildren(...rows.flatMap(([k, v]) => [
@@ -1151,6 +1169,7 @@ function fillForm(p) {
   if (![...$("kinds").options].some((o) => o.value === p.kind)) $("kinds").append(el("option", { value: p.kind }));
   $("kind").value = p.kind;
   $("boundary").value = p.boundary;
+  $("robin").value = (p.robin || [1, 1]).join(", ");
   $("domain").value = p.domain.map((d) => d.join(", ")).join("; ");
   $("t_final").value = p.t_final ?? "";
   $("coefficients").value = Object.entries(p.coefficients || {}).map(([k, v]) => `${k} = ${v}`).join(", ");
@@ -1183,6 +1202,10 @@ function readForm() {
   const problem = { kind: $("kind").value.trim(), boundary: $("boundary").value, domain,
     coefficients: readCoefficients(), t_final: t ? Number(t) : null };
   for (const f of FIELDS) problem[f] = $(f).value.trim();
+  if (problem.boundary === "robin") {
+    problem.robin = $("robin").value.split(/[,，\s]+/).filter(Boolean).map(Number);
+    if (problem.robin.length !== 2 || problem.robin.some((k) => !(k >= 0) || !isFinite(k))) throw new Error("Robin 系数要两个不小于 0 的数，例如 1, 1");
+  }
   const preset = info.examples.find((e) => e.name === $("preset").value);
   if (preset) { problem.name = preset.name; problem.description = preset.title; }
   return problem;
@@ -2015,6 +2038,7 @@ function syncDaControls() {
   if (isDemo) {
     $("da-me-row").classList.toggle("hidden", eq !== "burgers");
     $("da-steady-row").classList.toggle("hidden", eq !== "inversion");
+    $("da-told-row").classList.toggle("hidden", !DA_GENERIC.includes(eq));
     $("da-ra-row").classList.toggle("hidden", !rb);
     $("da-closure-row").classList.toggle("hidden", !rb);
     $("da-sensing-row").classList.toggle("hidden", !rb);
@@ -2388,15 +2412,18 @@ function daChecks(r) {
   if (rep.verdict && rep.verdict.generic) {
     const e = rep.verdict;
     return [
-      { name: "误差估计", value: fmt(e.predicted), need: `≤ ${fmt(rep.tol / 2)}（可信）/ ≤ ${fmt(rep.tol)}（候选）`, pass: ok(e.predicted, rep.tol / 2),
-        warn: ok(e.predicted, rep.tol), why: "集合离散度（留出检查偏大时按倍数放大）加上求解器自身的误差" },
+      { name: "误差估计", value: fmt(e.predicted), need: `≤ ${fmt(2 * rep.tol)}（再大就拒答）`, pass: ok(e.predicted, 2 * rep.tol),
+        why: "集合离散度（留出检查偏大时按倍数放大）加上求解器自身的误差" },
+      { name: "误差上限", value: fmt(e.ceiling), need: `≤ ${fmt(rep.tol)}`, pass: ok(e.ceiling, rep.tol),
+        why: "噪声运气不好时误差可能到多大：离散度的 2.5 倍，加上求解器误差" },
       { name: "留出传感器", value: e.held_ratio === null ? "没有可留出的" : `${fmt(e.held_ratio)}σ`, need: `≤ ${fmt(e.held_limit)}σ`, pass: ok(e.held_ratio, e.held_limit),
         why: "轮流去掉一组传感器重做，看漏掉的读数差多少；σ 是集合自己预期的误差加噪声" },
       { name: "留出预测误差", value: e.held_error === null ? "没有可留出的" : fmt(e.held_error), need: `≤ ${fmt(e.held_error_limit)}`, pass: ok(e.held_error, e.held_error_limit),
         why: "去掉一组传感器后还能不能大致定出这个场；太大时上一行通过也说明不了什么" },
       { name: "读数拟合", value: `${fmt(e.misfit)}σ`, need: `≤ ${fmt(e.misfit_limit)}σ`, pass: ok(e.misfit, e.misfit_limit), why: "≈1 说明拟合到噪声水平；上限随读数个数变化" },
       { name: "求解器误差", value: fmt(e.numerical), need: `≤ ${fmt(e.numerical_limit)}`, pass: ok(e.numerical, e.numerical_limit),
-        why: e.space !== null && e.space !== undefined ? `网格和时间步各加密一次：空间 ${fmt(e.space)}，时间 ${fmt(e.time)}` : "求解器不接受步长上限，只能把网格加密一倍量总的误差" }];
+        why: e.space !== null && e.space !== undefined ? `网格和时间步各加密一次：空间 ${fmt(e.space)}，时间 ${fmt(e.time)}` : "求解器不接受步长上限，只能把网格加密一倍量总的误差" },
+      ...daEquationRow(rep)];
   }
   if (rep.verdict) {
     const e = rep.verdict;
@@ -2410,11 +2437,44 @@ function daChecks(r) {
         pass: e.r_star >= e.r_need, warn: e.r_star >= 0.5 * e.r_need,
         why: "在当前传感器布局与先验下能稳定反演的模态数（Identifiability before Optimization）" });
     }
-    return rows;
+    return [...rows, ...daEquationRow(rep)];
   }
   const last = (rep.rounds || [])[rep.rounds.length - 1] || {};
   return [{ name: "读数拟合", value: `${fmt(last.misfit)}σ`, need: "≈ 1", pass: ok(last.misfit, 2),
     why: "这种专用算法没有误差估计：只能看读数拟合，所以最多判“候选”" }];
+}
+
+// v3.12.0: is the stated equation the right one? "ok", "wrong", "blind" (the readings could not tell) or "unchecked"
+function daEquationRow(rep) {
+  const q = rep.equation;
+  if (!q) return [];
+  const blind = q.state === "blind" || (q.state === "ok" && q.allowed !== null);
+  return [{ name: "方程检查", value: q.state === "ok" || q.state === "blind" ? (q.allowed === null ? "分辨不了" : fmt(q.allowed)) : q.name,
+    need: blind ? `≤ ${fmt(q.limit)}` : "没有发现写错", pass: q.state === "ok", warn: q.state === "blind" || q.state === "unchecked",
+    why: q.state === "wrong" ? "有一种改法让读数的拟合好得多，说明题目的方程、系数或边界写错了"
+      : "方程缺项、系数或边界不准，但读数看不出来时，场最多会差多少" }];
+}
+
+function renderEquation(r) {  // what the check found, the estimated coefficients, the candidates side by side
+  const box = $("da-equation"), q = r.report && r.report.equation, est = r.report && r.report.estimate, cmp = r.comparison, parts = [];
+  const table = (head, rows) => el("div", { class: "table-wrap" }, el("table", {},
+    el("thead", {}, el("tr", {}, ...head.map((h) => el("th", {}, h)))),
+    el("tbody", {}, ...rows.map((row) => el("tr", {}, ...row.map((c) => el("td", {}, c)))))));
+  const range = (c) => `[${c.closed[0] ? "" : "≤ "}${fmt(c.interval[0], 4)}, ${c.closed[1] ? "" : "≥ "}${fmt(c.interval[1], 4)}]`;
+  if (est) parts.push(el("h3", {}, "反演出的系数"), table(["系数", "猜测值", "估计值", "95% 区间", "判断"],
+    est.coefficients.map((c) => [GREEK[c.name] || c.name, fmt(c.guess), fmt(c.value, 4), range(c), DA_STATES[c.state][0]])));
+  if (q && q.state === "wrong") {
+    const named = q.suspects.filter((s) => s.gain > 0 && s.gain >= q.suspects[0].gain - q.close).slice(0, 3);
+    parts.push(el("h3", {}, "方程可能错在哪"), table(["最符合读数的改法", "改善（−2 log L 下降）"], named.map((s) => [s.text, fmt(s.gain)])));
+  }
+  if (cmp) {
+    const best = cmp.fits.length ? cmp.fits[0].bic : 0;
+    parts.push(el("h3", {}, "候选方程比较"), table(["方程", "BIC 差（0 最好）", "读数拟合", "系数"],
+      cmp.fits.map((f) => [f.equation, fmt(f.bic - best), `${fmt(f.misfit)}σ`, f.coefficients.map((c) => `${GREEK[c.name] || c.name} = ${fmt(c.value)}`).join("，")])),
+      el("p", { class: "hint" }, [...Object.entries(cmp.failed).map(([k, v]) => `${k}：没法比较，${v}`), cmp.text.split("\n").pop().trim()].join("。")));
+  }
+  box.replaceChildren(...parts);
+  box.classList.toggle("hidden", !parts.length);
 }
 
 function daConclusion(r) {
@@ -2433,6 +2493,7 @@ function daConclusion(r) {
   const rec = rep.recommendation;
   const next = rep.action === "done" ? "下一步：不用再做什么。"
     : rep.action === "refine_lf" ? "下一步：加密低保真模型再算一轮。"
+    : rep.action === "model_mismatch" && rep.equation && rep.equation.state === "wrong" ? "下一步：按下面列出的改法核对方程、系数和边界，改完再算一次。"
     : rep.action === "model_mismatch" ? "下一步：检查物理参数或模型：现在的低保真解释不了读数。"
     : rec ? `下一步：在 ${rec.y !== undefined && rec.y !== null ? `(${fmt(rec.x)}, ${fmt(rec.y)})` : `x = ${fmt(rec.x)}`} 补一个传感器${rec.why ? `（${rec.why}）` : ""}。`
     : `下一步：${DA_ACTIONS[rep.action] || rep.action}。`;
@@ -2996,6 +3057,7 @@ function daShow(r, keepView = false) {
     if (!keepView) da.frame = (r.kind === "rayleigh_benard" || !sameKind) ? r.frames.length - 1 : Math.min(da.frame ?? r.frames.length - 1, r.frames.length - 1);
     slider.value = String(da.frame);
   }
+  renderEquation(r);
   renderReveal(r);
   renderSandbox(r);
   renderCompare(r);
@@ -3012,13 +3074,14 @@ async function daRun(added = 0, prevSaved = null, restorePending = null) {
   const body = { source: da.source, tol: $("da-tol").value, budget: Number($("da-budget").value) };
   if (da.source === "demo") {
     body.demo = { equation: $("da-eq").value, layout: $("da-layout").value, sensors: Number($("da-sensors").value),
-      seed: Number($("da-seed").value), model_error: Number($("da-me").value), steady: $("da-steady").checked,
+      seed: Number($("da-seed").value), model_error: Number($("da-me").value), steady: $("da-steady").checked, told: $("da-told").value,
       ra: Number($("da-ra").value), closure: $("da-closure").value, sensing: $("da-sensing").value };
     body.added = da.added;
   } else {
     body.problem = $("da-problem").value; body.csv = $("da-csv").value;
     body.inversion = $("da-data-inv").checked;
     body.learn = $("da-learn").checked;
+    body.unknown = $("da-unknown").value; body.candidates = $("da-candidates").value;
   }
   $("da-go").disabled = true;
   $("da-cancel").classList.remove("hidden");
@@ -3097,8 +3160,9 @@ function setupAssim() {
     daReset();
     syncDaControls();
   });
-  for (const id of ["da-layout", "da-sensors", "da-seed", "da-me", "da-steady", "da-ra", "da-closure", "da-sensing"]) $(id).addEventListener("change", daReset);
+  for (const id of ["da-layout", "da-sensors", "da-seed", "da-me", "da-told", "da-steady", "da-ra", "da-closure", "da-sensing"]) $(id).addEventListener("change", daReset);
   $("da-go").addEventListener("click", () => { if (da.running) return; daReset(); daRun(); });
+  $("da-go").disabled = false;
   $("da-cancel").addEventListener("click", async () => {
     if (!da.jobId) return;
     $("da-cancel").disabled = true;
@@ -3177,7 +3241,7 @@ async function init() {
     const ex = info.examples.find((e) => e.name === $("preset").value);
     if (ex) { fillForm(ex.problem); setTol(ex.tol); }
   });
-  for (const id of ["kind", "boundary", "domain", "t_final", "coefficients", ...FIELDS, ...ODE_FIELDS]) $(id).addEventListener("input", updateEquation);
+  for (const id of ["kind", "boundary", "robin", "domain", "t_final", "coefficients", ...FIELDS, ...ODE_FIELDS]) $(id).addEventListener("input", updateEquation);
   $("fam-pde").addEventListener("click", () => { $("preset").value = ""; setFamily("pde"); });
   $("fam-ode").addEventListener("click", () => { $("preset").value = ""; setFamily("ode"); });
   document.querySelectorAll(".tol button").forEach((b) => b.addEventListener("click", () => setTol(b.dataset.tol)));
@@ -3191,6 +3255,7 @@ async function init() {
   $("tab-text").addEventListener("click", () => setMode("text"));
   $("go").addEventListener("click", run);
   $("cancel").addEventListener("click", cancelJob);
+  $("go").disabled = false;  // disabled in the page until its handler is there
   if (info.examples.length) { $("preset").value = info.examples[0].name; $("preset").dispatchEvent(new Event("change")); }
   else updateEquation();
   setupChat();

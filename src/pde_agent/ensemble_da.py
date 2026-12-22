@@ -78,8 +78,8 @@ RUNAWAY = 100.0  # a member beyond this many times the field's scale counts as b
 
 def check(problem: PDEProblem, obs: ObservationSet) -> PDEProblem:
     view = problem.for_solver()  # an assimilator never sees the exact solution
-    if view.dim != 1 or not view.time_dependent or view.boundary not in ("dirichlet", "periodic"):
-        raise ValueError("通用同化只支持一维时变方程，边界是 dirichlet 或 periodic")
+    if view.dim != 1 or not view.time_dependent or view.boundary not in ("dirichlet", "periodic", "neumann", "robin"):
+        raise ValueError("通用同化只支持一维时变方程，边界是 dirichlet、periodic、neumann 或 robin")
     if view.components is not None:
         raise ValueError("通用同化只支持单个未知量的方程")
     if obs.dim != 1 or obs.times is None:
@@ -134,12 +134,15 @@ def correction_basis(x: np.ndarray, boundary: str, modes: int) -> tuple[np.ndarr
     """``(basis[mode, node], size[mode])``: the shapes the initial correction is made of and their relative prior std.
 
     Sines that vanish at the ends for Dirichlet data; a constant, sines and cosines up to the same wavenumber on a
-    periodic interval."""
+    periodic interval; a constant and cosines where the boundary data leave u free (v3.12.0)."""
     s = (x - x[0]) / (x[-1] - x[0])
     if boundary == "periodic":
         k = np.arange(1, max(1, modes // 2) + 1)
         angle = 2 * math.pi * np.outer(k, s)
         return np.vstack([np.ones_like(s), np.sin(angle), np.cos(angle)]), np.concatenate([[1.0], 1.0 / k, 1.0 / k])
+    if boundary in ("neumann", "robin"):
+        k = np.arange(1, max(2, modes))
+        return np.vstack([np.ones_like(s), np.cos(math.pi * np.outer(k, s))]), np.concatenate([[1.0], 1.0 / k])
     k = np.arange(1, modes + 1)
     return np.sin(math.pi * np.outer(k, s)), 1.0 / k
 
@@ -496,7 +499,7 @@ def refine_initial(x: np.ndarray, u: np.ndarray, fine: np.ndarray, periodic: boo
 
 def interpolate(view: PDEProblem, obs: ObservationSet, x: np.ndarray, times: np.ndarray) -> np.ndarray:
     """The readings alone, interpolated in x (with the boundary data, or around the period) and then in t."""
-    if view.boundary != "periodic":
+    if view.boundary == "dirichlet":
         return _interp(SimpleNamespace(problem=view, obs=obs, x=x, times=times))
     levels = np.unique(np.round(obs.times, 12))
     length = x[-1] - x[0]
@@ -505,7 +508,9 @@ def interpolate(view: PDEProblem, obs: ObservationSet, x: np.ndarray, times: np.
         now = np.abs(obs.times - t) <= 1e-12 * max(1.0, abs(t))
         xs, first = np.unique(obs.coords[now, 0], return_index=True)
         ys = obs.values[now][first]
-        frames.append(np.interp(x, np.concatenate([xs - length, xs, xs + length]), np.tile(ys, 3)))
+        if view.boundary == "periodic":
+            xs, ys = np.concatenate([xs - length, xs, xs + length]), np.tile(ys, 3)
+        frames.append(np.interp(x, xs, ys))  # beyond the outer sensors of a free end: constant
     frames = np.array(frames)
     return np.stack([np.interp(times, levels, frames[:, i]) for i in range(x.size)], axis=1)
 

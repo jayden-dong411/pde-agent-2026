@@ -156,8 +156,8 @@ def test_usage_only_chunks_and_failed_log_do_not_break_reply(tmp_path, caplog):
 
 def test_schema_errors():
     assert schema_errors(HEAT_REPLY, PROBLEM_SCHEMA) == []
-    errors = schema_errors({**HEAT_REPLY, "boundary": "neumann", "coefficients": [{"name": "a"}]}, PROBLEM_SCHEMA)
-    assert "reply.boundary must be one of ['dirichlet', 'periodic']" in errors
+    errors = schema_errors({**HEAT_REPLY, "boundary": "reflecting", "coefficients": [{"name": "a"}]}, PROBLEM_SCHEMA)
+    assert "reply.boundary must be one of ['dirichlet', 'periodic', 'neumann', 'robin']" in errors
     assert "reply.coefficients[0].value is missing" in errors
     assert schema_errors({**HEAT_REPLY, "t_final": True}, PROBLEM_SCHEMA) == ["reply.t_final must be a number"]
 

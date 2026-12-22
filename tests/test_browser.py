@@ -43,6 +43,7 @@ def page(browser, tmp_path):
     tab.on("pageerror", lambda exc: problems.append(str(exc)))
     tab.on("console", lambda m: problems.append(m.text) if m.type == "error" else None)
     tab.goto(f"http://127.0.0.1:{server.server_address[1]}/#assim")
+    expect(tab.locator("#da-go")).to_be_enabled()  # the page fills its forms when it is ready: a choice made before is lost
     yield tab
     tab.close()
     server.shutdown()
@@ -69,6 +70,38 @@ def test_an_equation_without_a_method_of_its_own_gets_a_verdict(page):
     assert "隐藏真值误差" not in page.inner_text("#da-stats")
 
 
+def test_a_wrong_coefficient_is_pointed_out(page):
+    page.select_option("#da-eq", "advection")
+    page.fill("#da-sensors", "6")
+    page.select_option("#da-told", "off")
+    _run(page)
+    expect(page.locator("#da-badge")).not_to_contain_text("可信")
+    expect(page.locator("#da-equation")).to_contain_text("c")
+    expect(page.locator("#da-diag")).to_contain_text("方程")
+
+
+def test_an_unknown_coefficient_gets_an_interval(page):
+    page.select_option("#da-eq", "advection")
+    page.fill("#da-sensors", "6")
+    page.select_option("#da-told", "unknown")
+    _run(page)
+    expect(page.locator("#da-equation")).to_contain_text("95%")
+
+
+def test_an_equation_with_robin_ends_is_solved(page):
+    page.evaluate("location.hash = '#solve'")
+    expect(page.locator("#robin-row")).to_be_hidden()
+    page.select_option("#boundary", "robin")
+    expect(page.locator("#robin-row")).to_be_visible()
+    page.fill("#kind", "heat")
+    page.fill("#t_final", "0.2")
+    page.fill("#coefficients", "alpha = 0.5")
+    page.fill("#exact", "cos(x) * exp(-0.5*t)")
+    page.click("#go")
+    expect(page.locator("#go")).to_be_enabled(timeout=60_000)
+    expect(page.locator("#error")).to_be_hidden()
+
+
 def test_my_own_equation_and_readings(page):
     page.click("#da-tab-data")
     page.click("#da-fill-any")
@@ -90,3 +123,26 @@ def test_an_equation_nobody_can_solve_says_so(page):
 def test_the_heat_demo_still_works(page):
     _run(page)
     expect(page.locator("#da-diag")).to_contain_text("留一传感器")
+
+
+def test_the_run_button_waits_until_the_page_is_ready(browser, tmp_path):
+    """Handlers are attached once /api/info has answered: a click before that was lost without a word."""
+    server = make_server(AppState(PDEAgent(home=tmp_path), "deepseek"), port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    tab = browser.new_page()
+    held = []
+    tab.route("**/api/info", lambda route: held.append(route))
+    try:
+        tab.goto(f"http://127.0.0.1:{server.server_address[1]}/#assim", wait_until="domcontentloaded")
+        expect(tab.locator("#da-go")).to_be_disabled()
+        expect(tab.locator("#go")).to_be_disabled()
+        tab.wait_for_timeout(300)
+        assert held
+        for route in held:
+            route.continue_()
+        expect(tab.locator("#da-go")).to_be_enabled()
+        expect(tab.locator("#go")).to_be_enabled()
+    finally:
+        tab.close()
+        server.shutdown()
+        server.server_close()

@@ -91,12 +91,29 @@ def _da_demo(demo: dict):
         return heat_case(seed=seed, sensors=sensors, kind=layout, t_final=12.0 if steady else 0.5,
                          read_from=10.0 if steady else 0.0, alpha_guess=0.1)
     if equation in GENERIC_DEMOS:  # v3.11.0: equations without an assimilation method of their own
-        from .generic_exam import demo_case
+        from .generic_exam import demo_case, misinformed
 
-        return demo_case(equation, seed, sensors, layout)
+        told = demo.get("told", "right")
+        if told not in ("right", "off", "unknown"):
+            raise ValueError("告诉 agent 的系数只能是 right、off、unknown")
+        case = demo_case(equation, seed, sensors, layout)
+        return case if told == "right" else misinformed(case)  # v3.12.0: a wrong coefficient, or a guess of it
     if equation != "heat":
         raise ValueError(f"方程只能是 heat、burgers、kolmogorov、rayleigh_benard、inversion 或 {'、'.join(GENERIC_DEMOS)}")
     return heat_case(seed=seed, sensors=sensors, kind=layout)
+
+
+def _words(value, separator: str, what: str, most: int) -> list[str]:
+    """The parts of a text field, or a list as it is."""
+    if value in (None, ""):
+        return []
+    parts = re.split(separator, value) if isinstance(value, str) else value
+    if not isinstance(parts, list) or not all(isinstance(p, str) and len(p) <= 300 for p in parts):
+        raise RequestError(f"{what}要是文字")
+    parts = [p.strip() for p in parts if p.strip()]
+    if len(parts) > most:
+        raise RequestError(f"{what}最多 {most} 个")
+    return parts
 
 
 DA_FRAMES = 9  # time levels drawn: t = 0 and up to 8 of the reading times
@@ -860,34 +877,51 @@ class AppState:
                     return inversion_json(invert_alpha(problem, obs), obs, case, problem)
                 except (ValueError, FloatingPointError) as exc:
                     raise RequestError(f"反演失败：{exc}") from exc
+            if is_demo:
+                told = (payload.get("demo") or {}).get("told")
+                unknown = list(problem.coefficients) if told == "unknown" and problem.kind in GENERIC_DEMOS else []
+                rivals: list[str] = []
+            else:
+                unknown = _words(payload.get("unknown"), r"[\s,，、;；]+", "未知系数", 3)
+                rivals = _words(payload.get("candidates"), r"[\r\n]+", "候选方程", 6)
+            comparison = None
             try:
+                if rivals:
+                    from .equation_check import compare_equations
+
+                    self.agent._emit("equation", f"用同一组读数比较 {len(rivals)} 个候选方程……")
+                    comparison = compare_equations(self.agent.equations.complete(problem), obs, rivals).to_dict()
                 if is_demo and problem.kind in SKILL_DEMOS:
-                    report = self._assimilate_exam_skill(case, tol, options)
+                    report = self._assimilate_exam_skill(case, tol, options, unknown)
                 else:
                     report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options,
-                                                   learn=bool(payload.get("learn")) and not is_demo)
+                                                   learn=bool(payload.get("learn")) and not is_demo,
+                                                   unknown=unknown or None)
             except (ValueError, FloatingPointError) as exc:
                 raise RequestError(f"同化失败：{exc}") from exc
             if problem.kind == "rayleigh_benard":
                 return da_report_json_convection(report, obs, case)
             if problem.kind == "kolmogorov":
                 return da_report_json_2d(report, obs, case)
-            return da_report_json(report, obs, case)
+            out = da_report_json(report, obs, case)
+            if comparison is not None:
+                out["comparison"] = comparison
+            return out
         finally:
             self.agent.progress = prev_progress
             self._da_lock.release()
 
-    def _assimilate_exam_skill(self, case, tol: float | None, options: dict):
+    def _assimilate_exam_skill(self, case, tol: float | None, options: dict, unknown=()):
         """A demo of an equation the agent has no built-in solver for: the solver is one of the exam's learned skills,
         examined and run like the user's own but kept out of the user's skill library."""
         from .da_agent import assimilate_with_agent
         from .generic_exam import shared_registry
 
         self.agent._emit("setup", "正在让这个方程的技能考试（第一次约 5 秒）……")
-        registry, _ = shared_registry()
+        registry, equations = shared_registry()
         return assimilate_with_agent(case.problem, case.obs, tol, lf_coefficients=case.lf_coefficients, options=options,
                                      memory=self.agent.da_memory, emit=self.agent._emit, registry=registry,
-                                     time_order=case.time_order)
+                                     time_order=case.time_order, equations=equations, unknown=unknown or None)
 
     @staticmethod
     def _da_tol(payload: dict) -> float | None:

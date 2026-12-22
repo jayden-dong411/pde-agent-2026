@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -223,6 +224,11 @@ def cmd_assimilate(args) -> int:
         return 1
     if args.tol is None and problem.kind not in ("kolmogorov", "rayleigh_benard"):
         args.tol = 0.1  # the 1-D default; the 2-D kinds keep None, which means their own default (0.5)
+    if args.unknown or args.candidates:
+        if problem.kind in ("kolmogorov", "rayleigh_benard") or problem.dim != 1:
+            print("--unknown 和 --candidates 只用于一维时变方程", file=sys.stderr)
+            return 2
+        args.agent = True  # both are the agent's work
     if args.method == "mf_enkf" and problem.kind != "rayleigh_benard":
         print("mf_enkf（集合滤波）只用于 rayleigh_benard；其他方程用 mfvar", file=sys.stderr)
         return 2
@@ -350,18 +356,37 @@ def _lend_exam_skill(agent: PDEAgent, case, problem) -> None:
         agent.registry.register(spec)
 
 
+def _compare_candidates(args, agent, problem, obs) -> int:
+    """v3.12.0: which of several equations explains the same readings best."""
+    from .equation_check import compare_equations
+
+    try:
+        comparison = compare_equations(agent.equations.complete(problem), obs, args.candidates)
+    except (ValueError, FloatingPointError) as exc:
+        print(f"比较失败：{exc}", file=sys.stderr)
+        return 1
+    print(comparison.text())
+    if args.json:
+        Path(args.json).write_text(json.dumps(comparison.to_dict(), ensure_ascii=False, indent=2, default=float),
+                                   encoding="utf-8")
+    return 0
+
+
 def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
     """The agent decides: assimilate, judge, refine the LF model or ask for a sensor (``PDEAgent.assimilate``)."""
     import numpy as np
 
     agent = _agent(args)
     _lend_exam_skill(agent, case, problem)
+    if args.candidates:
+        return _compare_candidates(args, agent, problem, obs)
+    unknown = [n for n in re.split(r"[\s,，、]+", args.unknown or "") if n]
     agent.progress = lambda e: print(f"  · {e['text']}")
     rows = []
     for step in range(max(0, args.add if case is not None else 0) + 1):
         try:
             report = agent.assimilate(problem, obs, args.tol, args.budget, lf_spec.get("coefficients"), options,
-                                      loso=args.loso, learn=args.learn)
+                                      loso=args.loso, learn=args.learn, unknown=unknown or None)
         except (ValueError, FloatingPointError) as exc:
             print(f"同化失败：{exc}", file=sys.stderr)
             return 1
@@ -1107,7 +1132,8 @@ def _print_calibration(family: str, c: dict, window: str | None, tol: float) -> 
         print(f"误差估计覆盖率：真值 ≤ 估计 {_pct(c['estimate_coverage'])}，≤ 估计 ÷ {c['safety']:g} "
               f"{_pct(c['estimate_coverage_safety'])}；真值 ÷ 估计 中位 {q['median']:.2f}，90% 分位 {q['q90']:.2f}，"
               f"最大 {q['max']:.2f}；只看估计时不出错的门槛 估计/容差 ≤ {_fmt(c['safe_threshold'], '.2f')}"
-              f"（现在可信要 ≤ {c['safety']:g}，另有其他检查）")
+              + ("（现在可信要离散度的 2.5 倍加求解器误差 ≤ 容差，另有其他检查）" if family == "generic" else
+                 f"（现在可信要 ≤ {c['safety']:g}，另有其他检查）"))
     print(f"  {'估计/容差':<12}{'题数':>5}{'真值/容差中位':>14}{'超容差':>8}")
     for b in c["reliability"]:
         name = "没有估计" if b.get("no_estimate") else (f"[{b['from']:g}, {b['to']:g})" if b["to"] != float("inf")
@@ -1134,6 +1160,38 @@ def _print_equations(equations: dict) -> None:
               f"{_fmt(m['error'], '.4f'):>10}{_fmt(m['error_lf'], '.3f'):>9}{_fmt(m['error_interp'], '.3f'):>9}"
               f"{_fmt(m['error_dedicated'], '.4f'):>9}{e['beats_baselines']:>8}/{e['cases']}"
               + (f"  没算完 {e['failed']}" if e["failed"] else ""))
+
+
+def cmd_eval_da_equations(args) -> int:
+    """v3.12.0: unknown coefficients (interval coverage), wrong equations (pointed out, never VERIFIED)."""
+    from .equation_exam import COVERAGE_NAMES, WRONG_KINDS, run_exam
+
+    def show(row, done, total):
+        if done % 20 == 0 or done == total:
+            print(f"  {done}/{total}", file=sys.stderr, flush=True)
+
+    report = run_exam(args.cases or 40, progress=show)
+    s = report["summary"]
+    t = s["totals"]
+    print("系数反演：猜测值偏最多 2 倍，95% 区间包住真值的比例")
+    for family, c in s["coverage"].items():
+        print(f"  {COVERAGE_NAMES[family]}：{c['covered']}/{c['intervals']} = {c['rate']:.1%}，不可辨识 {c['unidentifiable']}，"
+              f"算不出 {c['failed']}，每题 {c['seconds']:.1f} 秒")
+    print("写错的方程（场至少差 10%）：指出 / 回答分辨不了 / 没发现 / 判可信")
+    for kind, c in s["wrong"].items():
+        print(f"  {WRONG_KINDS[kind][2]}：{c['pointed_out']}/{c['cases']}，{c['blind']}，{c['missed']}，{c['verified']}，"
+              f"每题 {c['seconds']:.1f} 秒")
+    if t["wrong"]:
+        print(f"  合计指出 {t['pointed_out']}/{t['wrong']} = {t['pointed_out'] / t['wrong']:.1%}，判可信 {t['wrong_verified']}")
+    print("方程写对、系数未知，整个 agent：可信 / 假可信")
+    for family, c in s["unknown"].items():
+        print(f"  {COVERAGE_NAMES[family]}：{c['verified']}/{c['cases']}，{c['false']}（达到精度的有 {c['good']}），每题 {c['seconds']:.1f} 秒")
+    print(f"用时 {report['runtime']:.0f} 秒，种子 {report['seed']}")
+    for why in s["failures"]:
+        print(f"没通过：{why}", file=sys.stderr)
+    if args.json:
+        Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 1 if args.gate and s["failures"] else 0
 
 
 def cmd_eval_da_calibration(args) -> int:
@@ -1258,6 +1316,8 @@ def cmd_eval_da_budget(args) -> int:
 def cmd_eval_da(args) -> int:
     if getattr(args, "budget_eval", False):
         return cmd_eval_da_budget(args)
+    if getattr(args, "equations", False):
+        return cmd_eval_da_equations(args)
     if getattr(args, "calibration", False):
         return cmd_eval_da_calibration(args)
     if getattr(args, "sensing", False) and not getattr(args, "convection", False):
@@ -1585,6 +1645,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--t-final", type=float, help="kolmogorov 演示题的时长（默认 2，每个 4D-Var 窗口 1 个时间单位）")
     p.add_argument("--agent", action="store_true",
                    help="交给 agent：自己判断 LF 是否太粗并加密，信息不足时请求补测（记进同化经验）")
+    p.add_argument("--unknown", metavar="名字", help="不知道准确值的系数，用逗号隔开，最多 3 个，例如 c,D（v3.12.0）：和初值一起反演，"
+                   "题目里写猜测值；自动用 --agent")
+    p.add_argument("--candidates", nargs="+", metavar="方程", help="候选方程（v3.12.0），例如 \"u_t = D*u_xx\" "
+                   "\"u_t + c*u_x = D*u_xx\"：用同一组读数比较哪个更符合，不做同化")
     p.add_argument("--budget", type=int, default=3, help="--agent：最多几轮“同化 + 判定”（默认 3）")
     p.add_argument("--seconds", type=float, help="--agent（v3.8.0）：计算预算（秒）；给了它或 --sensor-budget 就按预算调度")
     p.add_argument("--sensor-budget", type=int,
@@ -1641,6 +1705,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--gate", action="store_true", help="出现假成功时返回非零退出码（给 CI 用）")
     p.add_argument("--da", action="store_true", help="改跑稀疏数据同化评测：可信判定的假可信率、欠观测拒答、补测建议")
     p.add_argument("--inversion", action="store_true", help="和 --da 一起：α 反演的 95%% 区间覆盖率、近稳态报告")
+    p.add_argument("--equations", action="store_true",
+                   help="和 --da 一起（v3.12.0）：未知系数的区间覆盖率、写错的方程能不能指出（--cases：每种方程抽多少题，默认 40）")
     p.add_argument("--burgers", action="store_true", help="和 --da 一起：Burgers 单窗口 vs 滚动窗口")
     p.add_argument("--agent", action="store_true", help="和 --da 一起：agent 自己调度（加密 LF 或请求补测）下的同化评测")
     p.add_argument("--kolmogorov", action="store_true",

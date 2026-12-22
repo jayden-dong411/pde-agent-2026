@@ -118,6 +118,8 @@ def boundary_check(equation, problem, result: SolveResult, tol: float) -> Check 
             value = float(own) / scale
             detail = f"方法自身两端的最大偏差 {float(own):.3g}（输出网格上的末端值是直接复制的）"
         return Check("periodic", value, limit, value <= limit, detail)
+    if problem.boundary in ("neumann", "robin"):
+        return _normal_check(problem, result, limit)
     strong = _strong_dirichlet(equation, problem)
     if strong is None:
         return Check.inconclusive("boundary", "算子没法读，不知道哪些边界要满足 Dirichlet 条件", required=False)
@@ -141,6 +143,33 @@ def boundary_check(equation, problem, result: SolveResult, tol: float) -> Check 
         detail = f"方法自身在边界上的最大偏差 {float(own):.3g}（输出网格上的边界值是直接写入的）"
     elif own is not None and not math.isfinite(float(own)):
         value, detail = math.inf, "方法自身的边界偏差不是有限数"
+    return Check("boundary", value, limit, value <= limit, detail)
+
+
+def _normal_check(problem, result: SolveResult, limit: float) -> Check:
+    """``u_n + k u = g`` at both ends (v3.12.0), u_n by one-sided differences on the answer's own grid.
+
+    The differences have an error of their own, estimated by a formula of one order less; a mismatch smaller than that
+    cannot be told from it, so the check then says it is inconclusive instead of blaming the answer."""
+    x, u = np.asarray(result.grid[0], dtype=float), np.asarray(result.u, dtype=float)
+    if u.size < 6:
+        return Check.inconclusive("boundary", "网格太粗，算不出边界上的法向导数", limit=limit)
+    h, ks = x[1] - x[0], problem.robin or (0.0, 0.0)
+    g = np.broadcast_to(np.asarray(problem.for_solver().fn("boundary_value")(x[[0, -1]], 0.0, problem.t_final),
+                                   dtype=float), (2,))
+    fine = np.array([-25 / 12, 4.0, -3.0, 4 / 3, -1 / 4]) / h
+    rough = np.array([-11 / 6, 3.0, -3 / 2, 1 / 3]) / h
+    gaps, unsure = [], []
+    for side, (k, want) in enumerate(zip(ks, g)):
+        near = u if side == 0 else u[::-1]  # from the end inwards: minus the outward derivative either way
+        slope, other = float(fine @ near[:5]), float(rough @ near[:4])
+        gaps.append(abs(-slope + k * near[0] - want))
+        unsure.append(abs(slope - other))
+    scale = max(float(np.max(np.abs(g))), float(np.max(np.abs(u))) / float(x[-1] - x[0]), 1e-12)
+    value = max(gaps) / scale if np.all(np.isfinite(gaps)) else math.inf
+    detail = f"边界条件 {'u_n + k·u' if problem.boundary == 'robin' else 'u_n'} = g 的最大偏差 {max(gaps):.3g}"
+    if value > limit and max(gaps) <= max(unsure):
+        return Check.inconclusive("boundary", detail + "，和差分本身的误差差不多，分不清", limit=limit)
     return Check("boundary", value, limit, value <= limit, detail)
 
 

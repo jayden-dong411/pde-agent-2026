@@ -49,6 +49,8 @@ jobs:
       - run: pde-agent eval --da --calibration --family heat --gate --json eval-calibration.json
       # any 1-D equation: a short draw (the full one, 40 of each equation, is run by hand for a release)
       - run: pde-agent eval --da --calibration --family generic --cases 5 --gate --json eval-generic.json
+      # unknown coefficients and wrong equations: a short draw (the full one, --cases 40, is run by hand)
+      - run: pde-agent eval --da --equations --cases 5 --gate --json eval-equations.json
       - run: pde-agent eval --da --schedule --gate --json eval-schedule.json
       - run: pde-agent eval --da --inversion --gate
       - run: pde-agent eval --da --burgers --gate
@@ -65,4 +67,5 @@ jobs:
             eval-da.json
             eval-calibration.json
             eval-generic.json
+            eval-equations.json
             eval-schedule.json

@@ -111,6 +111,25 @@ def _as_values(data: Any, what: str) -> tuple[float, ...]:
     return tuple(float(v) for v in values)
 
 
+def _nested(values: np.ndarray):
+    return tuple(_nested(v) for v in values) if values.ndim else float(values)
+
+
+def plane_field(gx: np.ndarray, gy: np.ndarray, values: np.ndarray) -> Field:
+    """``f(x, y, t=0)``: the bicubic interpolant (linear below 4 points a side) through ``values[y, x]``."""
+    from scipy.interpolate import RectBivariateSpline
+
+    order = 3 if min(values.shape) >= 4 else 1
+    spline = RectBivariateSpline(gy, gx, values, kx=order, ky=order)
+
+    def evaluate(x, y=0.0, t=0.0):
+        x, y, t = (np.asarray(v, dtype=float) for v in (x, y, t))
+        shape = np.broadcast_shapes(x.shape, y.shape, t.shape)
+        return spline.ev(np.broadcast_to(y, shape), np.broadcast_to(x, shape))
+
+    return evaluate
+
+
 def array_field(nodes: np.ndarray, values: np.ndarray) -> Field:
     """``f(x, y=0, t=0)``: the piecewise-linear interpolant through (nodes, values), constant in y and t."""
     nodes, values = np.asarray(nodes, dtype=float).copy(), np.asarray(values, dtype=float).copy()
@@ -162,7 +181,10 @@ class PDEProblem:
     ``neumann`` (-u_x at the left end, u_x at the right end), of u_n + k u for ``robin`` with ``robin = (k at the
     left end, k at the right end)``.
 
-    ``initial`` is a formula, or (1-D only) a list of numbers: the values at
+    With several ``components`` in 2-D (v3.13.0) ``equation`` and ``initial`` hold one part per component, separated by
+    semicolons.
+
+    ``initial`` is a formula, or a list of numbers (2-D: ``[y][x]``, see ``_plane_initial``): in 1-D the values at
     the nodes ``initial_x`` (default: equally spaced from one end of the
     domain to the other). Array data have no formula: ``expr("initial")`` is
     ``None`` and ``has_field("initial")`` is true.
@@ -227,9 +249,11 @@ class PDEProblem:
                 raise ValueError(f"invalid coefficient name {name!r}")
             if not math.isfinite(value):
                 raise ValueError(f"coefficient {name} must be finite")
-        if self.initial is not None and not isinstance(self.initial, str):
+        if self.initial is not None and not isinstance(self.initial, str) and self.dim == 2:
+            self._plane_initial()
+        elif self.initial is not None and not isinstance(self.initial, str):
             if self.dim != 1:
-                raise ValueError("array initial data are only supported in 1-D")
+                raise ValueError("array initial data are only supported in 1-D and 2-D")
             self.initial = _as_values(self.initial, "initial values")
             a, b = self.domain[0]
             if self.initial_x is None:
@@ -251,11 +275,50 @@ class PDEProblem:
             text = getattr(self, name)
             if name == "initial" and self.initial_is_array:
                 continue
+            if name == "initial" and text is not None and self.components is not None and ";" in text:
+                parts = [part.strip() for part in text.split(";") if part.strip()]
+                if len(parts) != len(self.components):
+                    raise ValueError(f"{len(self.components)} components but {len(parts)} initial formulas")
+                for k, part in enumerate(parts):
+                    self._exprs[f"initial:{k}"] = parse_expr(part, self.coefficients)
+                self._exprs["initial"] = self._exprs["initial:0"]
+                continue
             if text is not None:
                 self._exprs[name] = parse_expr(text, self.coefficients)
         exact = self._exprs.get("exact")
         if exact is not None and self.t_final is None and T in exact.free_symbols:
             raise ValueError("a steady problem cannot have a time-dependent exact solution")
+
+    def _plane_initial(self) -> None:
+        """2-D array data (v3.13.0): ``values[y][x]``, or ``values[component][y][x]``, on equally spaced nodes that
+        include both ends of the box."""
+        try:
+            values = np.asarray(self.initial, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"initial values must be numbers: {exc}") from exc
+        if values.ndim == 2 and self.components is None:
+            values = values[None]
+        if values.ndim != 3 or values.shape[0] != len(self.components or ("u",)) or min(values.shape[1:]) < 2:
+            raise ValueError(f"2-D initial values must be [y][x] (or [component][y][x]), got shape {np.shape(self.initial)}")
+        if not np.all(np.isfinite(values)):
+            raise ValueError("initial values must be finite")
+        if self.initial_x is not None:
+            raise ValueError("initial_x goes with 1-D initial values only")
+        self.initial = _nested(values if self.components is not None else values[0])
+        (a, b), (c, d) = self.domain
+        gx, gy = np.linspace(a, b, values.shape[2]), np.linspace(c, d, values.shape[1])
+        for k, part in enumerate(values):
+            self._fields[f"initial:{k}"] = plane_field(gx, gy, part)
+        self._fields["initial"] = self._fields["initial:0"]
+
+    def initial_fields(self) -> list[Field]:
+        """The initial data of every component, as functions of (x, y, t)."""
+        count = len(self.components or ("u",))
+        if count == 1:
+            return [self.fn("initial")]
+        if "initial:0" not in self._exprs and "initial:0" not in self._fields:
+            raise ValueError("a problem with several components needs initial data for each (formulas separated by ;)")
+        return [self.fn(f"initial:{k}") for k in range(count)]
 
     @property
     def dim(self) -> int:
@@ -333,7 +396,7 @@ class PDEProblem:
             view._exprs = {name: expr for name, expr in self._exprs.items() if name != "exact"}
             view._fields, view._view = {}, None
             if self.initial_is_array:
-                view._fields["initial"] = self._fields["initial"]
+                view._fields.update({name: fn for name, fn in self._fields.items() if name.startswith("initial")})
             filled: dict[str, sp.Expr] = {}
             if self.time_dependent:
                 if "initial" not in view._exprs and not self.initial_is_array:
@@ -407,7 +470,7 @@ class PDEProblem:
         data["domain"] = [list(d) for d in self.domain]
         data["coefficients"] = dict(self.coefficients)
         if self.initial_is_array:
-            data["initial"] = list(self.initial)
+            data["initial"] = np.asarray(self.initial).tolist()
         if self.initial_x is not None:
             data["initial_x"] = list(self.initial_x)
         else:

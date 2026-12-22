@@ -370,7 +370,9 @@ class PDEAgent:
         ``learn`` the language model is asked for a solver when there is none yet.
 
         v3.12.0: ``unknown`` names coefficients to estimate from the readings together with the field; an equation
-        without a solver of its own is run from its text (``lines``)."""
+        without a solver of its own is run from its text (``lines``).
+
+        v3.13.0: any smooth 2-D equation or small system on a periodic box, written as text (``plane_da``)."""
         from .da_agent import BUDGET, DEDICATED, assimilate_with_agent
 
         time_order = 1
@@ -379,7 +381,7 @@ class PDEAgent:
         eq = self.equations.get(problem.kind)
         if eq is not None and eq.time_order:
             time_order = eq.time_order
-        elif eq is None and problem.equation and problem.kind not in DEDICATED:  # those texts are for people
+        elif eq is None and problem.equation and problem.dim == 1 and problem.kind not in DEDICATED:  # the 2-D route reads it itself
             time_order = operator_from_text(problem.equation, tuple(problem.coefficients)).time_order or 1
         return assimilate_with_agent(problem, obs, tol, budget or BUDGET, lf_coefficients, options,
                                      memory=self.da_memory, loso=loso,
@@ -391,7 +393,7 @@ class PDEAgent:
         """The problem with its default coefficients filled in, after learning a solver for it if there is none
         (``learn``, and a language model). Raises ``ValueError`` when that fails."""
         problem = self.equations.complete(problem)
-        if (learn and self.brain is not None and problem.boundary not in ("neumann", "robin")
+        if (learn and self.brain is not None and problem.dim == 1 and problem.boundary not in ("neumann", "robin")
                 and not self.registry.for_problem(problem)):
             outcome = self.learn(problem, reason="sparse-data assimilation needs a solver for this equation")
             if not outcome.success:

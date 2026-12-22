@@ -250,6 +250,8 @@ flowchart TD
 
 验收：至少 2 种没有专用代码的 2D 方程赢过低保真和插值，假可信为 0。其中一种建议用 The Well 的 [Gray–Scott 反应扩散](https://huggingface.co/datasets/polymathic-ai/gray_scott_reaction_diffusion)（每个测试文件 2.65 GB，还没有下载）；不下载就用自己生成的题。
 
+@@STATUS@@
+
 #### v4.0.0 从数据到结论
 
 目标：用户给一份 CSV 和一句话描述，agent 走完全程。

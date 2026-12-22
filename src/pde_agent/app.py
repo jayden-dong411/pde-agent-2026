@@ -49,6 +49,7 @@ class RequestError(Exception):
 
 
 GENERIC_DEMOS = ("advection", "wave", "convection_diffusion", "fisher_kpp")
+PLANE_DEMOS = ("convection_diffusion_2d", "fisher_kpp_2d", "allen_cahn_2d", "gray_scott")
 SKILL_DEMOS = ("convection_diffusion", "fisher_kpp")  # solved by the exam's learned skills, not the user's own
 
 
@@ -78,6 +79,15 @@ def _da_demo(demo: dict):
         if not 9 <= sensors <= 400 or not 0 <= seed <= 9999:
             raise ValueError("2D 传感器 9 到 400 个，种子 0 到 9999")
         return kolmogorov_case(seed=seed, sensors=sensors, kind=layout, t_final=2.0)
+    if equation in PLANE_DEMOS:  # v3.13.0
+        from .plane_exam import demo_plane
+
+        sensors, seed, told = int(demo.get("sensors", 36)), int(demo.get("seed", 0)), demo.get("told", "right")
+        if not 4 <= sensors <= 100 or not 0 <= seed <= 9999:
+            raise ValueError("二维通用算例传感器 4 到 100 个，种子 0 到 9999")
+        if told not in ("right", "off"):
+            raise ValueError("二维算例里告诉 agent 的系数只能是 right 或 off")
+        return demo_plane(equation, seed, sensors, layout, told)
     sensors, seed = int(demo.get("sensors", 6)), int(demo.get("seed", 0))
     if not 1 <= sensors <= 20 or not 0 <= seed <= 9999:
         raise ValueError("传感器 1 到 20 个，种子 0 到 9999")
@@ -99,7 +109,7 @@ def _da_demo(demo: dict):
         case = demo_case(equation, seed, sensors, layout)
         return case if told == "right" else misinformed(case)  # v3.12.0: a wrong coefficient, or a guess of it
     if equation != "heat":
-        raise ValueError(f"方程只能是 heat、burgers、kolmogorov、rayleigh_benard、inversion 或 {'、'.join(GENERIC_DEMOS)}")
+        raise ValueError(f"方程只能是 heat、burgers、kolmogorov、rayleigh_benard、inversion 或 {'、'.join(GENERIC_DEMOS + PLANE_DEMOS)}")
     return heat_case(seed=seed, sensors=sensors, kind=layout)
 
 
@@ -223,6 +233,45 @@ def da_report_json_2d(report, obs, case=None) -> dict:
         curves["error"] = [_rel(result.w[k], band(g, every[k])) for k in range(result.times.size)]
         if result.lf is not None:
             curves["error_lf"] = [_rel(result.lf[k], band(g, every[k])) for k in range(result.times.size)]
+    out["curves"] = curves
+    return out
+
+
+def da_report_json_plane(report, obs, case=None) -> dict:
+    """v3.13.0: what the tab draws for any 2-D equation: per component heat maps of the answer, its std, the low-fidelity
+    run and (demo, hidden until revealed) the truth, at t = 0 and up to 5 reading times."""
+    result, view = report.result, report.problem
+    (x0, x1), (y0, y1) = view.domain
+    at = np.unique(np.round(obs.times, 12))
+    at = at[np.unique(np.linspace(0, at.size - 1, DA2_FRAMES - 1).round().astype(int))]
+    levels = np.unique(np.concatenate([[0], [int(np.argmin(np.abs(result.times - t))) for t in at]]).astype(int))
+    names, skip = result.components, max(1, result.x.size // 32)
+
+    def small(field):
+        return np.round(np.where(np.isfinite(field), field, 0.0)[::skip, ::skip], 4).tolist()
+
+    frames = []
+    for k in levels:
+        fields = {}
+        for i, c in enumerate(names):
+            one = {"u": small(result.u[k, i]), "std": None if result.std is None else small(result.std[k, i]),
+                   "lf": None if result.lf is None else small(result.lf[k, i])}
+            if case is not None:
+                one["truth"] = small(case.truth[k, i])
+            fields[c] = one
+        frames.append({"t": float(result.times[k]), "fields": fields})
+    out = {"kind": "plane", "dim": 2, "origin": [x0, y0], "Lx": x1 - x0, "Ly": y1 - y0, "components": list(names),
+           "observed": result.info["observed"], "frames": frames, "sensors": obs.sensors().tolist(), "readings": len(obs),
+           "text": report.text(), "report": report.to_dict(), "demo": case is not None, "method": result.method,
+           "runtime": report.runtime, "equation_text": view.equation}
+    curves = {"t": [float(t) for t in result.times],
+              "std": None if result.std is None else [float(np.sqrt(np.mean(s**2))) for s in result.std]}
+    if case is not None:
+        score = case.score(result)
+        out["true_error"], out["true_components"] = float(score["space_time"]), [float(v) for v in score["components"]]
+        curves["error"] = [_rel(result.u[k], case.truth[k]) for k in range(result.times.size)]
+        if result.lf is not None:
+            curves["error_lf"] = [_rel(result.lf[k], case.truth[k]) for k in range(result.times.size)]
     out["curves"] = curves
     return out
 
@@ -843,6 +892,13 @@ class AppState:
                                 raise ValueError(f"补测位置要在 [{x0:g}, {x1:g}) × [{y0:g}, {y1:g}) 内")
                             case.obs = with_sensor_2d(case, case.obs, px, py, added=k)
                             continue
+                        if case.problem.kind in PLANE_DEMOS:
+                            px, py = (float(v) for v in x)
+                            (x0, x1), (y0, y1) = case.problem.domain
+                            if not (x0 <= px < x1 and y0 <= py < y1):
+                                raise ValueError(f"补测位置要在 [{x0:g}, {x1:g}) × [{y0:g}, {y1:g}) 内")
+                            case.obs = case.with_sensor(case.obs, (px, py), seed=k)
+                            continue
                         x = float(x)
                         x0, x1 = case.problem.domain[0]
                         if not x0 < x < x1:
@@ -886,6 +942,8 @@ class AppState:
                 rivals = _words(payload.get("candidates"), r"[\r\n]+", "候选方程", 6)
             comparison = None
             try:
+                if rivals and problem.dim != 1:
+                    raise ValueError("候选方程比较目前只支持一维方程")
                 if rivals:
                     from .equation_check import compare_equations
 
@@ -903,6 +961,8 @@ class AppState:
                 return da_report_json_convection(report, obs, case)
             if problem.kind == "kolmogorov":
                 return da_report_json_2d(report, obs, case)
+            if problem.dim == 2:
+                return da_report_json_plane(report, obs, case)
             out = da_report_json(report, obs, case)
             if comparison is not None:
                 out["comparison"] = comparison

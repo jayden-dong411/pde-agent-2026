@@ -143,9 +143,11 @@ class NextSensor:
     predicted_before: float
     predicted_after: float
     why: str = "能让各成员的差别缩得最多"
+    y: float | None = None  # 2-D
 
     def text(self) -> str:
-        return (f"建议下一个传感器放在 x = {self.x:.3g}（{self.why}）："
+        where = f"x = {self.x:.3g}" if self.y is None else f"({self.x:.3g}, {self.y:.3g})"
+        return (f"建议下一个传感器放在 {where}（{self.why}）："
                 f"误差估计 {self.predicted_before:.3g} → {self.predicted_after:.3g}")
 
 
@@ -161,6 +163,8 @@ def next_sensor(result, ev: GenericEvidence) -> NextSensor | None:
     if not advice or not math.isfinite(ev.predicted):
         return None
     after = math.hypot(float(advice["spread_after"]) * ev.inflation, ev.numerical)
+    if "y" in advice:
+        return NextSensor(float(advice["x"]), ev.predicted, after, "能让场的不确定度缩得最多", float(advice["y"]))
     return NextSensor(float(advice["x"]), ev.predicted, after)
 
 

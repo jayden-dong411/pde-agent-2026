@@ -333,6 +333,35 @@ class PDEProblem:
             self._fields[name] = lambdify_field(expr)
         return self._fields[name]
 
+    def with_initial(self, values) -> PDEProblem:
+        """Copy of a 1-D problem that starts from ``values`` on equally spaced nodes (the first and the last one are
+        the ends of the domain). The formulas are not parsed again, so making thousands of members is cheap."""
+        if self.dim != 1:
+            raise ValueError("array initial data are only supported in 1-D")
+        view = copy.copy(self.for_solver())
+        view.initial, view.initial_x, view._view = _as_values(values, "initial values"), None, None
+        view._exprs = {name: expr for name, expr in view._exprs.items() if name != "initial"}
+        a, b = view.domain[0]
+        view._fields = {**view._fields, "initial": array_field(np.linspace(a, b, len(view.initial)), view.initial)}
+        return view
+
+    def window(self, start: float, end: float) -> PDEProblem:
+        """The problem on ``[start, end]`` with the clock set to 0 at ``start``: the source and the boundary data move
+        along, the initial data are left as they are (give the state at ``start`` with ``with_initial``)."""
+        if not (self.time_dependent and 0 <= start < end <= self.t_final * (1 + 1e-9)):
+            raise ValueError(f"[{start}, {end}] is not a part of the problem's time span")
+        base = self.for_solver()
+        view = copy.copy(base)
+        view.t_final, view._view = float(end - start), None
+        if start == 0:
+            return view
+        moved = [name for name in ("source", "boundary_value") if name in base._exprs and T in base._exprs[name].free_symbols]
+        view._exprs = {**base._exprs, **{name: base._exprs[name].subs(T, T + sp.Float(start)) for name in moved}}
+        view._fields = {name: fn for name, fn in base._fields.items() if name not in moved}
+        for name in moved:  # the strings travel to other processes
+            setattr(view, name, str(view._exprs[name]))
+        return view
+
     def with_coefficients(self, defaults: dict[str, float]) -> PDEProblem:
         """Copy with missing coefficients filled in from ``defaults``."""
         merged = {**defaults, **self.coefficients}

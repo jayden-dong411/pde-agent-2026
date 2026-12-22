@@ -162,6 +162,8 @@ def extract(problem: PDEProblem, floor: int) -> ProblemFeatures:
             feats.travel = abs(problem.coefficients.get(coeff, 1.0)) * problem.t_final / length
             if feats.travel > LONG:
                 tags.append("long")
+                if feats.smooth:  # what the phase error of a long run depends on (``predict``)
+                    feats.wavenumber = _finest_wavenumber(problem)
         feats.shock_time = shock_time(problem)
         if feats.shock_time is not None and problem.t_final >= SHOCK_MARGIN * feats.shock_time:
             tags.append("shock")
@@ -197,6 +199,15 @@ def predict(spec: SolverSpec, problem: PDEProblem, feats: ProblemFeatures, tol: 
     floor_error = FLOOR_RESOLUTION**order * max(1.0, feats.travel)
     factor = max(1.0, floor_error / tol) ** (1.0 / order)
     n = min(max_n, floor * 2 ** max(0, math.ceil(math.log2(factor) - 1e-9)))
+    if "long" in feats.tags and spec.dispersion is not None and feats.wavenumber > 0:
+        # v3.10.0: a wave that crosses the domain many times is as wrong as its phase, C (k h)^p per radian travelled.
+        # The rule above counts the crossings but not the radians in each, and took the grid several times too coarse
+        length = problem.domain[0][1] - problem.domain[0][0]
+        radians = feats.wavenumber * length * feats.travel
+        need = feats.wavenumber * length * (spec.dispersion * radians / tol) ** (1.0 / spec.order)
+        while n < min(need, max_n):
+            n = min(max_n, 2 * n)
+        notes.append(f"长时间传播：波走过约 {radians:.0f} 弧度，相位误差要 n ≥ {math.ceil(need)}")
     # the guess of the error on the floor is rough: start one grid coarser and let measured errors size the rest
     start = max(floor, n // 2)
     if spec.stability and feats.ode and feats.wavenumber > 0:

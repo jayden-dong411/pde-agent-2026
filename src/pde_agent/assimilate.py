@@ -84,6 +84,7 @@ class AssimilationResult:
     obs_misfit: float | None = None  # rms of (H u - y) / sigma over the readings
     pde_residual: float | None = None  # rms Crank-Nicolson residual per step, relative to the field's scale
     info: dict = field(default_factory=dict)
+    std: np.ndarray | None = None  # the ensemble's spread at every point, for methods that carry one (v3.10.0)
 
     @property
     def final(self) -> np.ndarray:
@@ -118,13 +119,9 @@ def grid(problem: PDEProblem, n: int, nt: int) -> tuple[np.ndarray, np.ndarray]:
     return np.linspace(a, b, int(n) + 1), np.linspace(0.0, problem.t_final, int(nt) + 1)
 
 
-def low_fidelity(problem: PDEProblem, times: np.ndarray, n: int = DEFAULTS["lf_n"],
-                 coefficients: dict | None = None, initial=None, method: str = LF_METHOD) -> LowFidelity:
-    """A cheap independent solve: the LF model (``coefficients`` over the problem's) on an n-interval grid.
-
-    ``initial`` replaces the background initial data (an array on the coarse grid, for ensembles).
-    The snapshots land on ``times`` (``save_times``), so the LF field needs no interpolation in time.
-    """
+def lf_problem(problem: PDEProblem, coefficients: dict | None = None, initial=None) -> PDEProblem:
+    """The problem the LF model solves: its own ``coefficients`` over the problem's, and other initial data
+    (values on equally spaced nodes) if ``initial`` is given."""
     view = problem.for_solver()
     data = view.to_dict()
     data["exact"] = None
@@ -139,13 +136,23 @@ def low_fidelity(problem: PDEProblem, times: np.ndarray, n: int = DEFAULTS["lf_n
     data["coefficients"] = {**data["coefficients"], **(coefficients or {})}
     if initial is not None:
         data["initial"], data["initial_x"] = list(np.asarray(initial, dtype=float)), None
-    lf_problem = PDEProblem.from_dict(data)
+    return PDEProblem.from_dict(data)
+
+
+def low_fidelity(problem: PDEProblem, times: np.ndarray, n: int = DEFAULTS["lf_n"],
+                 coefficients: dict | None = None, initial=None, method: str = LF_METHOD) -> LowFidelity:
+    """A cheap independent solve: the LF model (``coefficients`` over the problem's) on an n-interval grid.
+
+    ``initial`` replaces the background initial data (an array on the coarse grid, for ensembles).
+    The snapshots land on ``times`` (``save_times``), so the LF field needs no interpolation in time.
+    """
+    lf_view = lf_problem(problem, coefficients, initial)
     spec = builtin_registry().get(method)
     times = np.asarray(times, dtype=float)
-    result = spec.run(lf_problem, int(n), {"save_times": list(times)})
+    result = spec.run(lf_view, int(n), {"save_times": list(times)})
     by_time = dict(zip(result.snapshot_times, result.snapshots))
     rows = [by_time[t] if t in by_time else _nearest(by_time, t) for t in times]
-    return LowFidelity(result.grid[0], times, np.stack(rows), int(n), dict(lf_problem.coefficients), method,
+    return LowFidelity(result.grid[0], times, np.stack(rows), int(n), dict(lf_view.coefficients), method,
                        float(result.work))
 
 

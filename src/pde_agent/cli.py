@@ -183,6 +183,10 @@ def cmd_assimilate(args) -> int:
         elif args.equation == "burgers":
             case = burgers_case(seed=args.seed, sensors=6 if args.sensors is None else args.sensors, kind=args.layout,
                                 model_error=args.model_error)
+        elif args.equation == "advection":
+            from .da_exam import advection_case
+
+            case = advection_case(seed=args.seed, sensors=3 if args.sensors is None else args.sensors, kind=args.layout)
         else:
             case = heat_case(seed=args.seed, sensors=6 if args.sensors is None else args.sensors, kind=args.layout)
         folder = Path(args.demo)
@@ -191,7 +195,7 @@ def cmd_assimilate(args) -> int:
         (folder / "problem.json").write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
         (folder / "sensors.csv").write_text(case.obs.to_csv(), encoding="utf-8")
         args.problem, args.obs = str(folder / "problem.json"), str(folder / "sensors.csv")
-        names = {"burgers": "黏性 Burgers", "kolmogorov": "2D Kolmogorov 流（Re 1000）",
+        names = {"burgers": "黏性 Burgers", "advection": "周期对流方程", "kolmogorov": "2D Kolmogorov 流（Re 1000）",
                  "rayleigh_benard": "Rayleigh–Bénard 对流（只测浮力）"}
         print(f"演示题（{names.get(args.equation, '热方程')}）写到了 {folder}/problem.json 和 "
               f"sensors.csv（{len(case.obs.sensors())} 个传感器，{args.layout} 布点；真值不写入文件，只用来在最后打分）")
@@ -216,10 +220,19 @@ def cmd_assimilate(args) -> int:
     if args.method == "mf_enkf" and problem.kind != "rayleigh_benard":
         print("mf_enkf（集合滤波）只用于 rayleigh_benard；其他方程用 mfvar", file=sys.stderr)
         return 2
+    if args.method == "ensemble" and problem.kind in ("kolmogorov", "rayleigh_benard"):
+        print("ensemble（通用集合平滑）只用于一维时变方程", file=sys.stderr)
+        return 2
     if args.agent and (args.sensor_budget is not None or args.seconds is not None):
         return _assimilate_budget(args, case, problem, obs, lf_spec, options)
     if args.agent:
+        if args.method == "ensemble":
+            options["method"] = "ensemble"
         return _assimilate_agent(args, case, problem, obs, lf_spec, options)
+    from .da_agent import DEDICATED
+
+    if args.method == "ensemble" or problem.kind not in DEDICATED:
+        return _assimilate_ensemble(args, case, problem, obs, lf_spec, options)
     if problem.kind == "burgers":
         return _assimilate_burgers(args, case, problem, obs, lf_spec, options)
     if problem.kind == "kolmogorov":
@@ -328,7 +341,7 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
     for step in range(max(0, args.add if case is not None else 0) + 1):
         try:
             report = agent.assimilate(problem, obs, args.tol, args.budget, lf_spec.get("coefficients"), options,
-                                      loso=args.loso)
+                                      loso=args.loso, learn=args.learn)
         except (ValueError, FloatingPointError) as exc:
             print(f"同化失败：{exc}", file=sys.stderr)
             return 1
@@ -373,6 +386,60 @@ def _assimilate_agent(args, case, problem, obs, lf_spec, options) -> int:
         std = report.std()
         np.savez(args.out, x=r.x, t=r.times, u=r.u, lf=r.lf, **({"std": std} if std is not None else {}))
         print(f"结果写到了 {args.out}（x、t、u[时间, 位置]、lf" + ("、std 后验标准差" if std is not None else "") + "）")
+    if args.json:
+        Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 0
+
+
+def _assimilate_ensemble(args, case, problem, obs, lf_spec, options) -> int:
+    """v3.10.0: any 1-D time-dependent equation with a solver in the registry (learned skills included)."""
+    import numpy as np
+
+    from .da_agent import DEDICATED
+    from .ensemble_da import METHOD_NAMES, METHODS, assimilate_ensemble
+
+    if args.method == "gappy_pod":
+        print("gappy_pod 只用于热方程、kolmogorov 和 rayleigh_benard；其他方程用 ensemble、interp 或 lf", file=sys.stderr)
+        return 2
+    agent = _agent(args)
+    main_method = "ensemble" if args.method in ("mfvar", "ensemble") else args.method
+    options = {**options, "_progress": lambda stage, text: print(f"  · {text}")}
+    options.pop("method", None)
+    rows, main = [], None
+    try:
+        if problem.kind not in DEDICATED:
+            problem = agent.assimilation_problem(problem, args.learn)
+        eq = agent.equations.get(problem.kind)
+        time_order = eq.time_order if eq is not None and eq.time_order else 1
+        for method in METHODS if args.compare else [main_method]:
+            result = assimilate_ensemble(problem, obs, agent.registry, method, lf_spec.get("coefficients"), options,
+                                         time_order)
+            row = {"method": method, "obs_misfit": result.obs_misfit, "runtime": result.runtime, "info": result.info}
+            if case is not None:
+                row["true_error"] = case.score(result)
+            rows.append(row)
+            if method == main_method:
+                main = result
+    except (ValueError, FloatingPointError) as exc:
+        print(f"同化失败：{exc}", file=sys.stderr)
+        return 1
+    print(f"{len(obs)} 个读数，{len(obs.sensors())} 个传感器；求解器 {main.info['solver']}，n = {main.info['n']}")
+    header = f"{'方法':<20}{'观测拟合':>10}{'集合离散度':>12}{'耗时(秒)':>10}"
+    if case is not None:
+        header += f"{'真值误差(全时空)':>18}{'真值误差(末时刻)':>16}"
+    print(header)
+    for row in rows:
+        line = (f"{METHOD_NAMES[row['method']]:<18}{_fmt(row['obs_misfit'], '.3g'):>12}"
+                f"{_fmt(row['info'].get('spread'), '.3g'):>14}{row['runtime']:>12.2f}")
+        if case is not None:
+            line += f"{row['true_error']['space_time']:>16.3g}{row['true_error']['final']:>18.3g}"
+        print(line)
+    print("观测拟合：读数残差 ÷ 噪声标准差的均方根（≈1 说明拟合到噪声水平）；集合离散度：各成员的标准差 ÷ 场的量级，"
+          "是算法对误差的自估，可能低估一半左右，不能当作可信判定（通用判定在 v3.11.0 做）")
+    if args.out:
+        extra = {name: a for name, a in (("lf", main.lf), ("std", main.std)) if a is not None}
+        np.savez(args.out, x=main.x, t=main.times, u=main.u, **extra)
+        print(f"{METHOD_NAMES[main.method]}的结果写到了 {args.out}（x、t、u[时间, 位置]" + "".join(f"、{k}" for k in extra) + "）")
     if args.json:
         Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
     return 0
@@ -1442,9 +1509,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("assimilate", help="稀疏数据同化：低保真粗解 + 稀疏带噪传感器 + 方程，重构高分辨率时空场")
     p.add_argument("problem", nargs="?", help="题目 JSON：问题本身，或 {\"problem\": …, \"lf\": {\"coefficients\": …, \"n\": 16}}")
     p.add_argument("--obs", help="传感器读数：CSV（表头 x,t,value[,sigma]）或 JSON")
-    p.add_argument("--method", choices=["mfvar", "mf_enkf", "gappy_pod", "interp", "lf"], default="mfvar",
-                   help="同化方法（默认 mfvar：多保真变分同化；rayleigh_benard 用 mf_enkf 集合滤波，mfvar 等同于它）")
-    p.add_argument("--compare", action="store_true", help="四种方法都跑一遍对照")
+    p.add_argument("--method", choices=["mfvar", "mf_enkf", "gappy_pod", "interp", "lf", "ensemble"], default="mfvar",
+                   help="同化方法（默认 mfvar：多保真变分同化；rayleigh_benard 用 mf_enkf 集合滤波，mfvar 等同于它；"
+                        "没有专用算法的一维时变方程自动用 ensemble 通用集合平滑，热方程和 Burgers 也可以指定它）")
+    p.add_argument("--learn", "--claude", action="store_true",
+                   help="还没有能解这个方程的求解器时，先请大模型写一个（考试通过才用）")
+    p.add_argument("--compare", action="store_true", help="所有方法都跑一遍对照（通用集合平滑对照纯低保真和插值）")
     p.add_argument("--noise", type=float, help="读数的噪声标准差（文件里没有 sigma 列时用）")
     p.add_argument("--no-loso", dest="loso", action="store_false", help="不算留一传感器误差")
     p.add_argument("--out", help="把重构的时空场写到这个 .npz 文件")
@@ -1458,8 +1528,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="可信判定的精度要求：全时空相对 L2 误差（默认 0.1；kolmogorov 默认 0.5，见 CHANGELOG）")
     p.add_argument("--add", type=int, default=0,
                    help="演示题：判定不可信时，按建议补测几次（从隐藏真值读数），看能否翻成可信")
-    p.add_argument("--equation", choices=["heat", "burgers", "kolmogorov", "rayleigh_benard"], default="heat",
-                   help="演示题的方程（默认热方程；kolmogorov = 2D 周期 Kolmogorov 流，Re 1000；"
+    p.add_argument("--equation", choices=["heat", "burgers", "advection", "kolmogorov", "rayleigh_benard"],
+                   default="heat",
+                   help="演示题的方程（默认热方程；advection = 周期对流，走通用集合平滑，默认 3 个传感器；kolmogorov = 2D 周期 Kolmogorov 流，Re 1000；"
                         "rayleigh_benard = 对流，只测浮力，默认 64 个传感器）")
     p.add_argument("--data", help="rayleigh_benard 演示题：The Well 的 HDF5 文件（不给就用自己求解器生成的合成文件）")
     p.add_argument("--trajectory", type=int, default=0, help="rayleigh_benard：文件里第几条轨迹（默认 0）")

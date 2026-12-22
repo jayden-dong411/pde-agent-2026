@@ -280,3 +280,36 @@ def run_skill(path: Path, problem, n: int, options: dict, timeout: float, limits
             raise SolverDiverged(message)
         raise SkillRunError(f"{answer.get('error', 'Error')}: {message}")
     return result_from_json(answer.get("result") or {})
+
+
+def run_skill_batch(path: Path, problem, initials: list[np.ndarray], n: int, times: list[float], options: dict,
+                    time_order: int, timeout: float, limits: Limits | None = None) -> tuple[list, float]:
+    """Many runs of the learned skill at ``path`` in one limited process (v3.10.0): the trajectory of every initial
+    state at ``times`` (see ``trajectories.py``), or the exception that run ended with, and the work of them all."""
+    answer = call("pde_agent.skills:_batch_main", {
+        "path": str(Path(path).resolve()), "problem": problem.to_dict(), "n": int(n),
+        "initials": encode_array(np.stack(initials)), "times": [float(t) for t in times],
+        "options": _plain(options, limit=100_000) or {}, "time_order": int(time_order),
+    }, timeout, limits)
+    if not answer.get("ok"):
+        raise SkillRunError(f"{answer.get('error', 'Error')}: {str(answer.get('message', ''))[:600]}")
+    failed = answer.get("failed")
+    if not isinstance(failed, dict):
+        raise SkillRunError("技能进程返回的批量结果格式不对")
+    everything_failed = len(failed) == len(initials) and answer.get("u") is None
+    fields = np.zeros((0, len(times), int(n) + 1)) if everything_failed else decode_array(answer.get("u"))
+    if fields.shape != (len(initials) - len(failed), len(times), int(n) + 1):
+        raise SkillRunError("技能进程返回的批量结果形状不对")
+    out: list = []
+    good = iter(fields)
+    for k in range(len(initials)):
+        if str(k) in failed:
+            out.append(SolverDiverged(str(failed[str(k)])[:300]))
+            continue
+        row = next(good, None)
+        if row is None:
+            raise SkillRunError("技能进程返回的批量结果个数不对")
+        out.append(row)
+    work = answer.get("work")
+    good_work = isinstance(work, (int, float)) and not isinstance(work, bool) and math.isfinite(work) and work >= 0
+    return out, float(work) if good_work else 0.0

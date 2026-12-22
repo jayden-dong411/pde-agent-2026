@@ -38,7 +38,7 @@ from .crosscheck import Check, CrossCheck, cross_check
 from .equations import builtin_equations, operator_from_text
 from .features import Prediction, ProblemFeatures, calibrate, extract, predict
 from .llm import LLMError
-from .memory import ExperienceStore
+from .memory import COST_MODEL, ExperienceStore
 from .problem import PDEProblem
 from .skills import SkillLibrary, SkillTask, ValidationReport, validate_candidate
 from .solvers import builtin_registry
@@ -351,16 +351,38 @@ class PDEAgent:
         return outcome
 
     def assimilate(self, problem: PDEProblem, obs, tol: float | None = None, budget: int | None = None,
-                   lf_coefficients: dict | None = None, options: dict | None = None, loso: bool = True):
+                   lf_coefficients: dict | None = None, options: dict | None = None, loso: bool = True,
+                   learn: bool = False):
         """Sparse-data assimilation with an honest verdict: the agent refines the LF model while that helps,
         otherwise says what is missing (a sensor, and where; or a model that fits the data). Returns a
         ``da_agent.DAReport``. ``budget``: assimilate-and-judge rounds at most (default ``da_agent.BUDGET``).
-        ``tol``: None means the default of the problem's kind (0.1, or 0.5 for 2-D Kolmogorov flow)."""
-        from .da_agent import BUDGET, assimilate_with_agent
+        ``tol``: None means the default of the problem's kind (0.1, or 0.5 for 2-D Kolmogorov flow).
 
+        v3.10.0: any 1-D time-dependent equation with a solver in the registry, learned skills included. With
+        ``learn`` the language model is asked for a solver when there is none yet."""
+        from .da_agent import BUDGET, DEDICATED, assimilate_with_agent
+
+        time_order = 1
+        if problem.kind not in DEDICATED:
+            problem = self.assimilation_problem(problem, learn)
+        eq = self.equations.get(problem.kind)
+        if eq is not None and eq.time_order:
+            time_order = eq.time_order
         return assimilate_with_agent(problem, obs, tol, budget or BUDGET, lf_coefficients, options,
                                      memory=self.da_memory, loso=loso,
-                                     emit=lambda stage, text: self._emit(stage, text))
+                                     emit=lambda stage, text: self._emit(stage, text),
+                                     registry=self.registry, time_order=time_order)
+
+    def assimilation_problem(self, problem: PDEProblem, learn: bool = False) -> PDEProblem:
+        """The problem with its default coefficients filled in, after learning a solver for it if there is none
+        (``learn``, and a language model). Raises ``ValueError`` when that fails."""
+        problem = self.equations.complete(problem)
+        if learn and self.brain is not None and not self.registry.for_problem(problem):
+            outcome = self.learn(problem, reason="sparse-data assimilation needs a solver for this equation")
+            if not outcome.success:
+                raise ValueError(f"没有能解这个方程的求解器，学习也没成功：{outcome.message}")
+            problem = self.equations.complete(problem)
+        return problem
 
     def assimilate_on_budget(self, problem: PDEProblem, obs, tol: float | None = None, budget=None, measure=None,
                              lf_coefficients: dict | None = None, options: dict | None = None):
@@ -449,7 +471,7 @@ class PDEAgent:
             report.trials.append({
                 "method": spec.name, "outcome": outcome, "n": n, "error": error,
                 "error_kind": report.error_kind, "work": work,
-                "predicted": prediction.model_work if prediction is not None else None,
+                "predicted": prediction.model_work if prediction is not None else None, "cost_model": COST_MODEL,
             })
             if outcome == "success":
                 return

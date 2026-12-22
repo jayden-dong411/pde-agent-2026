@@ -23,7 +23,14 @@ point reading of vorticity sees eddies no affordable grid carries.
 
 Burgers (nonlinear) has no posterior yet, so it is never VERIFIED: the agent runs one window, and when the
 readings are not fitted to the noise (the model is off) it switches to rolling short windows and keeps them
-if they fit better.
+if they fit better. If the registry also holds a solver for it (a learned skill), the ensemble smoother runs too,
+and the method that predicts held-out sensors better is kept.
+
+Every other 1-D time-dependent equation (v3.10.0) goes to the ensemble smoother (``ensemble_da``), which only needs
+a solver in the registry. It has no verdict yet (v3.11.0): CANDIDATE at best, UNVERIFIED when the readings are not
+fitted, the solver has not converged or the ensemble disagrees with itself by more than the tolerance allows.
+``options["method"]`` can force ``ensemble`` or ``dedicated``; ``auto`` keeps the dedicated method for the heat
+equation, whose posterior is what the verdict is made of.
 
 What was done is remembered (``AssimilationMemory``, a file of its own, kept apart from the solve experience):
 the LF grid that sufficed, the sparsity, the outcome. Next time the agent starts from that grid. The
@@ -46,6 +53,7 @@ import numpy as np
 from .assimilate import DEFAULTS, AssimilationResult, grid, low_fidelity
 from .identifiability import (
     CANDIDATE,
+    FAR,
     MISFIT_BAD,
     MISFIT_OK,
     RESIDUAL_OK,
@@ -61,6 +69,7 @@ from .identifiability import (
 from .observation import ObservationSet, relative_l2
 from .problem import PDEProblem
 from .verdict_calibration import verdict_window
+from .verify import SHOCK_KINDS
 
 START_LF_N = DEFAULTS["lf_n"]
 BUDGET = 3  # assimilate-and-judge rounds at most
@@ -68,7 +77,9 @@ LF_REFINE = 0.1  # refine the LF grid while doubling it still moves the LF field
 DONE, REQUEST_SENSOR, MODEL_MISMATCH, OUT_OF_BUDGET, NO_VERDICT = (
     "done", "request_sensor", "model_mismatch", "out_of_budget", "no_verdict")
 ACTION_NAMES = {DONE: "可信，结束", REQUEST_SENSOR: "信息不足：请按建议补测", MODEL_MISMATCH: "模型和数据对不上：补测也帮不了",
-                OUT_OF_BUDGET: "预算用完，停在这里", NO_VERDICT: "非线性问题暂无后验判定，只给候选答案"}
+                OUT_OF_BUDGET: "预算用完，停在这里", NO_VERDICT: "这类方程还没有可信判定，答案只供参考"}
+METHOD_CHOICES = ("auto", "dedicated", "ensemble")  # options["method"] for the 1-D equations (v3.10.0)
+DEDICATED = {"heat", "burgers", "kolmogorov", "rayleigh_benard"}  # kinds with an assimilation method of their own
 
 
 # --- memory ---------------------------------------------------------------------------------------------
@@ -163,9 +174,9 @@ class DAReport:
     scales: dict | None = None  # v3.9.0 (convection): the per-scale verdicts (large-scale circulation, Nu, KE)
 
     def std(self) -> np.ndarray | None:
-        """Posterior std of every point of the field (levels, nodes), if there is a posterior."""
+        """Posterior std of every point of the field (levels, nodes), or an ensemble's spread, if there is one."""
         if self.posterior is None:
-            return None
+            return getattr(self.result, "std", None)
         return np.sqrt(np.maximum(self.posterior.field_variance(), 0.0))
 
     def text(self) -> str:
@@ -173,9 +184,10 @@ class DAReport:
         if self.window:
             lines.append(f"  判定时间窗：{self.window['text']}")
         for k, r in enumerate(self.rounds, start=1):
-            parts = [f"LF 网格 {r.lf_n}", STATE_NAMES.get(r.state, r.state)]
+            generic = r.decision.startswith("通用集合平滑")  # its grid is the solver's, its number a spread
+            parts = [f"{'求解网格' if generic else 'LF 网格'} {r.lf_n}", STATE_NAMES.get(r.state, r.state)]
             if r.predicted is not None:
-                parts.append(f"预测误差 {r.predicted:.3g}")
+                parts.append(f"{'集合离散度' if generic else '预测误差'} {r.predicted:.3g}")
             if r.misfit is not None and math.isfinite(r.misfit):
                 if self.problem.kind == "rayleigh_benard":
                     parts.append(f"新息一致性 {r.misfit:.3g}")
@@ -232,8 +244,12 @@ def _sparsity(obs: ObservationSet) -> dict:
 def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float | None = None, budget: int = BUDGET,
                           lf_coefficients: dict | None = None, options: dict | None = None,
                           memory: AssimilationMemory | None = None, start_lf_n: int | None = None,
-                          loso: bool = True, emit: Callable[[str, str], None] | None = None) -> DAReport:
-    """Assimilate, judge, and decide: refine the LF model, ask for a sensor, or stop (see the module notes)."""
+                          loso: bool = True, emit: Callable[[str, str], None] | None = None,
+                          registry=None, time_order: int = 1) -> DAReport:
+    """Assimilate, judge, and decide: refine the LF model, ask for a sensor, or stop (see the module notes).
+
+    ``registry``: the solvers the ensemble smoother may call (default: the built-in ones); ``time_order``: the
+    equation's order in time."""
     started = time.perf_counter()
     say = emit or (lambda stage, text: None)
     view = problem.for_solver()  # never the exact solution
@@ -242,8 +258,16 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
     if view.kind == "rayleigh_benard":
         return _convection(view, obs, tol, options, memory, say, started, budget, start_lf_n=start_lf_n)
     tol = TOL if tol is None else float(tol)  # None: the default of the problem's own kind (2-D has its own)
+    options = dict(options or {})
+    method = options.pop("method", None) or "auto"
+    if method not in METHOD_CHOICES:
+        raise ValueError(f"method must be one of {', '.join(METHOD_CHOICES)}")
+    own_method = view.kind in ("heat", "burgers") and view.dim == 1 and view.boundary == "dirichlet"
+    if method == "ensemble" or (method == "auto" and not own_method):
+        return _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, registry, time_order)
     if view.kind == "burgers":
-        return _burgers(view, obs, tol, lf_coefficients, options, memory, say, started)
+        return _burgers(view, obs, tol, lf_coefficients, options, memory, say, started,
+                        registry if method == "auto" else None)
     opts = {**DEFAULTS, **(options or {})}
     sparsity = _sparsity(obs)
     signature = view.signature()
@@ -317,7 +341,76 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
     return report
 
 
-def _burgers(view, obs, tol, lf_coefficients, options, memory, say, started) -> DAReport:
+def _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, registry, time_order) -> DAReport:
+    """v3.10.0: any 1-D time-dependent equation with a solver in the registry, by the ensemble smoother."""
+    from .ensemble_da import DEFAULTS as ENSEMBLE
+    from .ensemble_da import assimilate_ensemble
+
+    say("assimilate", "通用同化：先量一遍现有求解器，再用集合平滑器只调用求解器来重构")
+    result = assimilate_ensemble(view, obs, registry, "ensemble", lf_coefficients, {**options, "_progress": say},
+                                 time_order)
+    info = result.info
+    learned = "（大模型写的技能）" if info["origin"] == "learned" else ""
+    reasons = [f"求解器 {info['solver']}{learned}，n = {info['n']}，{info['members']} 个成员 × {info['iterations']} 次更新",
+               "通用判定还没有做（v3.11.0）：最多判候选。集合离散度可能把误差低估到真实误差的一半左右，"
+               "也看不出方程或系数写错"]
+    state, action = CANDIDATE, NO_VERDICT
+    limit = float(options.get("numerical_tol", ENSEMBLE["numerical_tol"]))
+    if info["numerical_change"] > limit:
+        state = UNVERIFIED
+        reasons.append(f"求解器还没收敛：网格加密一倍，背景解仍变化 {info['numerical_change']:.2g}（要 ≤ {limit:g}）")
+    if info["spread"] > FAR * tol:
+        state = UNVERIFIED
+        inside = np.sqrt(np.mean(result.std**2, axis=0))
+        reasons.append(f"集合离散度 {info['spread']:.2g} 远大于 tol {tol:g}：传感器给的信息不够，"
+                       f"离散度最大在 x = {result.x[int(np.argmax(inside))]:.3g}")
+    if result.obs_misfit > MISFIT_OK:
+        state, action = UNVERIFIED, MODEL_MISMATCH
+        reasons.append(f"读数只拟合到 {result.obs_misfit:.3g} 倍噪声：方程、系数、边界或求解器和数据对不上")
+    if info["retried"]:
+        reasons.append(f"有 {info['retried']} 次成员求解发散，拉回集合中心后重算")
+    if view.kind in SHOCK_KINDS:
+        reasons.append("解里可能有激波：各成员的激波位置不同，平均后会抹平")
+    if time_order == 2:
+        reasons.append("时间二阶的方程只修正初始位移，初速度按题目给的用")
+    spread = float(info["spread"]) if math.isfinite(info["spread"]) else None  # an answer that is 0 everywhere has none
+    rounds = [DARound(int(info["n"]), state, spread, None, result.obs_misfit, None,
+                      f"通用集合平滑，{info['solver']}")]
+    report = DAReport(view, tol, state, action, result, rounds=rounds, reasons=reasons, lf_n=int(info["n"]),
+                      runtime=time.perf_counter() - started)
+    if memory is not None:  # no ``lf_n``: the grid here is the solver's, not an LF grid to start the heat rounds from
+        memory.add({"signature": view.signature(), "tol": tol, "state": state, "action": action, "rounds": 1,
+                    "method": "ensemble", "solver": info["solver"], "n": int(info["n"]), "spread": spread,
+                    "misfit": result.obs_misfit, **_sparsity(obs)})
+    return report
+
+
+def _against_ensemble(view, obs, result, dedicated, lf_coefficients, say, registry):
+    """The dedicated answer or the ensemble smoother's, whichever predicts held-out sensors better.
+
+    Returns ``(result, reason)``; ``(result, None)`` when the registry has no solver for the equation."""
+    from .ensemble_da import assimilate_ensemble, candidates, held_out_errors
+
+    if registry is None or not candidates(view, registry):
+        return result, None
+
+    def ensemble(part):
+        return assimilate_ensemble(view, part, registry, "ensemble", lf_coefficients)
+
+    say("assimilate", "技能库里有这个方程的求解器：用留出的传感器比较专用算法和通用集合平滑")
+    errors = held_out_errors(obs, {"dedicated": dedicated, "ensemble": ensemble})
+    if not errors:
+        return result, None
+    text = f"留出传感器的预测误差：专用算法 {errors['dedicated']:.3g}，通用集合平滑 {errors['ensemble']:.3g}"
+    if errors["ensemble"] < errors["dedicated"]:
+        try:
+            return ensemble(obs), text + "，采用通用集合平滑"
+        except ValueError as exc:
+            return result, f"{text}；通用算法用全部读数时失败（{exc}），仍用专用算法"
+    return result, text + "，采用专用算法"
+
+
+def _burgers(view, obs, tol, lf_coefficients, options, memory, say, started, registry=None) -> DAReport:
     from .burgers_da import assimilate_burgers, rolling
 
     opts = dict(options or {})
@@ -340,12 +433,23 @@ def _burgers(view, obs, tol, lf_coefficients, options, memory, say, started) -> 
             result = roll
             reasons.append(f"单窗口读数拟合 {single.obs_misfit:.3g}σ，滚动窗口 {roll.obs_misfit:.3g}σ："
                            "模型有误差，短窗口让它每段重新对齐读数")
-    report = DAReport(view, tol, "candidate", NO_VERDICT, result, rounds=rounds, reasons=reasons,
+
+    def dedicated(part):
+        if result.method == "burgers_rolling":
+            return rolling(view, part, windows, lf_coefficients, opts)
+        return assimilate_burgers(view, part, lf_coefficients, {**opts, "nt": int(opts.get("nt", 64)) * windows})
+
+    picked, why = _against_ensemble(view, obs, result, dedicated, lf_coefficients, say, registry)
+    if why:
+        reasons.append(why)
+        rounds.append(DARound(int(picked.info.get("n", rounds[0].lf_n)), "candidate", None, None, picked.obs_misfit,
+                              None, "留出传感器比较后" + ("换成通用集合平滑" if picked is not result else "仍用专用算法")))
+    report = DAReport(view, tol, "candidate", NO_VERDICT, picked, rounds=rounds, reasons=reasons,
                       lf_n=rounds[0].lf_n, runtime=time.perf_counter() - started)
     if memory is not None:
         memory.add({"signature": view.signature(), "tol": tol, "lf_n": report.lf_n, "state": report.state,
-                    "action": NO_VERDICT, "rounds": len(rounds), "method": result.method,
-                    "misfit": result.obs_misfit, **_sparsity(obs)})
+                    "action": NO_VERDICT, "rounds": len(rounds), "method": picked.method,
+                    "misfit": picked.obs_misfit, **_sparsity(obs)})
     return report
 
 

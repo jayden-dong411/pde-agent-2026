@@ -4,114 +4,142 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PDE Agent</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30' fill='none' stroke='%231d5fa8' stroke-linecap='round'%3E%3Crect x='1' y='1' width='28' height='28' rx='8' fill='%23fff' stroke-width='1.5'/%3E%3Cpath d='M6 19 C10 6, 14 6, 15 15 S20 24, 24 11' stroke-width='2.4'/%3E%3C/svg%3E">
 <style>
-/* v2.0.1 look: frosted glass panels floating over a faint solution field.
-   The backdrop is the level-set picture of sin(pi x) sin(pi y), the ground state of the Poisson
-   problem on the unit square, drawn as isolines over three soft colour fields. Everything is inline:
-   the page has to work offline, so no web fonts and no CDN. */
+/* v3.9.1 look: white frosted glass over four slow, soft colour blobs, with the level sets of
+   sin(pi x) sin(pi y) (the ground state of the Poisson problem on the unit square) kept as a faint signature.
+   Everything is inline: the page has to work offline, so no web fonts and no CDN. */
 :root {
-  --ground: #e5ebf4;
-  --field-a: rgba(29, 95, 168, .28); --field-b: rgba(74, 144, 226, .22); --field-c: rgba(196, 168, 120, .15);
-  --iso: #1d5fa8; --iso-opacity: .15;
-  --glass: rgba(255, 255, 255, .56); --glass-strong: rgba(250, 252, 255, .88);
-  --glass-rim: rgba(255, 255, 255, .78); --glass-edge: rgba(18, 36, 62, .10);
-  --glass-shadow: 0 1px 0 rgba(255, 255, 255, .7) inset, 0 18px 40px -22px rgba(18, 42, 74, .42), 0 2px 6px -2px rgba(18, 42, 74, .10);
-  --blur: saturate(160%) blur(22px);
-  --surface: rgba(255, 255, 255, .72); --soft: rgba(255, 255, 255, .42); --soft-line: rgba(18, 36, 62, .09);
-  --track: rgba(18, 36, 62, .065); --line: rgba(18, 36, 62, .11); --field-line: rgba(18, 36, 62, .17);
-  --ink: #102033; --muted: #4a5d73; --faint: #73859a;
-  --accent: #1d5fa8; --accent-ink: #164a85; --accent-soft: rgba(29, 95, 168, .12); --on-accent: #ffffff;
-  --accent-glow: 0 10px 24px -10px rgba(29, 95, 168, .62);
+  --ground: #f4f6fb; --ground-wash: linear-gradient(160deg, #fbfcff 0%, #f1f3fa 55%, #f7f3f1 100%);
+  --blob-a: #c9d6ff; --blob-b: #e6d9ff; --blob-c: #ffe2d4; --blob-d: #cfeee6; --blob-1: .55; --blob-2: .45;
+  --iso: #1d5fa8; --iso-opacity: .09;
+  --glass: rgba(255, 255, 255, .58); --glass-strong: rgba(255, 255, 255, .78); --glass-dialog: rgba(255, 255, 255, .84);
+  --glass-rim: rgba(255, 255, 255, .85);
+  --glass-shadow: 0 1px 1px rgba(20, 24, 40, .03), 0 8px 24px -8px rgba(30, 40, 80, .12), 0 24px 60px -24px rgba(30, 40, 80, .14), inset 0 1px 0 rgba(255, 255, 255, .9);
+  --pill-shadow: 0 4px 14px -6px rgba(30, 40, 80, .15);
+  --blur: blur(28px) saturate(180%);
+  --surface: rgba(255, 255, 255, .78); --soft: rgba(255, 255, 255, .5); --soft-line: rgba(20, 24, 40, .08);
+  --track: rgba(20, 24, 40, .06); --line: rgba(20, 24, 40, .08); --field-line: rgba(20, 24, 40, .14);
+  --ink: #15171c; --muted: #4a4f5c; --faint: #5f6576;
+  --accent: #1d5fa8; --accent-ink: #164a85; --accent-soft: rgba(29, 95, 168, .10);
+  --cta: #15171c; --cta-hover: #2a2e38; --on-cta: #ffffff; --cta-shadow: 0 10px 24px -10px rgba(20, 24, 40, .5);
   --s2: #6b4fb8; --s3: #b7791f; --s4: #0f7b6c; --s5: #b5446e; --s6: #4d7c2a;
   --exact: #c4511f; --ok: #17643f; --ok-soft: rgba(26, 106, 67, .13); --bad: #b42318; --bad-soft: rgba(180, 35, 24, .11);
-  --warn: #835400; --warn-soft: rgba(176, 116, 0, .14);
-  --bar-ink: var(--ink); --bar-muted: var(--muted); --bar-raised: rgba(255, 255, 255, .7); --bar-line: var(--field-line); --bar-accent: var(--accent);
-  --hero: linear-gradient(140deg, #2169b8 0%, #184e94 62%, #14366b 100%); --hero-ink: #f3f8ff; --hero-muted: rgba(225, 238, 255, .76); --hero-accent: #a7ceff;
-  --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
-  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --warn: #7a4d00; --warn-soft: rgba(176, 116, 0, .14);
+  --hero: linear-gradient(140deg, #2169b8 0%, #184e94 62%, #14366b 100%); --hero-ink: #f3f8ff; --hero-muted: #dbe8fb; --hero-accent: #c4deff;
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='none' stroke='%234a4f5c' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E");
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --serif: "New York", ui-serif, Georgia, "Songti SC", "Noto Serif SC", serif;
+  --figure: "New York", ui-serif, "STIX Two Text", "Times New Roman", serif;  /* lining digits: Georgia's old-style ones make 8.04e-4 hard to read */
+  --mono: ui-monospace, SFMono-Regular, Menlo, "IBM Plex Mono", Consolas, monospace;
   --math: "Source Serif 4", "STIX Two Text", "Cambria Math", Georgia, "Times New Roman", serif;
   --r-panel: 22px; --r-inner: 14px; --r-control: 10px;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --bar-h: 72px;  /* the visible height of the sticky bar; the script keeps it exact */
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --ground: #08101c;
-    --field-a: rgba(58, 134, 224, .26); --field-b: rgba(42, 96, 186, .22); --field-c: rgba(110, 152, 220, .12);
-    --iso: #7ab6f7; --iso-opacity: .10;
-    --glass: rgba(18, 29, 46, .54); --glass-strong: rgba(16, 26, 42, .90);
-    --glass-rim: rgba(255, 255, 255, .09); --glass-edge: rgba(0, 0, 0, .35);
-    --glass-shadow: 0 1px 0 rgba(255, 255, 255, .06) inset, 0 24px 48px -24px rgba(0, 0, 0, .8), 0 2px 8px -2px rgba(0, 0, 0, .4);
-    --surface: rgba(8, 15, 28, .55); --soft: rgba(255, 255, 255, .04); --soft-line: rgba(255, 255, 255, .08);
-    --track: rgba(255, 255, 255, .06); --line: rgba(255, 255, 255, .10); --field-line: rgba(255, 255, 255, .16);
-    --ink: #e8eff8; --muted: #9cb0c8; --faint: #788ea8;
-    --accent: #5ea5f5; --accent-ink: #9bc8ff; --accent-soft: rgba(94, 165, 245, .16); --on-accent: #061930;
-    --accent-glow: 0 10px 28px -12px rgba(94, 165, 245, .68);
+    --ground: #15171d; --ground-wash: linear-gradient(160deg, #181b23 0%, #15171d 55%, #191719 100%);
+    --blob-a: #3f5bb5; --blob-b: #6a4fa8; --blob-c: #8a5a45; --blob-d: #2f7a6c; --blob-1: .28; --blob-2: .18;
+    --iso: #7ab6f7; --iso-opacity: .06;
+    --glass: rgba(34, 37, 47, .66); --glass-strong: rgba(70, 76, 94, .8); --glass-dialog: rgba(30, 33, 42, .9);
+    --glass-rim: rgba(255, 255, 255, .08);
+    --glass-shadow: 0 1px 1px rgba(0, 0, 0, .2), 0 8px 24px -8px rgba(0, 0, 0, .45), 0 24px 60px -24px rgba(0, 0, 0, .6);
+    --pill-shadow: 0 4px 14px -6px rgba(0, 0, 0, .5);
+    --surface: rgba(18, 20, 27, .6); --soft: rgba(255, 255, 255, .045); --soft-line: rgba(255, 255, 255, .08);
+    --track: rgba(255, 255, 255, .07); --line: rgba(255, 255, 255, .09); --field-line: rgba(255, 255, 255, .16);
+    --ink: #eceef4; --muted: #b4bac8; --faint: #9aa1b2;
+    --accent: #6aaef8; --accent-ink: #a3ceff; --accent-soft: rgba(106, 174, 248, .16);
+    --cta: #eceef4; --cta-hover: #ffffff; --on-cta: #15171c; --cta-shadow: 0 10px 24px -10px rgba(0, 0, 0, .7);
     --s2: #b39ddb; --s3: #e6b450; --s4: #58c7b8; --s5: #e889ad; --s6: #9ccc65;
     --exact: #f0915e; --ok: #6bd3a3; --ok-soft: rgba(99, 201, 154, .14); --bad: #f48b7f; --bad-soft: rgba(242, 134, 122, .14);
     --warn: #efc06a; --warn-soft: rgba(233, 183, 90, .14);
-    --bar-raised: rgba(255, 255, 255, .08);
-    --hero: linear-gradient(140deg, #1b58a0 0%, #15427d 60%, #122d5c 100%); --hero-ink: #f0f7ff; --hero-muted: rgba(220, 234, 252, .74); --hero-accent: #9cc8ff;
+    --hero: linear-gradient(140deg, #1b58a0 0%, #15427d 60%, #122d5c 100%); --hero-ink: #f0f7ff; --hero-muted: #cfdff5; --hero-accent: #b5d6ff;
+    --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='none' stroke='%23b4bac8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E");
     color-scheme: dark;
   }
 }
+/* no frost and no blobs for people who ask for less transparency, or whose browser cannot blur */
+@media (prefers-reduced-transparency: reduce) {
+  :root { --glass: #ffffff; --glass-strong: #ffffff; --glass-dialog: #ffffff; --glass-rim: rgba(20, 24, 40, .12); --surface: #ffffff; --soft: #f7f8fc; --blur: none; --blob-1: 0; --blob-2: 0; }
+}
+@media (prefers-reduced-transparency: reduce) and (prefers-color-scheme: dark) {
+  :root { --glass: #22252f; --glass-strong: #464c60; --glass-dialog: #22252f; --glass-rim: rgba(255, 255, 255, .14); --surface: #171920; --soft: #2a2d38; }
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root { --glass: var(--glass-dialog); }
+}
 * { box-sizing: border-box; }
-html { background: var(--ground); }
-body { margin: 0; min-height: 100vh; background: transparent; color: var(--ink); font: 14.5px/1.6 var(--sans); -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
+html { background: var(--ground); scroll-behavior: smooth; scroll-padding-top: calc(var(--bar-h) + 16px); -webkit-text-size-adjust: 100%; }
+body { margin: 0; min-height: 100dvh; background: transparent; color: var(--ink); font: 14.5px/1.6 var(--sans); -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
 button, input, select, textarea { font: inherit; color: inherit; }
 a { color: var(--accent); }
 .mono { font-family: var(--mono); }
 .hidden { display: none !important; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button, select, summary, .provider, .check, .nav a { touch-action: manipulation; }
+button, select, input, textarea, .nav a, .provider { transition: background-color .2s, border-color .2s, color .2s, box-shadow .2s, transform .2s var(--ease); }
+button:not(:disabled):active { transform: scale(.98); }
+.skip { position: fixed; left: 16px; top: -60px; z-index: 60; padding: 10px 18px; border-radius: 999px; background: var(--cta); color: var(--on-cta); text-decoration: none; }
+.skip:focus { top: 12px; }
+@keyframes rise { from { opacity: 0; transform: translateY(10px); } }
 
-/* backdrop: colour fields + isolines, fixed behind everything */
-.backdrop { position: fixed; inset: 0; z-index: -1; pointer-events: none; overflow: hidden;
-  background:
-    radial-gradient(48vmax 40vmax at 88% 6%, var(--field-a), transparent 70%),
-    radial-gradient(42vmax 36vmax at 4% 58%, var(--field-b), transparent 72%),
-    radial-gradient(30vmax 26vmax at 62% 104%, var(--field-c), transparent 70%),
-    var(--ground); }
+/* backdrop: four drifting blobs and the isolines, fixed behind everything */
+.backdrop { position: fixed; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; background: var(--ground-wash), var(--ground); }
+.backdrop i { position: absolute; border-radius: 50%; filter: blur(70px); animation: drift 26s ease-in-out infinite alternate; }
+.backdrop i:nth-of-type(1) { width: 46vmax; height: 46vmax; left: -12vmax; top: -14vmax; background: var(--blob-a); opacity: var(--blob-1); }
+.backdrop i:nth-of-type(2) { width: 38vmax; height: 38vmax; right: -10vmax; top: 8vmax; background: var(--blob-b); opacity: var(--blob-1); animation-delay: -8s; }
+.backdrop i:nth-of-type(3) { width: 40vmax; height: 40vmax; left: 10vmax; bottom: -18vmax; background: var(--blob-c); opacity: var(--blob-2); animation-delay: -14s; }
+.backdrop i:nth-of-type(4) { width: 26vmax; height: 26vmax; right: 12vmax; bottom: 6vmax; background: var(--blob-d); opacity: var(--blob-2); animation-delay: -4s; }
+@keyframes drift { to { transform: translate(4vmax, 3vmax) scale(1.08); } }
 .backdrop svg { position: absolute; width: 1100px; height: 1100px; right: -260px; top: -340px; color: var(--iso); opacity: var(--iso-opacity);
   -webkit-mask-image: radial-gradient(closest-side, #000 55%, transparent); mask-image: radial-gradient(closest-side, #000 55%, transparent); }
-.backdrop svg + svg { right: auto; top: auto; left: -420px; bottom: -520px; width: 900px; height: 900px; transform: rotate(18deg); }
 
 /* glass surfaces */
-.glass, .card, .topbar .wrap { background: var(--glass); border: 1px solid var(--glass-rim); box-shadow: var(--glass-shadow), 0 0 0 1px var(--glass-edge);
-  -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); }
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .glass, .card, .topbar .wrap { background: var(--glass-strong); }
-}
-@media (prefers-reduced-transparency: reduce) {
-  .glass, .card, .topbar .wrap { background: var(--glass-strong); -webkit-backdrop-filter: none; backdrop-filter: none; }
-}
+.card, .topbar .wrap { background: var(--glass); border: 1px solid var(--glass-rim); box-shadow: var(--glass-shadow); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); }
 
-/* top bar: a floating glass strip */
-.topbar { position: sticky; top: 0; z-index: 10; padding: 12px 32px 0; color: var(--bar-ink); }
-.topbar .wrap { max-width: 1360px; margin: 0 auto; padding: 8px 10px 8px 16px; border-radius: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 22px; }
-.brand { display: flex; align-items: center; gap: 10px; }
+/* top bar: a floating glass strip, one row; the links show which section is on screen */
+.topbar { position: sticky; top: 0; z-index: 10; padding: 12px 32px 0; }
+.topbar .wrap { max-width: 1360px; margin: 0 auto; padding: 8px 10px 8px 16px; border-radius: 18px; display: flex; align-items: center; gap: 10px 20px; }
+.brand { display: flex; align-items: center; gap: 10px; flex: none; }
 .brand svg { color: var(--accent); }
-.brand b { font-size: 17px; font-weight: 600; letter-spacing: -.01em; }
-.chip { font-family: var(--mono); font-size: 12px; padding: 1px 8px; border: 1px solid var(--bar-line); border-radius: 999px; color: var(--bar-muted); }
-.nav { display: flex; gap: 2px; flex-wrap: wrap; }
-.nav a { color: var(--bar-muted); text-decoration: none; padding: 7px 14px; border-radius: 10px; }
-.nav a:hover { color: var(--bar-ink); background: var(--bar-raised); }
-.nav a.current { color: var(--accent-ink); background: var(--accent-soft); font-weight: 600; }
-.llm { margin-left: auto; display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--bar-muted); flex-wrap: wrap; }
+.brand b { font: 600 18px/1.2 var(--serif); letter-spacing: -.01em; }
+.chip { font-family: var(--mono); font-size: 12px; padding: 1px 8px; border: 1px solid var(--field-line); border-radius: 999px; color: var(--muted); }
+.nav { display: flex; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.nav::-webkit-scrollbar { display: none; }
+.nav a { flex: none; color: var(--muted); text-decoration: none; padding: 7px 13px; border-radius: 999px; white-space: nowrap; }
+.nav a:hover { color: var(--ink); background: var(--track); }
+.nav a:focus-visible { outline-offset: -2px; }
+.nav a.current { color: var(--accent-ink); background: var(--glass-strong); font-weight: 600; box-shadow: var(--pill-shadow); }
+.llm { margin-left: auto; flex: none; font-size: 13px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: #e0a43a; flex: none; box-shadow: 0 0 0 3px rgba(224, 164, 58, .2); }
 .dot.ready { background: #2fb67a; box-shadow: 0 0 0 3px rgba(47, 182, 122, .2); }
-.llm-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; border: 1px solid var(--bar-line); border-radius: 10px; background: var(--surface); color: var(--bar-ink); cursor: pointer; }
-.llm-btn:hover { background: var(--bar-raised); }
-.llm-btn .mono { font-size: 12px; color: var(--bar-muted); }
-.llm-btn .cta { color: var(--bar-accent); font-weight: 600; }
+.llm-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 14px; border: 1px solid var(--glass-rim); border-radius: 999px; background: var(--glass-strong); box-shadow: var(--pill-shadow); cursor: pointer; white-space: nowrap; }
+.llm-btn:hover { transform: translateY(-1px); }
+.llm-btn .mono { font-size: 12px; color: var(--muted); }
+.llm-btn .cta { color: var(--accent-ink); font-weight: 600; }
+@media (max-width: 1240px) { #llm-model { display: none; } }
+/* two rows when one is too narrow: the brand row scrolls away, the links stay */
+@media (max-width: 1100px) {
+  .topbar { top: -56px; padding-top: 8px; }
+  .topbar .wrap { flex-wrap: wrap; justify-content: space-between; padding: 6px; gap: 6px 10px; }
+  .brand { height: 44px; padding-left: 8px; }
+  .llm-btn { min-height: 44px; }
+  .nav { order: 3; flex: 1 0 100%; }
+  .nav a { padding: 10px 14px; }
+}
 
 /* dialogs: denser glass so the form stays readable */
-dialog.settings { width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; border: 1px solid var(--glass-rim); border-radius: var(--r-panel); background: var(--glass-strong); color: var(--ink);
-  box-shadow: 0 30px 80px -20px rgba(10, 24, 48, .55); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); }
-dialog.settings::backdrop { background: rgba(10, 22, 42, .38); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+dialog.settings { width: min(520px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 0; border: 1px solid var(--glass-rim); border-radius: 26px; background: var(--glass-dialog); color: var(--ink);
+  box-shadow: 0 30px 80px -20px rgba(20, 24, 40, .45); -webkit-backdrop-filter: blur(40px); backdrop-filter: blur(40px); }
+dialog.settings[open] { animation: rise .35s var(--ease); }
+dialog.settings::backdrop { background: rgba(20, 24, 40, .32); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
 .settings form { display: flex; flex-direction: column; gap: 18px; padding: 24px 26px; }
 .settings .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
 .settings .head h2 { font-size: 19px; }
 .settings .head p { margin: 6px 0 0; font-size: 13px; color: var(--muted); }
-.icon-btn { width: 36px; height: 36px; flex: none; border: 0; border-radius: var(--r-control); background: transparent; color: var(--muted); font-size: 20px; line-height: 1; cursor: pointer; }
+.icon-btn { width: 40px; height: 40px; flex: none; display: grid; place-items: center; border: 0; border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer; }
 .icon-btn:hover { background: var(--track); color: var(--ink); }
 .providers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; border: 0; margin: 0; padding: 0; min-width: 0; }
 .providers legend { padding: 0; margin-bottom: 6px; font-size: 12px; font-weight: 500; color: var(--muted); }
@@ -124,45 +152,55 @@ dialog.settings::backdrop { background: rgba(10, 22, 42, .38); -webkit-backdrop-
 .key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 input[type=password] { width: 100%; min-width: 0; height: 44px; padding: 0 12px; border: 1px solid var(--field-line); border-radius: var(--r-control); background: var(--surface); color: var(--ink); font-family: var(--mono); font-size: 13px; }
 .plain-btn { height: 44px; padding: 0 16px; border: 1px solid var(--field-line); border-radius: var(--r-control); background: var(--surface); cursor: pointer; white-space: nowrap; }
-.plain-btn:hover { background: var(--bar-raised); }
+.plain-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.plain-btn:hover:not(:disabled) { border-color: var(--accent); }
+.plain-btn:disabled { opacity: .5; cursor: default; }
 .link-btn { align-self: flex-start; padding: 4px 0; border: 0; background: none; color: var(--bad); font-size: 13px; cursor: pointer; text-decoration: underline; }
 .actions { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
 .actions .go { height: 44px; padding: 0 22px; }
 .saved { margin: 0; padding: 8px 12px; border-radius: var(--r-control); background: var(--ok-soft); color: var(--ok); font-size: 13px; }
-.inline-btn { margin-left: 4px; padding: 0; border: 0; background: none; color: var(--accent); font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.inline-btn { margin-left: 4px; min-height: 24px; padding: 0 2px; border: 0; background: none; color: var(--accent); font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
 
 /* layout: the problem sticks on the left while results scroll on the right */
 main { max-width: 1424px; margin: 0 auto; padding: 24px 32px 64px; display: flex; flex-direction: column; gap: 28px; }
 .columns { display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; }
 .card { border-radius: var(--r-panel); }
-.composer { flex: 1 1 380px; max-width: 450px; min-width: 0; }
+.composer, .results > .card { animation: rise .45s var(--ease); }
+.composer { flex: 1 1 380px; max-width: 450px; min-width: 0; display: flex; flex-direction: column; }
 .results { flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 18px; }
-h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -.01em; line-height: 1.3; }
+h2 { margin: 0; font: 600 20px/1.3 var(--serif); letter-spacing: -.01em; text-wrap: balance; }
 h3 { margin: 0; font-size: 15.5px; font-weight: 600; }
-@media (min-width: 1100px) {
-  .composer { position: sticky; top: 84px; max-height: calc(100vh - 100px); overflow-y: auto; scrollbar-width: thin; }
+/* two columns: the form scrolls inside its card, the solve button below it is always in view */
+@media (min-width: 1028px) {
+  .composer { position: sticky; top: calc(var(--bar-h) + 16px); max-height: calc(100dvh - var(--bar-h) - 32px); }
+  .composer-body { overflow-y: auto; min-height: 0; scrollbar-width: thin; }
 }
-@media (max-width: 720px) {
-  .topbar { position: static; padding: 10px 12px 0; }
-  main { padding: 16px 12px 40px; gap: 20px; }
-  .llm { margin-left: 0; }
-  .composer { max-width: none; }
-}
+/* with the two-row bar the card starts lower, below both rows */
+@media (min-width: 1028px) and (max-width: 1100px) { .composer { max-height: calc(100dvh - var(--bar-h) - 104px); } }
+@media (max-width: 1027px) { .composer { max-width: none; } }
 
 /* composer */
 .composer-head { padding: 22px 22px 0; display: flex; flex-direction: column; gap: 14px; }
 .segmented { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 4px; background: var(--track); border-radius: 12px; }
 .segmented button { height: 38px; border: 0; border-radius: 9px; background: transparent; color: var(--muted); cursor: pointer; }
 .segmented button:hover { color: var(--ink); }
-.segmented button[aria-selected="true"] { background: var(--glass-strong); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(18, 36, 62, .16), 0 0 0 1px var(--glass-rim); }
-.composer-body { padding: 16px 22px 22px; display: flex; flex-direction: column; gap: 14px; }
+.segmented button[aria-selected="true"] { background: var(--glass-strong); color: var(--ink); font-weight: 600; box-shadow: 0 2px 8px -2px rgba(30, 40, 80, .2); }
+/* the equation family is a filter on the form, one level below the input-mode tabs: pills, not another tab bar */
+.family { display: flex; flex-wrap: wrap; gap: 8px; }
+.family button { min-height: 34px; padding: 0 14px; border: 1px solid var(--glass-rim); border-radius: 999px; background: var(--glass-strong); color: var(--muted); font-size: 13px; box-shadow: var(--pill-shadow); cursor: pointer; }
+.family button:hover { color: var(--ink); }
+.family button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; box-shadow: none; }
+.composer-body { padding: 16px 22px 18px; display: flex; flex-direction: column; gap: 14px; }
+.composer-foot { flex: none; padding: 14px 22px 20px; display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--line); }
+.composer-foot .job-log { max-height: 26vh; overflow-y: auto; }
 .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .field > label, .label { font-size: 12.5px; font-weight: 500; color: var(--muted); }
 .field > label span { font-weight: 400; color: var(--faint); }
 .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-input[type=text], select, textarea { width: 100%; min-width: 0; border: 1px solid var(--field-line); border-radius: var(--r-control); background: var(--surface); color: var(--ink); }
-input[type=text], select { height: 40px; padding: 0 12px; }
-input[type=text] { font-family: var(--mono); font-size: 13px; }
+input[type=text], input[type=number], select, textarea { width: 100%; min-width: 0; border: 1px solid var(--field-line); border-radius: var(--r-control); background: var(--surface); color: var(--ink); }
+input[type=text], input[type=number], select { height: 40px; padding: 0 12px; }
+select { appearance: none; -webkit-appearance: none; padding-right: 34px; background-image: var(--chevron); background-repeat: no-repeat; background-position: right 12px center; text-overflow: ellipsis; cursor: pointer; }
+input[type=text], input[type=number] { font-family: var(--mono); font-size: 13px; }
 select option { background: var(--ground); }
 textarea { min-height: 140px; padding: 10px 12px; resize: vertical; line-height: 1.6; }
 input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
@@ -177,7 +215,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .preview-body { display: flex; flex-wrap: wrap; gap: 20px 32px; align-items: center; }
 .preview-eq { flex: 1 1 280px; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .preview-eq .top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.preview-eq .top h2 { font-size: 13px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
+.preview-eq .top h2 { font-family: var(--sans); font-size: 13px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
 .preview-eq .formula { font-size: clamp(30px, 3.2vw, 42px); line-height: 1.2; letter-spacing: -.005em; }
 .preview-plot { flex: 1.2 1 300px; min-width: 0; }
 .preview-plot figure.map { max-width: 300px; margin: 0 auto; }
@@ -188,15 +226,22 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .conds dd.derived { font-family: var(--sans); color: var(--muted); }
 .ideas { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
 .ideas button { text-align: left; padding: 12px 14px; border: 1px solid var(--soft-line); border-radius: var(--r-inner); background: var(--soft); cursor: pointer; line-height: 1.6; }
+.ideas button:hover, .chat-ideas button:hover { transform: translateY(-1px); }
 .ideas button:hover { border-color: var(--accent); background: var(--accent-soft); }
 .empty.compact { padding: 22px 16px; flex-direction: row; justify-content: center; text-align: left; gap: 14px; }
 details.more { border-top: 1px solid var(--line); padding-top: 10px; }
 details.more summary { cursor: pointer; font-size: 13px; font-weight: 500; color: var(--accent-ink); min-height: 32px; display: flex; align-items: center; gap: 6px; list-style: none; }
 details.more summary::-webkit-details-marker { display: none; }
-details.more summary svg { transition: transform .15s; }
+details.more summary svg { flex: none; transition: transform .2s var(--ease); }
 details.more[open] summary svg { transform: rotate(90deg); }
 details.more .inner { display: flex; flex-direction: column; gap: 12px; padding-top: 8px; }
 .hint { font-size: 12.5px; color: var(--muted); margin: 0; }
+p.hint { max-width: 60em; text-wrap: pretty; }
+details.about { border: 0; padding: 0; margin-top: -8px; }
+.about .inner { padding: 4px 0 6px 18px; }
+.about dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 18px; margin: 0; max-width: 860px; font-size: 13px; }
+.about dt { font-weight: 600; }
+.about dd { margin: 0; color: var(--muted); }
 .hint code { font-family: var(--mono); background: var(--track); padding: 1px 5px; border-radius: 5px; }
 .tol { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.2fr); gap: 6px; }
 .tol button { height: 40px; border: 1px solid var(--field-line); border-radius: var(--r-control); background: var(--surface); font-family: var(--mono); font-size: 13px; cursor: pointer; }
@@ -205,24 +250,24 @@ details.more .inner { display: flex; flex-direction: column; gap: 12px; padding-
 .check { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; cursor: pointer; min-height: 44px; }
 .check input { width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); flex: none; }
 .check small { display: block; color: var(--muted); font-size: 12px; }
-.go { height: 50px; border: 0; border-radius: 12px; background: var(--accent); background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, #fff), var(--accent)); color: var(--on-accent); font-size: 15.5px; font-weight: 600; cursor: pointer;
-  display: flex; align-items: center; justify-content: center; gap: 8px; box-shadow: var(--accent-glow), 0 1px 0 rgba(255, 255, 255, .25) inset; }
-.go:hover { filter: brightness(1.07); }
-.go:active { transform: translateY(1px); }
+.go { height: 50px; border: 0; border-radius: 14px; background: var(--cta); color: var(--on-cta); font-size: 15.5px; font-weight: 600; cursor: pointer;
+  display: flex; align-items: center; justify-content: center; gap: 8px; box-shadow: var(--cta-shadow); }
+.go:hover:not(:disabled) { background: var(--cta-hover); transform: translateY(-1px); }
 .go:disabled { cursor: wait; opacity: .75; }
 .spinner { width: 16px; height: 16px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .status { font-size: 13px; color: var(--muted); margin: 0; text-align: center; }
-.job { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: var(--r-control); background: var(--accent-soft, rgba(29, 95, 168, .08)); font-size: 13px; }
+.job { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: var(--r-control); background: var(--accent-soft); font-size: 13px; }
 .job-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .job-head span { color: var(--muted); font-variant-numeric: tabular-nums; }
-.cancel { min-height: 36px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--bad); background: transparent; color: var(--bad); font-weight: 600; cursor: pointer; }
+.cancel { min-height: 36px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--bad); background: transparent; color: var(--bad); font-weight: 600; cursor: pointer; }
 .cancel:disabled { opacity: .5; cursor: wait; }
 .job-log { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; color: var(--muted); overflow-wrap: anywhere; }
 .job-log li:last-child { color: inherit; }
 .alert { margin: 0; padding: 10px 12px; border-radius: var(--r-control); background: var(--bad-soft); color: var(--bad); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* results */
+#result { animation: rise .45s var(--ease); }
 .panel { padding: 24px 26px; display: flex; flex-direction: column; gap: 18px; }
 .result-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 999px; font-size: 13.5px; font-weight: 600; border: 1px solid transparent; }
@@ -239,7 +284,7 @@ details.more .inner { display: flex; flex-direction: column; gap: 12px; padding-
 .stat .sub { font-size: 12px; color: var(--muted); line-height: 1.5; }
 .stat.hero { background: var(--hero); border-color: rgba(255, 255, 255, .14); color: var(--hero-ink); padding: 18px 20px; box-shadow: 0 16px 34px -18px rgba(18, 56, 114, .75); }
 .stat.hero .k { color: var(--hero-muted); }
-.stat.hero .v { font-size: clamp(30px, 3vw, 40px); font-weight: 500; line-height: 1.15; margin: 4px 0; letter-spacing: -.02em; }
+.stat.hero .v { font-size: clamp(30px, 3vw, 40px); line-height: 1.15; margin: 4px 0; letter-spacing: -.02em; font-family: var(--figure); font-weight: 600; font-variant-numeric: lining-nums tabular-nums; }
 .stat.hero .sub { color: var(--hero-accent); font-size: 13px; }
 @media (max-width: 720px) { .stats { grid-template-columns: 1fr; } }
 figure { margin: 0; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
@@ -257,7 +302,6 @@ svg.chart .area { fill: var(--accent); fill-opacity: .10; }
 svg.chart .exact { stroke: var(--exact); }
 .stack { display: flex; flex-direction: column; gap: 16px; }
 textarea.short { min-height: 88px; font-family: var(--mono); font-size: 13px; }
-.family { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .formula .ode-line { display: block; }
 .finals { width: auto; min-width: 50%; }
 .finals td, .finals th { font-family: var(--mono); }
@@ -308,7 +352,7 @@ canvas { width: 100%; height: auto; image-rendering: pixelated; border-radius: v
 
 /* memory and methods */
 .section-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
-.section-head h2 { font-size: 20px; }
+.section-head h2 { font-size: 22px; }
 .section-head > span { font-size: 13px; color: var(--muted); }
 .memory { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
 .mem { border: 1px solid var(--soft-line); border-radius: var(--r-inner); background: var(--soft); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
@@ -343,7 +387,8 @@ th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 .state.stuck { background: var(--warn-soft); color: var(--warn); }
 .da-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 16px; }
 .da-controls .field { min-width: 120px; }
-.da-controls input[type=number] { width: 96px; height: 40px; padding: 0 10px; }
+.da-controls input[type=number] { width: 110px; }
+#da-stats { grid-template-columns: repeat(auto-fit, minmax(180px, 300px)); }
 .da-controls .go { height: 44px; padding: 0 22px; }
 .da-data { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .da-data textarea { min-height: 150px; font-family: var(--mono); font-size: 12.5px; }
@@ -381,6 +426,8 @@ th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 .da-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .da-table th, .da-table td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--soft-line); vertical-align: top; }
 .da-table th { color: var(--muted); font-weight: 500; }
+.da-table td { white-space: normal; }
+.da-diag { display: flex; flex-direction: column; gap: 10px; }
 .da-table td.da-num { font-family: var(--mono); }
 .da-table summary { cursor: pointer; }
 .da-chip { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
@@ -394,7 +441,7 @@ th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 .da-formula .op { font-style: normal; }
 .da-layers { display: flex; flex-wrap: wrap; gap: 8px 18px; }
 .da-layers .seg { display: inline-flex; align-items: center; gap: 4px; }
-.da-layers .seg button { padding: 4px 10px; border-radius: var(--r-control); border: 1px solid var(--field-line); background: var(--surface); cursor: pointer; font-size: 12.5px; }
+.da-layers .seg button { min-height: 32px; padding: 4px 12px; border-radius: var(--r-control); border: 1px solid var(--field-line); background: var(--surface); cursor: pointer; font-size: 12.5px; }
 .da-layers .seg button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .da-maps .da-view { padding: 4px; border-radius: 12px; transition: box-shadow .15s; }
 .da-maps .da-view.focus { box-shadow: 0 0 0 3px var(--accent); }
@@ -404,30 +451,65 @@ th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 .da-scale-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .da-scale-row i { display: inline-block; width: 160px; height: 10px; border-radius: 5px; }
 .da-player { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
-.da-player .plain-btn { height: 34px; padding: 0 12px; }
-.da-player select { height: 34px; border-radius: var(--r-control); border: 1px solid var(--field-line); background: var(--surface); padding: 0 6px; }
+.da-player .plain-btn { height: 38px; padding: 0 14px; border-radius: 999px; }
 .da-player input[type=range] { flex: 1; min-width: 160px; }
 .da-charts { display: flex; flex-direction: column; gap: 14px; }
-#da-player select { width: auto; flex: none; }
+#da-player select { width: auto; flex: none; height: 38px; padding: 0 32px 0 12px; }
 #da-player input[type=range] { flex: 1 1 200px; width: auto; min-width: 160px; height: auto; padding: 0; border: 0; background: none; box-shadow: none; accent-color: var(--accent); }
 #da-player #da-t { font-family: var(--mono); font-size: 12px; min-width: 120px; }
-.da-hover { position: fixed; z-index: 50; pointer-events: none; padding: 8px 10px; border-radius: 10px; font: 12px/1.5 var(--mono); background: var(--glass-strong); border: 1px solid var(--glass-rim); box-shadow: var(--glass-shadow); max-width: 260px; }
+.da-hover { position: fixed; z-index: 50; pointer-events: none; padding: 8px 10px; border-radius: 10px; font: 12px/1.5 var(--mono); background: var(--glass-dialog); border: 1px solid var(--glass-rim); box-shadow: var(--glass-shadow); max-width: 260px; }
 .da-reveal, .da-compare { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: var(--r-inner); background: var(--soft); border: 1px solid var(--soft-line); }
 .da-reveal .go { align-self: flex-start; height: 40px; padding: 0 20px; }
 .da-score { display: flex; flex-direction: column; gap: 8px; }
 .da-score .da-chip { align-self: flex-start; font-size: 13.5px; padding: 3px 12px; }
-.da-locked { padding: 10px 12px; border: 1px dashed var(--field-line); border-radius: var(--r-inner); }
+.da-locked { margin: 6px 0 12px; padding: 10px 12px; border: 1px dashed var(--field-line); border-radius: var(--r-inner); }
 .da-log summary { cursor: pointer; font-size: 13px; color: var(--muted); }
 label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; height: 40px; }
 .da-rounds { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .explore-steps { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .explore-steps li.bad { color: var(--bad); }
 .section-head .skill-errors { color: var(--bad); text-decoration: underline dotted; cursor: help; }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 1ms !important; } .spinner { animation: spin 1.6s linear infinite !important; } }
+/* phones: 44px targets, 16px fields so iOS does not zoom in */
+@media (max-width: 720px) {
+  .topbar { padding: 8px 12px 0; }
+  .brand .chip, .llm-label { display: none; }
+  main { padding: 16px 12px 40px; gap: 20px; }
+  .panel { padding: 20px 16px; }
+  .composer-head { padding: 20px 16px 0; }
+  .composer-body { padding: 16px 16px 18px; }
+  .composer-foot { padding: 14px 16px 18px; }
+  .segmented button, .family button, .tol button, .cancel, .plain-btn, .da-player .plain-btn, .da-layers .seg button, .chat-ideas button { min-height: 44px; }
+  input[type=text], input[type=number], input[type=password], select, textarea, textarea.short, .da-data textarea { font-size: 16px; }
+  input[type=text], input[type=number], select, #da-player select { height: 44px; }
+  details.more summary { min-height: 44px; }
+  .da-controls .field { flex: 1 1 130px; }
+  .da-controls input[type=number] { width: 100%; }
+  .da-controls .go, .explore-controls .go { flex: 1 1 100%; }
+  .about dl { grid-template-columns: 1fr; gap: 2px; }
+  .about dd + dt { margin-top: 8px; }
+  .da-table:not(.diag) td { white-space: nowrap; }  /* these scroll sideways in their own box: keep the cells whole */
+  .da-table .hint { white-space: normal; min-width: 220px; }
+  .da-layers .seg { flex-wrap: wrap; gap: 8px; }
+  .da-layers .seg .hint { flex: 1 0 100%; }
+  .da-layers .seg button { white-space: nowrap; }
+  /* the diagnosis table becomes one block per check: name and verdict, then value against threshold */
+  .diag thead { display: none; }
+  .diag tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .diag td { border: 0; padding: 0; }
+  .diag td:nth-child(1) { order: 1; } .diag td:nth-child(4) { order: 2; } .diag td:nth-child(2) { order: 3; grid-column: 1 / -1; } .diag td:nth-child(3) { order: 4; grid-column: 1 / -1; }
+  .diag td[data-label]::before { content: attr(data-label) "  "; font-family: var(--sans); color: var(--faint); }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  * { transition: none !important; animation-duration: 1ms !important; }
+  .backdrop i { animation: none !important; }
+  .spinner { animation: spin 1.6s linear infinite !important; }
+}
 </style>
 </head>
 <body>
-<div class="backdrop" aria-hidden="true"><svg viewBox="0 0 600 600" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M584.7 300.0 L584.6 324.9 L584.2 350.1 L583.4 375.9 L582.2 402.7 L580.2 430.7 L577.1 460.0 L571.8 490.3 L562.2 520.0 L545.2 545.2 L520.0 562.2 L490.3 571.8 L460.0 577.1 L430.7 580.2 L402.7 582.2 L375.9 583.4 L350.1 584.2 L324.9 584.6 L300.0 584.7 L275.1 584.6 L249.9 584.2 L224.1 583.4 L197.3 582.2 L169.3 580.2 L140.0 577.1 L109.7 571.8 L80.0 562.2 L54.8 545.2 L37.8 520.0 L28.2 490.3 L22.9 460.0 L19.8 430.7 L17.8 402.7 L16.6 375.9 L15.8 350.1 L15.4 324.9 L15.3 300.0 L15.4 275.1 L15.8 249.9 L16.6 224.1 L17.8 197.3 L19.8 169.3 L22.9 140.0 L28.2 109.7 L37.8 80.0 L54.8 54.8 L80.0 37.8 L109.7 28.2 L140.0 22.9 L169.3 19.8 L197.3 17.8 L224.1 16.6 L249.9 15.8 L275.1 15.4 L300.0 15.3 L324.9 15.4 L350.1 15.8 L375.9 16.6 L402.7 17.8 L430.7 19.8 L460.0 22.9 L490.3 28.2 L520.0 37.8 L545.2 54.8 L562.2 80.0 L571.8 109.7 L577.1 140.0 L580.2 169.3 L582.2 197.3 L583.4 224.1 L584.2 249.9 L584.6 275.1ZM561.5 300.0 L561.3 322.9 L560.4 345.9 L558.8 369.4 L556.4 393.3 L552.7 417.8 L547.3 442.8 L539.2 467.5 L527.6 491.0 L511.4 511.4 L491.0 527.6 L467.5 539.2 L442.8 547.3 L417.8 552.7 L393.3 556.4 L369.4 558.8 L345.9 560.4 L322.9 561.3 L300.0 561.5 L277.1 561.3 L254.1 560.4 L230.6 558.8 L206.7 556.4 L182.2 552.7 L157.2 547.3 L132.5 539.2 L109.0 527.6 L88.6 511.4 L72.4 491.0 L60.8 467.5 L52.7 442.8 L47.3 417.8 L43.6 393.3 L41.2 369.4 L39.6 345.9 L38.7 322.9 L38.5 300.0 L38.7 277.1 L39.6 254.1 L41.2 230.6 L43.6 206.7 L47.3 182.2 L52.7 157.2 L60.8 132.5 L72.4 109.0 L88.6 88.6 L109.0 72.4 L132.5 60.8 L157.2 52.7 L182.2 47.3 L206.7 43.6 L230.6 41.2 L254.1 39.6 L277.1 38.7 L300.0 38.5 L322.9 38.7 L345.9 39.6 L369.4 41.2 L393.3 43.6 L417.8 47.3 L442.8 52.7 L467.5 60.8 L491.0 72.4 L511.4 88.6 L527.6 109.0 L539.2 132.5 L547.3 157.2 L552.7 182.2 L556.4 206.7 L558.8 230.6 L560.4 254.1 L561.3 277.1ZM533.7 300.0 L533.3 320.4 L532.1 340.9 L530.0 361.6 L526.7 382.5 L522.0 403.5 L515.6 424.5 L506.9 444.9 L495.5 464.0 L481.1 481.1 L464.0 495.5 L444.9 506.9 L424.5 515.6 L403.5 522.0 L382.5 526.7 L361.6 530.0 L340.9 532.1 L320.4 533.3 L300.0 533.7 L279.6 533.3 L259.1 532.1 L238.4 530.0 L217.5 526.7 L196.5 522.0 L175.5 515.6 L155.1 506.9 L136.0 495.5 L118.9 481.1 L104.5 464.0 L93.1 444.9 L84.4 424.5 L78.0 403.5 L73.3 382.5 L70.0 361.6 L67.9 340.9 L66.7 320.4 L66.3 300.0 L66.7 279.6 L67.9 259.1 L70.0 238.4 L73.3 217.5 L78.0 196.5 L84.4 175.5 L93.1 155.1 L104.5 136.0 L118.9 118.9 L136.0 104.5 L155.1 93.1 L175.5 84.4 L196.5 78.0 L217.5 73.3 L238.4 70.0 L259.1 67.9 L279.6 66.7 L300.0 66.3 L320.4 66.7 L340.9 67.9 L361.6 70.0 L382.5 73.3 L403.5 78.0 L424.5 84.4 L444.9 93.1 L464.0 104.5 L481.1 118.9 L495.5 136.0 L506.9 155.1 L515.6 175.5 L522.0 196.5 L526.7 217.5 L530.0 238.4 L532.1 259.1 L533.3 279.6ZM504.4 300.0 L503.9 317.8 L502.5 335.7 L500.1 353.6 L496.5 371.5 L491.6 389.3 L485.0 406.8 L476.7 423.7 L466.3 439.5 L453.8 453.8 L439.5 466.3 L423.7 476.7 L406.8 485.0 L389.3 491.6 L371.5 496.5 L353.6 500.1 L335.7 502.5 L317.8 503.9 L300.0 504.4 L282.2 503.9 L264.3 502.5 L246.4 500.1 L228.5 496.5 L210.7 491.6 L193.2 485.0 L176.3 476.7 L160.5 466.3 L146.2 453.8 L133.7 439.5 L123.3 423.7 L115.0 406.8 L108.4 389.3 L103.5 371.5 L99.9 353.6 L97.5 335.7 L96.1 317.8 L95.6 300.0 L96.1 282.2 L97.5 264.3 L99.9 246.4 L103.5 228.5 L108.4 210.7 L115.0 193.2 L123.3 176.3 L133.7 160.5 L146.2 146.2 L160.5 133.7 L176.3 123.3 L193.2 115.0 L210.7 108.4 L228.5 103.5 L246.4 99.9 L264.3 97.5 L282.2 96.1 L300.0 95.6 L317.8 96.1 L335.7 97.5 L353.6 99.9 L371.5 103.5 L389.3 108.4 L406.8 115.0 L423.7 123.3 L439.5 133.7 L453.8 146.2 L466.3 160.5 L476.7 176.3 L485.0 193.2 L491.6 210.7 L496.5 228.5 L500.1 246.4 L502.5 264.3 L503.9 282.2ZM472.3 300.0 L471.8 315.0 L470.4 330.0 L468.0 345.0 L464.4 359.8 L459.7 374.5 L453.6 388.7 L446.2 402.4 L437.2 415.2 L426.9 426.9 L415.2 437.2 L402.4 446.2 L388.7 453.6 L374.5 459.7 L359.8 464.4 L345.0 468.0 L330.0 470.4 L315.0 471.8 L300.0 472.3 L285.0 471.8 L270.0 470.4 L255.0 468.0 L240.2 464.4 L225.5 459.7 L211.3 453.6 L197.6 446.2 L184.8 437.2 L173.1 426.9 L162.8 415.2 L153.8 402.4 L146.4 388.7 L140.3 374.5 L135.6 359.8 L132.0 345.0 L129.6 330.0 L128.2 315.0 L127.7 300.0 L128.2 285.0 L129.6 270.0 L132.0 255.0 L135.6 240.2 L140.3 225.5 L146.4 211.3 L153.8 197.6 L162.8 184.8 L173.1 173.1 L184.8 162.8 L197.6 153.8 L211.3 146.4 L225.5 140.3 L240.2 135.6 L255.0 132.0 L270.0 129.6 L285.0 128.2 L300.0 127.7 L315.0 128.2 L330.0 129.6 L345.0 132.0 L359.8 135.6 L374.5 140.3 L388.7 146.4 L402.4 153.8 L415.2 162.8 L426.9 173.1 L437.2 184.8 L446.2 197.6 L453.6 211.3 L459.7 225.5 L464.4 240.2 L468.0 255.0 L470.4 270.0 L471.8 285.0ZM435.1 300.0 L434.7 311.8 L433.4 323.5 L431.2 335.2 L428.1 346.6 L424.1 357.9 L419.0 368.7 L412.9 379.1 L405.9 388.8 L397.8 397.8 L388.8 405.9 L379.1 412.9 L368.7 419.0 L357.9 424.1 L346.6 428.1 L335.2 431.2 L323.5 433.4 L311.8 434.7 L300.0 435.1 L288.2 434.7 L276.5 433.4 L264.8 431.2 L253.4 428.1 L242.1 424.1 L231.3 419.0 L220.9 412.9 L211.2 405.9 L202.2 397.8 L194.1 388.8 L187.1 379.1 L181.0 368.7 L175.9 357.9 L171.9 346.6 L168.8 335.2 L166.6 323.5 L165.3 311.8 L164.9 300.0 L165.3 288.2 L166.6 276.5 L168.8 264.8 L171.9 253.4 L175.9 242.1 L181.0 231.3 L187.1 220.9 L194.1 211.2 L202.2 202.2 L211.2 194.1 L220.9 187.1 L231.3 181.0 L242.1 175.9 L253.4 171.9 L264.8 168.8 L276.5 166.6 L288.2 165.3 L300.0 164.9 L311.8 165.3 L323.5 166.6 L335.2 168.8 L346.6 171.9 L357.9 175.9 L368.7 181.0 L379.1 187.1 L388.8 194.1 L397.8 202.2 L405.9 211.2 L412.9 220.9 L419.0 231.3 L424.1 242.1 L428.1 253.4 L431.2 264.8 L433.4 276.5 L434.7 288.2ZM386.1 300.0 L385.8 307.5 L384.9 315.0 L383.4 322.3 L381.2 329.6 L378.5 336.6 L375.1 343.4 L371.1 349.8 L366.6 355.8 L361.4 361.4 L355.8 366.6 L349.8 371.1 L343.4 375.1 L336.6 378.5 L329.6 381.2 L322.3 383.4 L315.0 384.9 L307.5 385.8 L300.0 386.1 L292.5 385.8 L285.0 384.9 L277.7 383.4 L270.4 381.2 L263.4 378.5 L256.6 375.1 L250.2 371.1 L244.2 366.6 L238.6 361.4 L233.4 355.8 L228.9 349.8 L224.9 343.4 L221.5 336.6 L218.8 329.6 L216.6 322.3 L215.1 315.0 L214.2 307.5 L213.9 300.0 L214.2 292.5 L215.1 285.0 L216.6 277.7 L218.8 270.4 L221.5 263.4 L224.9 256.6 L228.9 250.2 L233.4 244.2 L238.6 238.6 L244.2 233.4 L250.2 228.9 L256.6 224.9 L263.4 221.5 L270.4 218.8 L277.7 216.6 L285.0 215.1 L292.5 214.2 L300.0 213.9 L307.5 214.2 L315.0 215.1 L322.3 216.6 L329.6 218.8 L336.6 221.5 L343.4 224.9 L349.8 228.9 L355.8 233.4 L361.4 238.6 L366.6 244.2 L371.1 250.2 L375.1 256.6 L378.5 263.4 L381.2 270.4 L383.4 277.7 L384.9 285.0 L385.8 292.5Z"/></svg><svg viewBox="0 0 600 600" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M584.7 300.0 L584.6 324.9 L584.2 350.1 L583.4 375.9 L582.2 402.7 L580.2 430.7 L577.1 460.0 L571.8 490.3 L562.2 520.0 L545.2 545.2 L520.0 562.2 L490.3 571.8 L460.0 577.1 L430.7 580.2 L402.7 582.2 L375.9 583.4 L350.1 584.2 L324.9 584.6 L300.0 584.7 L275.1 584.6 L249.9 584.2 L224.1 583.4 L197.3 582.2 L169.3 580.2 L140.0 577.1 L109.7 571.8 L80.0 562.2 L54.8 545.2 L37.8 520.0 L28.2 490.3 L22.9 460.0 L19.8 430.7 L17.8 402.7 L16.6 375.9 L15.8 350.1 L15.4 324.9 L15.3 300.0 L15.4 275.1 L15.8 249.9 L16.6 224.1 L17.8 197.3 L19.8 169.3 L22.9 140.0 L28.2 109.7 L37.8 80.0 L54.8 54.8 L80.0 37.8 L109.7 28.2 L140.0 22.9 L169.3 19.8 L197.3 17.8 L224.1 16.6 L249.9 15.8 L275.1 15.4 L300.0 15.3 L324.9 15.4 L350.1 15.8 L375.9 16.6 L402.7 17.8 L430.7 19.8 L460.0 22.9 L490.3 28.2 L520.0 37.8 L545.2 54.8 L562.2 80.0 L571.8 109.7 L577.1 140.0 L580.2 169.3 L582.2 197.3 L583.4 224.1 L584.2 249.9 L584.6 275.1ZM561.5 300.0 L561.3 322.9 L560.4 345.9 L558.8 369.4 L556.4 393.3 L552.7 417.8 L547.3 442.8 L539.2 467.5 L527.6 491.0 L511.4 511.4 L491.0 527.6 L467.5 539.2 L442.8 547.3 L417.8 552.7 L393.3 556.4 L369.4 558.8 L345.9 560.4 L322.9 561.3 L300.0 561.5 L277.1 561.3 L254.1 560.4 L230.6 558.8 L206.7 556.4 L182.2 552.7 L157.2 547.3 L132.5 539.2 L109.0 527.6 L88.6 511.4 L72.4 491.0 L60.8 467.5 L52.7 442.8 L47.3 417.8 L43.6 393.3 L41.2 369.4 L39.6 345.9 L38.7 322.9 L38.5 300.0 L38.7 277.1 L39.6 254.1 L41.2 230.6 L43.6 206.7 L47.3 182.2 L52.7 157.2 L60.8 132.5 L72.4 109.0 L88.6 88.6 L109.0 72.4 L132.5 60.8 L157.2 52.7 L182.2 47.3 L206.7 43.6 L230.6 41.2 L254.1 39.6 L277.1 38.7 L300.0 38.5 L322.9 38.7 L345.9 39.6 L369.4 41.2 L393.3 43.6 L417.8 47.3 L442.8 52.7 L467.5 60.8 L491.0 72.4 L511.4 88.6 L527.6 109.0 L539.2 132.5 L547.3 157.2 L552.7 182.2 L556.4 206.7 L558.8 230.6 L560.4 254.1 L561.3 277.1ZM533.7 300.0 L533.3 320.4 L532.1 340.9 L530.0 361.6 L526.7 382.5 L522.0 403.5 L515.6 424.5 L506.9 444.9 L495.5 464.0 L481.1 481.1 L464.0 495.5 L444.9 506.9 L424.5 515.6 L403.5 522.0 L382.5 526.7 L361.6 530.0 L340.9 532.1 L320.4 533.3 L300.0 533.7 L279.6 533.3 L259.1 532.1 L238.4 530.0 L217.5 526.7 L196.5 522.0 L175.5 515.6 L155.1 506.9 L136.0 495.5 L118.9 481.1 L104.5 464.0 L93.1 444.9 L84.4 424.5 L78.0 403.5 L73.3 382.5 L70.0 361.6 L67.9 340.9 L66.7 320.4 L66.3 300.0 L66.7 279.6 L67.9 259.1 L70.0 238.4 L73.3 217.5 L78.0 196.5 L84.4 175.5 L93.1 155.1 L104.5 136.0 L118.9 118.9 L136.0 104.5 L155.1 93.1 L175.5 84.4 L196.5 78.0 L217.5 73.3 L238.4 70.0 L259.1 67.9 L279.6 66.7 L300.0 66.3 L320.4 66.7 L340.9 67.9 L361.6 70.0 L382.5 73.3 L403.5 78.0 L424.5 84.4 L444.9 93.1 L464.0 104.5 L481.1 118.9 L495.5 136.0 L506.9 155.1 L515.6 175.5 L522.0 196.5 L526.7 217.5 L530.0 238.4 L532.1 259.1 L533.3 279.6ZM504.4 300.0 L503.9 317.8 L502.5 335.7 L500.1 353.6 L496.5 371.5 L491.6 389.3 L485.0 406.8 L476.7 423.7 L466.3 439.5 L453.8 453.8 L439.5 466.3 L423.7 476.7 L406.8 485.0 L389.3 491.6 L371.5 496.5 L353.6 500.1 L335.7 502.5 L317.8 503.9 L300.0 504.4 L282.2 503.9 L264.3 502.5 L246.4 500.1 L228.5 496.5 L210.7 491.6 L193.2 485.0 L176.3 476.7 L160.5 466.3 L146.2 453.8 L133.7 439.5 L123.3 423.7 L115.0 406.8 L108.4 389.3 L103.5 371.5 L99.9 353.6 L97.5 335.7 L96.1 317.8 L95.6 300.0 L96.1 282.2 L97.5 264.3 L99.9 246.4 L103.5 228.5 L108.4 210.7 L115.0 193.2 L123.3 176.3 L133.7 160.5 L146.2 146.2 L160.5 133.7 L176.3 123.3 L193.2 115.0 L210.7 108.4 L228.5 103.5 L246.4 99.9 L264.3 97.5 L282.2 96.1 L300.0 95.6 L317.8 96.1 L335.7 97.5 L353.6 99.9 L371.5 103.5 L389.3 108.4 L406.8 115.0 L423.7 123.3 L439.5 133.7 L453.8 146.2 L466.3 160.5 L476.7 176.3 L485.0 193.2 L491.6 210.7 L496.5 228.5 L500.1 246.4 L502.5 264.3 L503.9 282.2ZM472.3 300.0 L471.8 315.0 L470.4 330.0 L468.0 345.0 L464.4 359.8 L459.7 374.5 L453.6 388.7 L446.2 402.4 L437.2 415.2 L426.9 426.9 L415.2 437.2 L402.4 446.2 L388.7 453.6 L374.5 459.7 L359.8 464.4 L345.0 468.0 L330.0 470.4 L315.0 471.8 L300.0 472.3 L285.0 471.8 L270.0 470.4 L255.0 468.0 L240.2 464.4 L225.5 459.7 L211.3 453.6 L197.6 446.2 L184.8 437.2 L173.1 426.9 L162.8 415.2 L153.8 402.4 L146.4 388.7 L140.3 374.5 L135.6 359.8 L132.0 345.0 L129.6 330.0 L128.2 315.0 L127.7 300.0 L128.2 285.0 L129.6 270.0 L132.0 255.0 L135.6 240.2 L140.3 225.5 L146.4 211.3 L153.8 197.6 L162.8 184.8 L173.1 173.1 L184.8 162.8 L197.6 153.8 L211.3 146.4 L225.5 140.3 L240.2 135.6 L255.0 132.0 L270.0 129.6 L285.0 128.2 L300.0 127.7 L315.0 128.2 L330.0 129.6 L345.0 132.0 L359.8 135.6 L374.5 140.3 L388.7 146.4 L402.4 153.8 L415.2 162.8 L426.9 173.1 L437.2 184.8 L446.2 197.6 L453.6 211.3 L459.7 225.5 L464.4 240.2 L468.0 255.0 L470.4 270.0 L471.8 285.0ZM435.1 300.0 L434.7 311.8 L433.4 323.5 L431.2 335.2 L428.1 346.6 L424.1 357.9 L419.0 368.7 L412.9 379.1 L405.9 388.8 L397.8 397.8 L388.8 405.9 L379.1 412.9 L368.7 419.0 L357.9 424.1 L346.6 428.1 L335.2 431.2 L323.5 433.4 L311.8 434.7 L300.0 435.1 L288.2 434.7 L276.5 433.4 L264.8 431.2 L253.4 428.1 L242.1 424.1 L231.3 419.0 L220.9 412.9 L211.2 405.9 L202.2 397.8 L194.1 388.8 L187.1 379.1 L181.0 368.7 L175.9 357.9 L171.9 346.6 L168.8 335.2 L166.6 323.5 L165.3 311.8 L164.9 300.0 L165.3 288.2 L166.6 276.5 L168.8 264.8 L171.9 253.4 L175.9 242.1 L181.0 231.3 L187.1 220.9 L194.1 211.2 L202.2 202.2 L211.2 194.1 L220.9 187.1 L231.3 181.0 L242.1 175.9 L253.4 171.9 L264.8 168.8 L276.5 166.6 L288.2 165.3 L300.0 164.9 L311.8 165.3 L323.5 166.6 L335.2 168.8 L346.6 171.9 L357.9 175.9 L368.7 181.0 L379.1 187.1 L388.8 194.1 L397.8 202.2 L405.9 211.2 L412.9 220.9 L419.0 231.3 L424.1 242.1 L428.1 253.4 L431.2 264.8 L433.4 276.5 L434.7 288.2ZM386.1 300.0 L385.8 307.5 L384.9 315.0 L383.4 322.3 L381.2 329.6 L378.5 336.6 L375.1 343.4 L371.1 349.8 L366.6 355.8 L361.4 361.4 L355.8 366.6 L349.8 371.1 L343.4 375.1 L336.6 378.5 L329.6 381.2 L322.3 383.4 L315.0 384.9 L307.5 385.8 L300.0 386.1 L292.5 385.8 L285.0 384.9 L277.7 383.4 L270.4 381.2 L263.4 378.5 L256.6 375.1 L250.2 371.1 L244.2 366.6 L238.6 361.4 L233.4 355.8 L228.9 349.8 L224.9 343.4 L221.5 336.6 L218.8 329.6 L216.6 322.3 L215.1 315.0 L214.2 307.5 L213.9 300.0 L214.2 292.5 L215.1 285.0 L216.6 277.7 L218.8 270.4 L221.5 263.4 L224.9 256.6 L228.9 250.2 L233.4 244.2 L238.6 238.6 L244.2 233.4 L250.2 228.9 L256.6 224.9 L263.4 221.5 L270.4 218.8 L277.7 216.6 L285.0 215.1 L292.5 214.2 L300.0 213.9 L307.5 214.2 L315.0 215.1 L322.3 216.6 L329.6 218.8 L336.6 221.5 L343.4 224.9 L349.8 228.9 L355.8 233.4 L361.4 238.6 L366.6 244.2 L371.1 250.2 L375.1 256.6 L378.5 263.4 L381.2 270.4 L383.4 277.7 L384.9 285.0 L385.8 292.5Z"/></svg></div>
+<a class="skip" href="#solve">跳到求解</a>
+<div class="backdrop" aria-hidden="true"><i></i><i></i><i></i><i></i><svg viewBox="0 0 600 600" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M584.7 300.0 L584.6 324.9 L584.2 350.1 L583.4 375.9 L582.2 402.7 L580.2 430.7 L577.1 460.0 L571.8 490.3 L562.2 520.0 L545.2 545.2 L520.0 562.2 L490.3 571.8 L460.0 577.1 L430.7 580.2 L402.7 582.2 L375.9 583.4 L350.1 584.2 L324.9 584.6 L300.0 584.7 L275.1 584.6 L249.9 584.2 L224.1 583.4 L197.3 582.2 L169.3 580.2 L140.0 577.1 L109.7 571.8 L80.0 562.2 L54.8 545.2 L37.8 520.0 L28.2 490.3 L22.9 460.0 L19.8 430.7 L17.8 402.7 L16.6 375.9 L15.8 350.1 L15.4 324.9 L15.3 300.0 L15.4 275.1 L15.8 249.9 L16.6 224.1 L17.8 197.3 L19.8 169.3 L22.9 140.0 L28.2 109.7 L37.8 80.0 L54.8 54.8 L80.0 37.8 L109.7 28.2 L140.0 22.9 L169.3 19.8 L197.3 17.8 L224.1 16.6 L249.9 15.8 L275.1 15.4 L300.0 15.3 L324.9 15.4 L350.1 15.8 L375.9 16.6 L402.7 17.8 L430.7 19.8 L460.0 22.9 L490.3 28.2 L520.0 37.8 L545.2 54.8 L562.2 80.0 L571.8 109.7 L577.1 140.0 L580.2 169.3 L582.2 197.3 L583.4 224.1 L584.2 249.9 L584.6 275.1ZM561.5 300.0 L561.3 322.9 L560.4 345.9 L558.8 369.4 L556.4 393.3 L552.7 417.8 L547.3 442.8 L539.2 467.5 L527.6 491.0 L511.4 511.4 L491.0 527.6 L467.5 539.2 L442.8 547.3 L417.8 552.7 L393.3 556.4 L369.4 558.8 L345.9 560.4 L322.9 561.3 L300.0 561.5 L277.1 561.3 L254.1 560.4 L230.6 558.8 L206.7 556.4 L182.2 552.7 L157.2 547.3 L132.5 539.2 L109.0 527.6 L88.6 511.4 L72.4 491.0 L60.8 467.5 L52.7 442.8 L47.3 417.8 L43.6 393.3 L41.2 369.4 L39.6 345.9 L38.7 322.9 L38.5 300.0 L38.7 277.1 L39.6 254.1 L41.2 230.6 L43.6 206.7 L47.3 182.2 L52.7 157.2 L60.8 132.5 L72.4 109.0 L88.6 88.6 L109.0 72.4 L132.5 60.8 L157.2 52.7 L182.2 47.3 L206.7 43.6 L230.6 41.2 L254.1 39.6 L277.1 38.7 L300.0 38.5 L322.9 38.7 L345.9 39.6 L369.4 41.2 L393.3 43.6 L417.8 47.3 L442.8 52.7 L467.5 60.8 L491.0 72.4 L511.4 88.6 L527.6 109.0 L539.2 132.5 L547.3 157.2 L552.7 182.2 L556.4 206.7 L558.8 230.6 L560.4 254.1 L561.3 277.1ZM533.7 300.0 L533.3 320.4 L532.1 340.9 L530.0 361.6 L526.7 382.5 L522.0 403.5 L515.6 424.5 L506.9 444.9 L495.5 464.0 L481.1 481.1 L464.0 495.5 L444.9 506.9 L424.5 515.6 L403.5 522.0 L382.5 526.7 L361.6 530.0 L340.9 532.1 L320.4 533.3 L300.0 533.7 L279.6 533.3 L259.1 532.1 L238.4 530.0 L217.5 526.7 L196.5 522.0 L175.5 515.6 L155.1 506.9 L136.0 495.5 L118.9 481.1 L104.5 464.0 L93.1 444.9 L84.4 424.5 L78.0 403.5 L73.3 382.5 L70.0 361.6 L67.9 340.9 L66.7 320.4 L66.3 300.0 L66.7 279.6 L67.9 259.1 L70.0 238.4 L73.3 217.5 L78.0 196.5 L84.4 175.5 L93.1 155.1 L104.5 136.0 L118.9 118.9 L136.0 104.5 L155.1 93.1 L175.5 84.4 L196.5 78.0 L217.5 73.3 L238.4 70.0 L259.1 67.9 L279.6 66.7 L300.0 66.3 L320.4 66.7 L340.9 67.9 L361.6 70.0 L382.5 73.3 L403.5 78.0 L424.5 84.4 L444.9 93.1 L464.0 104.5 L481.1 118.9 L495.5 136.0 L506.9 155.1 L515.6 175.5 L522.0 196.5 L526.7 217.5 L530.0 238.4 L532.1 259.1 L533.3 279.6ZM504.4 300.0 L503.9 317.8 L502.5 335.7 L500.1 353.6 L496.5 371.5 L491.6 389.3 L485.0 406.8 L476.7 423.7 L466.3 439.5 L453.8 453.8 L439.5 466.3 L423.7 476.7 L406.8 485.0 L389.3 491.6 L371.5 496.5 L353.6 500.1 L335.7 502.5 L317.8 503.9 L300.0 504.4 L282.2 503.9 L264.3 502.5 L246.4 500.1 L228.5 496.5 L210.7 491.6 L193.2 485.0 L176.3 476.7 L160.5 466.3 L146.2 453.8 L133.7 439.5 L123.3 423.7 L115.0 406.8 L108.4 389.3 L103.5 371.5 L99.9 353.6 L97.5 335.7 L96.1 317.8 L95.6 300.0 L96.1 282.2 L97.5 264.3 L99.9 246.4 L103.5 228.5 L108.4 210.7 L115.0 193.2 L123.3 176.3 L133.7 160.5 L146.2 146.2 L160.5 133.7 L176.3 123.3 L193.2 115.0 L210.7 108.4 L228.5 103.5 L246.4 99.9 L264.3 97.5 L282.2 96.1 L300.0 95.6 L317.8 96.1 L335.7 97.5 L353.6 99.9 L371.5 103.5 L389.3 108.4 L406.8 115.0 L423.7 123.3 L439.5 133.7 L453.8 146.2 L466.3 160.5 L476.7 176.3 L485.0 193.2 L491.6 210.7 L496.5 228.5 L500.1 246.4 L502.5 264.3 L503.9 282.2ZM472.3 300.0 L471.8 315.0 L470.4 330.0 L468.0 345.0 L464.4 359.8 L459.7 374.5 L453.6 388.7 L446.2 402.4 L437.2 415.2 L426.9 426.9 L415.2 437.2 L402.4 446.2 L388.7 453.6 L374.5 459.7 L359.8 464.4 L345.0 468.0 L330.0 470.4 L315.0 471.8 L300.0 472.3 L285.0 471.8 L270.0 470.4 L255.0 468.0 L240.2 464.4 L225.5 459.7 L211.3 453.6 L197.6 446.2 L184.8 437.2 L173.1 426.9 L162.8 415.2 L153.8 402.4 L146.4 388.7 L140.3 374.5 L135.6 359.8 L132.0 345.0 L129.6 330.0 L128.2 315.0 L127.7 300.0 L128.2 285.0 L129.6 270.0 L132.0 255.0 L135.6 240.2 L140.3 225.5 L146.4 211.3 L153.8 197.6 L162.8 184.8 L173.1 173.1 L184.8 162.8 L197.6 153.8 L211.3 146.4 L225.5 140.3 L240.2 135.6 L255.0 132.0 L270.0 129.6 L285.0 128.2 L300.0 127.7 L315.0 128.2 L330.0 129.6 L345.0 132.0 L359.8 135.6 L374.5 140.3 L388.7 146.4 L402.4 153.8 L415.2 162.8 L426.9 173.1 L437.2 184.8 L446.2 197.6 L453.6 211.3 L459.7 225.5 L464.4 240.2 L468.0 255.0 L470.4 270.0 L471.8 285.0ZM435.1 300.0 L434.7 311.8 L433.4 323.5 L431.2 335.2 L428.1 346.6 L424.1 357.9 L419.0 368.7 L412.9 379.1 L405.9 388.8 L397.8 397.8 L388.8 405.9 L379.1 412.9 L368.7 419.0 L357.9 424.1 L346.6 428.1 L335.2 431.2 L323.5 433.4 L311.8 434.7 L300.0 435.1 L288.2 434.7 L276.5 433.4 L264.8 431.2 L253.4 428.1 L242.1 424.1 L231.3 419.0 L220.9 412.9 L211.2 405.9 L202.2 397.8 L194.1 388.8 L187.1 379.1 L181.0 368.7 L175.9 357.9 L171.9 346.6 L168.8 335.2 L166.6 323.5 L165.3 311.8 L164.9 300.0 L165.3 288.2 L166.6 276.5 L168.8 264.8 L171.9 253.4 L175.9 242.1 L181.0 231.3 L187.1 220.9 L194.1 211.2 L202.2 202.2 L211.2 194.1 L220.9 187.1 L231.3 181.0 L242.1 175.9 L253.4 171.9 L264.8 168.8 L276.5 166.6 L288.2 165.3 L300.0 164.9 L311.8 165.3 L323.5 166.6 L335.2 168.8 L346.6 171.9 L357.9 175.9 L368.7 181.0 L379.1 187.1 L388.8 194.1 L397.8 202.2 L405.9 211.2 L412.9 220.9 L419.0 231.3 L424.1 242.1 L428.1 253.4 L431.2 264.8 L433.4 276.5 L434.7 288.2ZM386.1 300.0 L385.8 307.5 L384.9 315.0 L383.4 322.3 L381.2 329.6 L378.5 336.6 L375.1 343.4 L371.1 349.8 L366.6 355.8 L361.4 361.4 L355.8 366.6 L349.8 371.1 L343.4 375.1 L336.6 378.5 L329.6 381.2 L322.3 383.4 L315.0 384.9 L307.5 385.8 L300.0 386.1 L292.5 385.8 L285.0 384.9 L277.7 383.4 L270.4 381.2 L263.4 378.5 L256.6 375.1 L250.2 371.1 L244.2 366.6 L238.6 361.4 L233.4 355.8 L228.9 349.8 L224.9 343.4 L221.5 336.6 L218.8 329.6 L216.6 322.3 L215.1 315.0 L214.2 307.5 L213.9 300.0 L214.2 292.5 L215.1 285.0 L216.6 277.7 L218.8 270.4 L221.5 263.4 L224.9 256.6 L228.9 250.2 L233.4 244.2 L238.6 238.6 L244.2 233.4 L250.2 228.9 L256.6 224.9 L263.4 221.5 L270.4 218.8 L277.7 216.6 L285.0 215.1 L292.5 214.2 L300.0 213.9 L307.5 214.2 L315.0 215.1 L322.3 216.6 L329.6 218.8 L336.6 221.5 L343.4 224.9 L349.8 228.9 L355.8 233.4 L361.4 238.6 L366.6 244.2 L371.1 250.2 L375.1 256.6 L378.5 263.4 L381.2 270.4 L383.4 277.7 L384.9 285.0 L385.8 292.5Z"/></svg></div>
 <header class="topbar">
   <div class="wrap">
     <div class="brand">
@@ -436,7 +518,7 @@ label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13
       <span class="chip" id="version">…</span>
     </div>
     <nav class="nav" aria-label="页面导航">
-      <a href="#solve" class="current">求解</a>
+      <a href="#solve" class="current" aria-current="true">求解</a>
       <a href="#chat">数学问答</a>
       <a href="#explore">自我探索</a>
       <a href="#assim">稀疏同化</a>
@@ -450,7 +532,6 @@ label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13
         <span class="mono" id="llm-model"></span>
         <span class="cta" id="llm-cta">设置</span>
       </button>
-      <span class="mono" id="home"></span>
     </div>
   </div>
 </header>
@@ -462,7 +543,7 @@ label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13
         <h2 id="settings-title">大模型设置</h2>
         <p>用自然语言出题、学习新方法时会调用这里选的大模型。保存后每次打开网页都会自动使用。</p>
       </div>
-      <button type="button" class="icon-btn" id="settings-close" aria-label="关闭">×</button>
+      <button type="button" class="icon-btn" id="settings-close" aria-label="关闭"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
     </div>
     <fieldset class="providers" id="providers">
       <legend>调用哪个大模型</legend>
@@ -498,7 +579,7 @@ label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13
         <h2 id="cloud-title">共享经验</h2>
         <p>连上一个“经验中心”，你的求解记录会自动上传，别人的经验也会下载下来一起用，挑方法和猜网格会更准。</p>
       </div>
-      <button type="button" class="icon-btn" id="cloud-close" aria-label="关闭">×</button>
+      <button type="button" class="icon-btn" id="cloud-close" aria-label="关闭"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
     </div>
     <div class="field">
       <label for="cloud-url">经验中心地址</label>
@@ -531,15 +612,15 @@ label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13
         <h2 id="composer-title">题目</h2>
         <div class="segmented" role="tablist" aria-label="输入方式">
           <button role="tab" id="tab-form" aria-selected="true" aria-controls="pane-form">填写题目</button>
-          <button role="tab" id="tab-text" aria-selected="false" aria-controls="pane-text">用一句话描述</button>
+          <button role="tab" id="tab-text" aria-selected="false" tabindex="-1" aria-controls="pane-text">用一句话描述</button>
         </div>
       </div>
 
       <div class="composer-body">
         <div id="pane-form" role="tabpanel" aria-labelledby="tab-form" style="display: flex; flex-direction: column; gap: 16px">
-          <div class="segmented family" role="group" aria-label="方程类别">
-            <button type="button" id="fam-pde" aria-selected="true" aria-pressed="true">偏微分方程</button>
-            <button type="button" id="fam-ode" aria-selected="false" aria-pressed="false">常微分方程（组）</button>
+          <div class="family" role="group" aria-label="方程类别">
+            <button type="button" id="fam-pde" aria-pressed="true">偏微分方程</button>
+            <button type="button" id="fam-ode" aria-pressed="false">常微分方程（组）</button>
           </div>
           <div class="field">
             <label for="preset">从课程里选一道题</label>
@@ -664,7 +745,9 @@ y2' = -y1</textarea>
           <input type="checkbox" id="learn">
           <span>没有合适的方法时，让大模型学一个新方法<small>新方法要先通过考试才会被记住</small></span>
         </label>
+      </div>
 
+      <div class="composer-foot">
         <button class="go" id="go" type="button">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 2.5v11l9-5.5-9-5.5z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
           <span>求解</span>
@@ -745,7 +828,14 @@ y2' = -y1</textarea>
       <h2 id="explore-title">自我探索</h2>
       <span id="explore-note"></span>
     </div>
-    <p class="hint">agent 自己找更难的题来练：沿 13 个方向一级级加难（更高的频率、更刚性、更严的精度、更长的时间、激波、新方程），每道题都有精确解，解出来并验证通过才升级。解得轻松就跳级，失败就退回，几步就能摸到能力边界。用了什么方法、多细的网格都记进方法笔记和经验记忆，下次遇到同类题直接用。</p>
+    <p class="hint">agent 自己找更难的题来练，沿 13 个方向一级级加难。每道题都有精确解，解出来并验证通过才升级；用过的方法和网格会记下来，下次遇到同类题直接用。</p>
+    <details class="more about"><summary><svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4 2l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>怎么加难、怎么升级</summary>
+      <div class="inner"><dl>
+        <dt>加难方向</dt><dd>更高的频率、更刚性、更严的精度、更长的时间、激波、新方程。</dd>
+        <dt>升级规则</dt><dd>解得轻松就跳级，失败就退回，几步就能摸到能力边界。</dd>
+        <dt>记在哪里</dt><dd>用了什么方法、多细的网格，都记进方法笔记和经验记忆。</dd>
+      </dl></div>
+    </details>
     <div class="explore-controls">
       <label class="steps">这次做
         <select id="explore-steps"><option>3</option><option selected>5</option><option>10</option><option>20</option></select>
@@ -768,12 +858,20 @@ y2' = -y1</textarea>
       <h2 id="assim-title">稀疏同化</h2>
       <span id="assim-note">低保真粗解 + 稀疏带噪传感器 + 方程 → 细网格时空场，并判断能不能信</span>
     </div>
-    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。有轮数预算，用完就停。热方程给出可信 / 候选 / 拒答三种判定；Burgers 是非线性方程，暂时没有后验，只给候选答案。2D Kolmogorov 流用 4D-Var 按时间窗滚动同化，靠留出传感器重拟合和传感器覆盖来判定，一次要算一到两分钟。Rayleigh–Bénard 对流只测浮力（温度），用低保真集合卡尔曼滤波反推没测的速度，再用留出传感器和集合离散度判定；传感器够但还不可信时，agent 会把低保真从 64×33 加密到 128×65 再算一轮。第一次要先生成合成数据（约两三分钟），每次几分钟。</p>
+    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。有轮数预算，用完就停。</p>
+    <details class="more about"><summary><svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4 2l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>每种方程怎么判定、要算多久</summary>
+      <div class="inner"><dl>
+        <dt>热方程</dt><dd>给出可信 / 候选 / 拒答三种判定。</dd>
+        <dt>Burgers</dt><dd>非线性方程，暂时没有后验，只给候选答案。</dd>
+        <dt>2D Kolmogorov 流</dt><dd>用 4D-Var 按时间窗滚动同化，靠留出传感器重拟合和传感器覆盖来判定。一次要算一到两分钟。</dd>
+        <dt>Rayleigh–Bénard 对流</dt><dd>只测浮力（温度），用低保真集合卡尔曼滤波反推没测的速度，再用留出传感器和集合离散度判定；传感器够但还不可信时，agent 会把低保真从 64×33 加密到 128×65 再算一轮。第一次要先生成合成数据（约两三分钟），每次几分钟。</dd>
+      </dl></div>
+    </details>
     <div class="segmented" role="tablist" aria-label="数据来源" style="align-self: flex-start; min-width: 300px">
-      <button role="tab" id="da-tab-demo" aria-selected="true">内置算例</button>
-      <button role="tab" id="da-tab-data" aria-selected="false">我的数据</button>
+      <button role="tab" id="da-tab-demo" type="button" aria-selected="true" aria-controls="da-demo">内置算例</button>
+      <button role="tab" id="da-tab-data" type="button" aria-selected="false" aria-controls="da-data" tabindex="-1">我的数据</button>
     </div>
-    <div class="da-controls" id="da-demo">
+    <div class="da-controls" id="da-demo" role="tabpanel" aria-labelledby="da-tab-demo">
       <div class="field"><label for="da-eq">方程</label>
         <select id="da-eq"><option value="heat">热方程</option><option value="burgers">黏性 Burgers</option><option value="kolmogorov">2D Kolmogorov 流（Re 1000）</option><option value="rayleigh_benard">Rayleigh–Bénard 对流（只测浮力）</option><option value="inversion">热方程 α 反演（似然曲线）</option></select></div>
       <div class="field"><label for="da-layout">布点</label>
@@ -791,7 +889,7 @@ y2' = -y1</textarea>
       <div class="field hidden" id="da-sensing-row"><label for="da-sensing">补测策略</label>
         <select id="da-sensing"><option value="hole" selected>几何空洞（默认）</option><option value="variance">速度方差</option><option value="gain">G(s) 期望收益</option></select></div>
     </div>
-    <div class="da-data hidden" id="da-data">
+    <div class="da-data hidden" id="da-data" role="tabpanel" aria-labelledby="da-tab-data">
       <div class="field"><label for="da-problem">题目 JSON <span>· 问题本身，或 {"problem": …, "lf": {"coefficients": …}}</span></label>
         <textarea id="da-problem" spellcheck="false" placeholder='{"problem": {"kind": "heat", "domain": [[0, 1]], "t_final": 0.5, "coefficients": {"alpha": 0.05}, "initial": "sin(pi*x)", "boundary_value": "0"}}'></textarea></div>
       <div class="field"><label for="da-csv">读数 CSV <span>· 表头 x,t,value[,sigma]（2D 为 x,y,t,value[,sigma]）</span></label>
@@ -826,9 +924,9 @@ y2' = -y1</textarea>
       <div class="da-scale hidden" id="da-scale"></div>
       <p class="alert hidden" id="da-note" role="status"></p>
       <div class="da-player" id="da-player">
-        <button type="button" class="plain-btn" id="da-prev" aria-label="上一帧">⏮</button>
-        <button type="button" class="plain-btn" id="da-play">▶ 播放</button>
-        <button type="button" class="plain-btn" id="da-next" aria-label="下一帧">⏭</button>
+        <button type="button" class="plain-btn" id="da-prev" aria-label="上一帧"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.5 3v10L5.5 8zM3.5 3v10"/></svg></button>
+        <button type="button" class="plain-btn" id="da-play"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.5v11l9-5.5-9-5.5z"/></svg><span>播放</span></button>
+        <button type="button" class="plain-btn" id="da-next" aria-label="下一帧"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 3v10l7-5zM12.5 3v10"/></svg></button>
         <select id="da-speed" aria-label="播放速度"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
         <input type="range" id="da-frame" min="0" max="0" value="0" aria-label="选择时刻"><span id="da-t"></span>
       </div>
@@ -844,7 +942,7 @@ y2' = -y1</textarea>
   <section class="card panel" id="memory" aria-labelledby="memory-title">
     <div class="section-head">
       <h2 id="memory-title">经验记忆</h2>
-      <span><span id="memory-note"></span> <button type="button" class="inline-btn" id="cloud-open">共享经验</button></span>
+      <span><span id="memory-note"></span> · 存在 <span class="mono" id="home"></span> <button type="button" class="inline-btn" id="cloud-open">共享经验</button></span>
     </div>
     <div class="memory" id="memory-cards"></div>
   </section>
@@ -936,7 +1034,6 @@ function readCoefficients(id = "coefficients") {
 function setFamily(next) {
   family = next;
   for (const name of ["pde", "ode"]) {
-    $("fam-" + name).setAttribute("aria-selected", String(name === family));
     $("fam-" + name).setAttribute("aria-pressed", String(name === family));
     $(name + "-fields").classList.toggle("hidden", name !== family);
   }
@@ -1094,10 +1191,20 @@ function setTol(value, write = true) {
     b.setAttribute("aria-pressed", String(Number(b.dataset.tol) === Number(value))));
 }
 
+function selectTab(tab, on) {
+  tab.setAttribute("aria-selected", String(on));
+  tab.tabIndex = on ? 0 : -1;  // one tab stop per tab list; the arrow keys move inside it
+}
+
+// a wide table scrolls inside its own box, never the page
+function daTable(cls, ...children) {
+  return el("div", { class: "table-wrap" }, el("table", { class: cls }, ...children));
+}
+
 function setMode(next) {
   mode = next;
   for (const name of ["form", "text"]) {
-    $("tab-" + name).setAttribute("aria-selected", String(name === mode));
+    selectTab($("tab-" + name), name === mode);
     $("pane-" + name).classList.toggle("hidden", name !== mode);
   }
   $("pane-text").style.display = mode === "text" ? "flex" : "";
@@ -1190,14 +1297,12 @@ async function run() {
   }
 }
 
-function playIcon() {
+function playIcon(shape = "M4 2.5v11l9-5.5-9-5.5z", size = "16") {
   const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("width", "16"); svg.setAttribute("height", "16"); svg.setAttribute("viewBox", "0 0 16 16");
-  svg.setAttribute("fill", "none");
-  const p = document.createElementNS(ns, "path");
-  p.setAttribute("d", "M4 2.5v11l9-5.5-9-5.5z"); p.setAttribute("stroke", "currentColor");
-  p.setAttribute("stroke-width", "1.6"); p.setAttribute("stroke-linejoin", "round");
+  const svg = document.createElementNS(ns, "svg"), p = document.createElementNS(ns, "path");
+  for (const [k, v] of Object.entries({ width: size, height: size, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor",
+    "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" })) svg.setAttribute(k, v);
+  p.setAttribute("d", shape);
   svg.append(p);
   return svg;
 }
@@ -1562,7 +1667,7 @@ async function loadInfo() {
 
 function showLLM() {
   $("llm-dot").classList.toggle("ready", info.llm.ready);
-  $("llm-text").textContent = `大模型：${info.llm.name}`;
+  $("llm-text").replaceChildren(el("span", { class: "llm-label" }, "大模型："), info.llm.name);
   $("llm-model").textContent = info.llm.model;
   $("llm-cta").textContent = info.llm.ready ? "设置" : "填 API key";
   $("llm-btn").title = info.llm.ready ? "选择大模型、填写 API key" : `还没有 ${info.llm.name} 的 API key，点这里填写`;
@@ -1749,7 +1854,7 @@ function seeResult() {
   const b = el("button", { type: "button", class: "inline-btn" }, "看求解结果 ↑");
   b.addEventListener("click", () => {
     const target = $("result").classList.contains("hidden") ? $("solve") : $("result");
-    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (target) target.scrollIntoView({ block: "start" });
   });
   return el("p", {}, b);
 }
@@ -1916,7 +2021,7 @@ function syncDaControls() {
 function daSource(next) {
   da.source = next;
   for (const name of ["demo", "data"]) {
-    $("da-tab-" + name).setAttribute("aria-selected", String(name === next));
+    selectTab($("da-tab-" + name), name === next);
     $("da-" + name).classList.toggle("hidden", name !== next);
   }
   daReset();
@@ -2328,7 +2433,7 @@ function renderRounds(r) {
       el("td", {}, used));
   });
   box.replaceChildren(sectionTitle("多轮网格对比", "agent 先试粗网格，需要时加密再比"),
-    el("table", { class: "da-table" }, el("thead", {}, el("tr", {},
+    daTable("da-table", el("thead", {}, el("tr", {},
       el("th", {}, "轮次"), el("th", {}, "网格"), el("th", {}, "速度估计"), el("th", {}, "留出浮力"),
       el("th", {}, "一致性"), el("th", {}, "判定"), el("th", {}, "采用"))), el("tbody", {}, ...rows)));
 }
@@ -2342,10 +2447,10 @@ function renderDiag(r) {
   const rows = checks.map((c) => {
     const mark = c.pass === null ? ["–", ""] : c.pass ? ["✓ 通过", "ok"] : c.warn ? ["◐ 只够候选", "warn"] : ["✗ 没过", "bad"];
     return el("tr", {}, el("td", {}, el("details", {}, el("summary", {}, c.name), el("p", { class: "hint" }, c.why))),
-      el("td", { class: "da-num" }, c.value), el("td", { class: "da-num" }, c.need), el("td", {}, el("span", { class: "da-chip " + mark[1] }, mark[0])));
+      el("td", { class: "da-num", "data-label": "当前值" }, c.value), el("td", { class: "da-num", "data-label": "门槛" }, c.need), el("td", {}, el("span", { class: "da-chip " + mark[1] }, mark[0])));
   });
   $("da-diag").replaceChildren(sectionTitle("诊断", "点指标名看它是怎么算的"),
-    el("table", { class: "da-table" }, el("thead", {}, el("tr", {}, el("th", {}, "指标"), el("th", {}, "当前值"), el("th", {}, "门槛"), el("th", {}, "结果"))),
+    daTable("da-table diag", el("thead", {}, el("tr", {}, el("th", {}, "指标"), el("th", {}, "当前值"), el("th", {}, "门槛"), el("th", {}, "结果"))),
       el("tbody", {}, ...rows)));
   const scaleBox = scaleTable(r);
   if (scaleBox) $("da-diag").append(scaleBox);
@@ -2371,7 +2476,7 @@ function scaleTable(r) {
   const head = [el("th", {}, "量"), el("th", {}, "估计值"), el("th", {}, "误差估计"), el("th", {}, "容差"), el("th", {}, "判定")];
   if (r.demo) head.push(el("th", {}, "真值误差"));
   return el("div", {}, sectionTitle("分尺度判定", "整个速度场判不了可信时，大尺度环流、Nu、动能可能还判得了：各用自己的误差估计和容差"),
-    el("table", { class: "da-table" }, el("thead", {}, el("tr", {}, ...head)), el("tbody", {}, ...rows)));
+    daTable("da-table", el("thead", {}, el("tr", {}, ...head)), el("tbody", {}, ...rows)));
 }
 
 // --- the agent's decisions as clickable steps ---
@@ -2427,7 +2532,7 @@ function setFrame(k) {
 
 function play(on) {
   clearInterval(da.playing); da.playing = null;
-  $("da-play").textContent = on ? "⏸ 暂停" : "▶ 播放";
+  $("da-play").replaceChildren(on ? playIcon("M5.5 3v10M10.5 3v10", "14") : playIcon(undefined, "14"), el("span", {}, on ? "暂停" : "播放"));
   if (!on) return;
   da.playing = setInterval(() => {
     const r = da.data;
@@ -2631,7 +2736,7 @@ function revealTruth() {
   if (!r || !r.demo) return;
   da.revealed = true;
   daShow(r, true);
-  $("da-reveal").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  $("da-reveal").scrollIntoView({ block: "nearest" });
 }
 
 function renderReveal(r) {
@@ -2673,7 +2778,7 @@ function renderReveal(r) {
   }
   box.replaceChildren(sectionTitle("揭晓", "真值只用来打分，从没进过同化"),
     el("div", { class: "da-score" }, el("span", { class: "da-chip " + verdict[1] }, verdict[0]),
-      el("table", { class: "da-table" }, el("tbody", {}, ...rows.map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", { class: "da-num" }, v)))))));
+      daTable("da-table", el("tbody", {}, ...rows.map(([k, v]) => el("tr", {}, el("td", {}, k), el("td", { class: "da-num" }, v)))))));
 }
 
 // --- the sensor sandbox: the agent's advice, the user's own picks, before / after ---
@@ -2733,7 +2838,7 @@ function renderCompare(r) {
   const row = (name, a, b, show = (x) => fmt(x)) => el("tr", {}, el("td", {}, name), el("td", { class: "da-num" }, show(a)), el("td", { class: "da-num" }, show(b)));
   const state = (s) => (DA_STATES[s] || [s])[0];
   box.replaceChildren(sectionTitle("补测前后", "同一道题，只多了补测的传感器"),
-    el("table", { class: "da-table" }, el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "补测前"), el("th", {}, "补测后"))),
+    daTable("da-table", el("thead", {}, el("tr", {}, el("th", {}, ""), el("th", {}, "补测前"), el("th", {}, "补测后"))),
       el("tbody", {}, row("传感器", before.sensors, now.sensors, String), row("误差估计", before.predicted, now.predicted),
         row(r.kind === "rayleigh_benard" ? "留出浮力误差" : "留出检验", before.held, now.held),
         ...(now.coverage !== undefined ? [row("最大空洞", before.coverage, now.coverage)] : []),
@@ -2911,7 +3016,7 @@ async function daRun(added = 0, prevSaved = null, restorePending = null) {
     if (started && started.job) {
       da.jobId = started.job.id;
       while (true) {
-        const { job } = await api(`/api/jobs/${da.jobId}`);
+        const job = await api(`/api/jobs/${da.jobId}`);  // the job itself, not { job } as from /start
         const ev = job.events && job.events[job.events.length - 1];
         if (ev && ev.text) $("da-status").textContent = `${ev.text}（已用 ${fmt(job.elapsed, 2)} 秒）`;
         if (job.state === "done") { r = job.result; break; }
@@ -2980,12 +3085,52 @@ function setupAssim() {
 }
 
 function setupNav() {
-  const links = [...document.querySelectorAll(".nav a")];
-  links.forEach((a) => a.addEventListener("click", () => links.forEach((o) => o.classList.toggle("current", o === a))));
+  const bar = document.querySelector(".topbar"), nav = document.querySelector(".nav");
+  const links = [...nav.querySelectorAll("a")], targets = links.map((a) => $(a.getAttribute("href").slice(1)));
+  let barH = 72, held = 0, queued = false;
+  const mark = (i) => {
+    if (links[i].classList.contains("current")) return;
+    links.forEach((a, k) => { a.classList.toggle("current", k === i); if (k === i) a.setAttribute("aria-current", "true"); else a.removeAttribute("aria-current"); });
+    nav.scrollTo({ left: links[i].offsetLeft - nav.offsetLeft - (nav.clientWidth - links[i].offsetWidth) / 2 });
+  };
+  // the current section is the last one whose top has passed under the bar (#solve is all of <main>, so it is the default)
+  const spy = () => {
+    queued = false;
+    if (performance.now() < held) return;
+    const end = innerHeight + scrollY >= document.documentElement.scrollHeight - 2 && scrollY > 0;
+    let at = 0;
+    targets.forEach((t, i) => { if (i && t.getBoundingClientRect().top <= barH + innerHeight * .25) at = i; });
+    mark(end ? links.length - 1 : at);
+  };
+  const later = () => { if (!queued) { queued = true; requestAnimationFrame(spy); } };
+  // the height that covers content: on phones the bar's first row scrolls away (negative top)
+  const measure = () => {
+    barH = bar.offsetHeight + (parseFloat(getComputedStyle(bar).top) || 0);
+    document.documentElement.style.setProperty("--bar-h", `${barH}px`);
+    later();
+  };
+  links.forEach((a, i) => a.addEventListener("click", () => { mark(i); held = performance.now() + 900; setTimeout(later, 950); }));
+  addEventListener("scroll", later, { passive: true });
+  addEventListener("resize", measure);
+  new ResizeObserver(measure).observe(bar);
+  measure();
+}
+
+function setupTabs() {
+  for (const list of document.querySelectorAll('[role="tablist"]')) list.addEventListener("keydown", (e) => {
+    const tabs = [...list.querySelectorAll('[role="tab"]')], at = tabs.indexOf(document.activeElement);
+    const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: tabs.length - 1 }[e.key];
+    if (at < 0 || to === undefined) return;
+    e.preventDefault();
+    const tab = tabs[(to + tabs.length) % tabs.length];
+    tab.focus();
+    tab.click();
+  });
 }
 
 async function init() {
   setupNav();
+  setupTabs();
   setupSettings();
   setupCloud();
   try { await loadInfo(); } catch (e) { $("llm-text").textContent = e.message; return; }

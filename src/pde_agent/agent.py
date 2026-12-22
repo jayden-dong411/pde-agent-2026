@@ -379,7 +379,7 @@ class PDEAgent:
         eq = self.equations.get(problem.kind)
         if eq is not None and eq.time_order:
             time_order = eq.time_order
-        elif eq is None and problem.equation:
+        elif eq is None and problem.equation and problem.kind not in DEDICATED:  # those texts are for people
             time_order = operator_from_text(problem.equation, tuple(problem.coefficients)).time_order or 1
         return assimilate_with_agent(problem, obs, tol, budget or BUDGET, lf_coefficients, options,
                                      memory=self.da_memory, loso=loso,

@@ -310,6 +310,8 @@ def converged_plane(problem: PDEProblem, reading: PlaneReading, levels: np.ndarr
             continue
         if k + 1 == len(sizes):
             break
+        if in_time > tol / 2:  # no step helps on this grid: it was the grid, so the small steps are not carried along
+            substeps = 1
         finer, following = run(sizes[k + 1], substeps)
         last = math.hypot(in_time, moved(now, following))
         best = min(best, last)

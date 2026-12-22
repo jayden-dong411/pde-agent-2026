@@ -123,6 +123,7 @@ class Basis:
     def __init__(self, view: PDEProblem, modes: int, scales: np.ndarray):
         self.view, self.scales = view, scales
         self.sides = sides(view, 2 * modes + 1)
+        self.unit = 2 if self.sides else 1  # wavenumber of one whole wave
         if not self.sides:
             self.k = wavevectors(modes)
             length = np.sqrt(np.sum(self.k**2, axis=1))
@@ -136,8 +137,7 @@ class Basis:
                 else:
                     axes.append([(k / 2, "sin" if side.family[0] == "s" else "cos") for k in side.waves(side.family)])
             self.k = [(p, q) for p in axes[0] for q in axes[1] if p[0] ** 2 + q[0] ** 2 <= modes**2 + 1e-9]
-            # a wave longer than the box is no more likely to be large than one of its length
-            one = np.array([max(1.0, math.hypot(p[0], q[0])) for p, q in self.k])
+            one = np.array([max(1.0, self.unit * math.hypot(p[0], q[0])) for p, q in self.k])  # in half waves, as in 1-D
         self.wavenumber = np.tile(one, len(scales))
         self.amplitude = np.repeat(scales, one.size)
         self.count = self.wavenumber.size
@@ -212,6 +212,8 @@ class Fit:
         self.field = observed(view, obs)
         at = np.unique(obs.times)
         self.levels = _levels(at, view.t_final, int(opts["nt"]))
+        if view.boundary == "box":  # next to a wall the error falls like a power of n, not exponentially: leave less of it
+            self.opts = opts = {**opts, "solver_tol": float(opts["solver_tol"]) / 4}
         self.sizes = tuple(s for s in SIZES if s > 2 * int(opts["modes"]))  # the finest mode has to fit on the grid
         self.model, self.substeps, self.change = converged_plane(view, reading, self.levels, float(opts["solver_tol"]),
                                                                  sizes=self.sizes)
@@ -651,7 +653,7 @@ def _refit(fit: Fit, model: PlaneModel, s: Suspect, rounds: int = 16, refresh: i
 
     trial, J = (fit.w.copy(), 0.0), fit.J * size / sigma[:, None]
     if s.kind == "coefficient" and s.stated:
-        long = fit.basis.wavenumber <= SCAN_WAVES
+        long = fit.basis.wavenumber <= SCAN_WAVES * fit.basis.unit
         tried, base = [], np.where(long, fit.w, 0.0)  # the short ones only patched up the misfit of the stated value
         for factor in SCAN:
             out = readings(base, (factor - 1) * s.stated, fit.shapes[:, long])

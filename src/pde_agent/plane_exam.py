@@ -56,7 +56,7 @@ WRONG = {  # kind -> (family of the truth, the equation the agent is told, what 
 }
 LAYOUTS = ("grid", "random", "clustered", "gap")
 TRUTH_SIZE, TRUTH_LEVELS = 64, 33
-EXAM_SEED = 20_261_301
+EXAM_SEED = 20_261_401  # 20_261_301 was spent on v3.13.0
 MATTERS = 0.1  # a wrong equation counts if it moves the field by this much (relative L2) from the true initial data
 BEATS = 0.9  # share of a family's cases that have to beat low fidelity and interpolation
 ENOUGH = 40  # below this many cases a rate says little: the gate is looser

@@ -1814,7 +1814,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="Burgers 演示题：告诉同化器的黏性相对真值的误差（如 0.3），模拟模型不准")
     p.set_defaults(func=cmd_assimilate)
 
-    p = sub.add_parser("invert", help="从稀疏读数反演热扩散系数 α，给 95% 区间，并判断能不能辨识")
+    p = sub.add_parser("invert", help="从稀疏读数反演热扩散系数 α，给 95%% 区间，并判断能不能辨识")
     p.add_argument("problem", nargs="?", help="题目 JSON（coefficients.alpha 是猜测值，initial 是背景初值）")
     p.add_argument("--obs", help="传感器读数：CSV（表头 x,t,value[,sigma]）或 JSON")
     p.add_argument("--noise", type=float, help="读数的噪声标准差（文件里没有 sigma 列时用）")

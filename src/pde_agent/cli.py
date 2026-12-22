@@ -1132,7 +1132,8 @@ def _print_calibration(family: str, c: dict, window: str | None, tol: float) -> 
         print(f"误差估计覆盖率：真值 ≤ 估计 {_pct(c['estimate_coverage'])}，≤ 估计 ÷ {c['safety']:g} "
               f"{_pct(c['estimate_coverage_safety'])}；真值 ÷ 估计 中位 {q['median']:.2f}，90% 分位 {q['q90']:.2f}，"
               f"最大 {q['max']:.2f}；只看估计时不出错的门槛 估计/容差 ≤ {_fmt(c['safe_threshold'], '.2f')}"
-              f"（现在可信要 ≤ {c['safety']:g}，另有其他检查）")
+              + ("（现在可信要离散度的 2.5 倍加求解器误差 ≤ 容差，另有其他检查）" if family == "generic" else
+                 f"（现在可信要 ≤ {c['safety']:g}，另有其他检查）"))
     print(f"  {'估计/容差':<12}{'题数':>5}{'真值/容差中位':>14}{'超容差':>8}")
     for b in c["reliability"]:
         name = "没有估计" if b.get("no_estimate") else (f"[{b['from']:g}, {b['to']:g})" if b["to"] != float("inf")

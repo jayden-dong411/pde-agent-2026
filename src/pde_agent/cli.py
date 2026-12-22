@@ -309,16 +309,14 @@ def _assimilate_budget(args, case, problem, obs, lf_spec, options) -> int:
     whichever is expected to cut the error estimate more per share of budget (``da_budget``)."""
     from .da_budget import Budget, assimilate_on_budget
 
-    if problem.kind not in ("heat", "rayleigh_benard"):
-        print("预算调度目前只用于一维热方程和 rayleigh_benard（Kolmogorov 没有 LF 加密可比，Burgers 没有判定）", file=sys.stderr)
-        return 2
+    dedicated = problem.kind in ("heat", "rayleigh_benard")
     try:
         budget = Budget(args.seconds, args.sensor_budget or 0, args.goal)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
     measure = None
-    if case is not None and problem.kind == "heat":
+    if case is not None and problem.dim == 1:
         from .da_eval import with_sensor
 
         count = [0]
@@ -332,21 +330,29 @@ def _assimilate_budget(args, case, problem, obs, lf_spec, options) -> int:
 
         def measure(o, p):
             count[0] += 1
-            print(f"  （演示：在 (x, y) = ({p[0]:.3g}, {p[1]:.3g}) 从隐藏真值读一组浮力）")
+            print(f"  （演示：在 (x, y) = ({p[0]:.3g}, {p[1]:.3g}) 从隐藏真值读一组带噪读数）")
+            if problem.kind == "kolmogorov":
+                from .da_eval import with_sensor_2d
+
+                return with_sensor_2d(case, o, *p, added=count[0] - 1)
             return case.with_sensor(o, p, seed=count[0] - 1)
     if case is None and budget.sensors:
         print("  （不是演示题：读不到新传感器，agent 只会按预算排出补测建议）")
     try:
-        report = assimilate_on_budget(problem, obs, args.tol, budget, measure, lf_spec.get("coefficients"), options,
-                                      memory=_agent(args).da_memory, emit=lambda stage, text: print(f"  · {text}"))
+        agent = _agent(args)
+        agent.progress = lambda event: print(f"  · {event['text']}")
+        if case is not None and not dedicated:
+            _lend_exam_skill(agent, case, problem)
+        report = agent.assimilate_on_budget(problem, obs, args.tol, budget, measure, lf_spec.get("coefficients"), options)
     except (ValueError, FloatingPointError) as exc:
         print(f"同化失败：{exc}", file=sys.stderr)
         return 1
     print(report.text())
     row = report.to_dict()
     if case is not None:
-        key = "velocity_judged" if problem.kind == "rayleigh_benard" else "space_time"
-        row["true_error"] = case.score(report.result)[key]
+        answer = case.score(report.result if dedicated else report.result.result)
+        key = "velocity_judged" if problem.kind == "rayleigh_benard" else next(iter(answer)) if "space_time" not in answer else "space_time"
+        row["true_error"] = answer[key]
         print(f"  （隐藏真值打分：{'判定帧速度' if problem.kind == 'rayleigh_benard' else '全时空'}相对误差 {row['true_error']:.3g}）")
     if args.json:
         Path(args.json).write_text(json.dumps(row, ensure_ascii=False, indent=2, default=float), encoding="utf-8")

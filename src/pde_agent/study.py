@@ -28,7 +28,7 @@ import sympy as sp
 from .flows import is_flow, read_flow
 from .lines import read_equation
 from .observation import ObservationSet
-from .planes import DERIVATIVES, read_plane
+from .planes import DERIVATIVES, lifting, read_plane
 from .problem import PDEProblem, parse_expr
 from .units import Unit, convert, dimensions, parse_unit
 
@@ -65,10 +65,10 @@ STUDY_SCHEMA: dict[str, Any] = _object({
     "t_final": _NUMBER,
     "coefficients": _list(_object({"name": _TEXT, "value": _NUMBER, "unit": _TEXT, "unknown": {"type": "boolean"}})),
     "source": _TEXT,
-    "boundary": {"type": "string", "enum": ["dirichlet", "periodic", "neumann", "robin", "channel"]},
+    "boundary": {"type": "string", "enum": ["dirichlet", "periodic", "neumann", "robin", "channel", "box"]},
     "boundary_value": _TEXT,
     "robin": _list(_NUMBER),
-    "walls": _list(_object({"field": _TEXT, "bottom": _TEXT, "top": _TEXT})),
+    "walls": _list(_object({"of": _TEXT, "first": _TEXT, "second": _TEXT})),
     "initial": _TEXT,
     "columns": _list(_object({"column": _TEXT, "role": {"type": "string", "enum": ["x", "y", "t", "value", "sigma", "ignore"]},
                               "field": _TEXT, "unit": _TEXT, "x": _NUMBER, "y": _NUMBER})),
@@ -113,7 +113,9 @@ Units
 Domain and boundaries
 - domain: one interval per space dimension in length_unit. t_final: at least the last reading time, in time_unit.
 - boundary, 1-D: "dirichlet" (boundary_value g(x, t); for two different ends the straight line through them), "neumann" (outward normal derivative u_n = g; insulated: 0; u_n = -u_x at the left end), "robin" (u_n + k*u = g, robin = [k left, k right] in 1/length_unit), "periodic".
-- boundary, 2-D: "periodic" in both directions, or "channel": periodic in x, walls at the bottom and the top. For "channel" give walls: per unknown except u, v of a flow and p, the condition at the bottom and at the top: "value 1" holds it at 1, "flux 0" holds its derivative along +y (0 = insulated). A flow's velocity is zero at the walls. No other 2-D boundary is supported.
+- boundary, 2-D without flow: "periodic" in both directions, or "box": one entry in walls for every direction that has sides, of = "x" (first: left side, second: right side) or of = "y" (first: bottom, second: top); a direction without an entry is periodic. A condition is a constant: "value 100" holds the unknown at 100, "flux 0" holds its derivative along +x or +y (0 = insulated, nothing passes). With values on the sides of both directions, all of them must be the same value.
+- boundary, 2-D flow: "channel": periodic in x, solid walls at the bottom and the top. walls then has one entry per transported field (of = its name, first: bottom, second: top; the same conditions), none for u, v and p. The velocity is zero at the walls.
+- Other 2-D boundaries are not supported.
 - If the person does not say what happens at the boundary and it is not obvious from the description, ask.
 
 Initial data
@@ -461,31 +463,49 @@ def _route(view: PDEProblem) -> str:
                 raise FormError("a flow needs boundary channel (periodic in x, walls at the bottom and the top)")
             return "flow"
         read_plane(view.equation, tuple(view.coefficients), view.components)
+        if view.boundary == "channel":
+            raise FormError("the boundary channel is for flows; without one use box")
+        lifting(view)
     except ValueError as exc:
         raise FormError(f"the equation cannot be read: {exc}") from exc
     return "planes"
 
 
-def _first_guess(obs: ObservationSet, domain, dim: int, periodic: bool) -> str | tuple:
-    """Initial data nobody described: a smooth curve near the earliest readings (1-D), their mean (2-D)."""
+def _first_guess(obs: ObservationSet, problem: PDEProblem) -> str | tuple:
+    """Initial data nobody described: a smooth curve near the earliest readings that meets the boundary values (1-D), the mean
+    of those readings (2-D)."""
     early = obs.times <= np.min(obs.times) + 0.02 * max(float(np.ptp(obs.times)), 1e-300)
-    if dim == 2:
+    if problem.dim == 2:
         return repr(float(np.mean(obs.values[early])))
-    a, b = domain[0]
-    waves = np.arange(1, 7)
+    a, b = problem.domain[0]
+    waves, ends = np.arange(1, 7), (0.0, 0.0)
+    if problem.boundary == "dirichlet":  # a jump at an end would stay in a wave for ever
+        ends = tuple(float(problem.fn("boundary_value")(x, 0.0, 0.0)) for x in (a, b))
 
     def shapes(x):
         s = (np.asarray(x) - a) / (b - a)
-        if periodic:
+        if problem.boundary == "periodic":
             angle = 2 * math.pi * np.outer(s, waves[:3])
             return np.concatenate([np.ones((s.size, 1)), np.cos(angle), np.sin(angle)], axis=1)
+        if problem.boundary == "dirichlet":
+            return np.sin(math.pi * np.outer(s, waves))
         return np.concatenate([np.ones((s.size, 1)), np.cos(math.pi * np.outer(s, waves))], axis=1)
 
-    rough = np.r_[1e-9, np.tile(waves[:3], 2) ** 2.0] if periodic else np.r_[1e-9, waves**2.0]
-    A = shapes(obs.coords[early, 0])
-    w = np.linalg.solve(A.T @ A + 0.02 * np.diag(rough**2), A.T @ obs.values[early])  # shorter waves are held back harder
-    curve = shapes(np.linspace(a, b, 129)) @ w
-    return tuple(np.clip(curve, np.min(obs.values), np.max(obs.values)).tolist())  # a density stays positive
+    def line(x):
+        return ends[0] + (ends[1] - ends[0]) * (np.asarray(x) - a) / (b - a)
+
+    rough = {"periodic": np.r_[1e-9, np.tile(waves[:3], 2) ** 2.0], "dirichlet": waves**2.0}.get(
+        problem.boundary, np.r_[1e-9, waves**2.0])
+    spots = obs.coords[early, 0]
+    A = shapes(spots)
+    w = np.linalg.solve(A.T @ A + 0.02 * np.diag(rough**2), A.T @ (obs.values[early] - line(spots)))  # short waves held back
+    nodes = np.linspace(a, b, 129)
+    low, high = min(*ends, float(np.min(obs.values))), max(*ends, float(np.max(obs.values)))
+    if problem.boundary != "dirichlet":
+        low, high = float(np.min(obs.values)), float(np.max(obs.values))
+    if -5.0 * float(np.max(obs.sigma())) < low < 0.0 < high:
+        low = 0.0  # below zero only by noise: a density or a concentration, and a front runs away from negative values
+    return tuple(np.clip(line(nodes) + shapes(nodes) @ w, low, high).tolist())
 
 
 def build(form: dict, table: Table, description: str = "") -> StudyPlan:
@@ -533,25 +553,26 @@ def build(form: dict, table: Table, description: str = "") -> StudyPlan:
             return plan
         domain = [(float(d["lower"]), float(d["upper"])) for d in form["domain"]]
         t_final = max(float(form["t_final"]), float(np.max(obs.times)))
-        if dim == 2 and form["boundary"] not in ("periodic", "channel"):
-            raise FormError("in two dimensions only the boundaries periodic and channel are supported; if neither "
-                            "describes the system, set status unsupported")
-        walls = {w["field"]: (w["bottom"], w["top"]) for w in form["walls"]} or None
+        if dim == 2 and form["boundary"] not in ("periodic", "box", "channel"):
+            raise FormError("in two dimensions the boundary is periodic, box (conditions on the sides in walls) or, for a flow, "
+                            "channel; if none of them describes the system, set status unsupported")
+        walls = {w["of"]: (w["first"], w["second"]) for w in form["walls"]} or None
         many = dim == 2 and (len(components) > 1)
         initial = form["initial"].strip()
         if not initial:
             if many:
                 raise FormError("give initial data for every unknown, separated by semicolons")
-            initial = _first_guess(obs, domain, dim, form["boundary"] == "periodic")
             plan.assumptions.append("没有说明初始状态：先用最早的读数当作初步猜测，再由全部读数修正")
         problem = PDEProblem(
             kind="flow" if flowing else "study", domain=domain, t_final=t_final, coefficients=coefficients,
             source=form["source"].strip() or "0", boundary=form["boundary"],
             boundary_value=form["boundary_value"].strip() or None if form["boundary"] in ("dirichlet", "neumann", "robin") else None,
             robin=tuple(form["robin"]) if form["boundary"] == "robin" else None,
-            walls=walls if form["boundary"] == "channel" else None,
-            initial=initial, equation="; ".join(_pieces(form["equation"])), name=form["title"], description=description,
+            walls=walls if form["boundary"] in ("channel", "box") else None,
+            initial=initial or None, equation="; ".join(_pieces(form["equation"])), name=form["title"], description=description,
             components=tuple(components) if dim == 2 and (many or set(components) != {"u"}) else None)
+        if not initial:
+            problem = PDEProblem.from_dict({**problem.to_dict(), "initial": _first_guess(obs, problem)})
     except FormError:
         raise
     except (ValueError, KeyError, TypeError) as exc:
@@ -613,14 +634,17 @@ def _doubts(problem: PDEProblem, obs: ObservationSet, form: dict) -> list[Questi
             ends = np.asarray(problem.domain[0])
             times = np.linspace(0, problem.t_final, 21)
             sizes.append(np.max(np.abs([problem.fn("boundary_value")(ends, 0.0, t) for t in times])))
-        if problem.walls and name in problem.walls:
+        pairs = [] if not problem.walls else list(problem.walls.values()) if problem.boundary == "box" else \
+            [problem.walls[name]] if name in problem.walls else []
+        if pairs:
             from .problem import wall_condition
 
-            sizes += [abs(v) for k, v in (wall_condition(c, problem.coefficients) for c in problem.walls[name]) if k == "value"]
+            sizes += [abs(v) for k, v in (wall_condition(c, problem.coefficients) for pair in pairs for c in pair) if k == "value"]
     except (ValueError, TypeError, KeyError):
         return out
     stated, seen = max(sizes, default=0.0), float(np.max(np.abs(obs.values)))
-    driven = (problem.source or "0").strip() != "0" or problem.boundary in ("neumann", "robin")
+    driven = (problem.source or "0").strip() != "0" or problem.boundary in ("neumann", "robin") or any(
+        c.startswith("flux") for pair in (problem.walls or {}).values() for c in pair)
     if stated > 0 and not driven and (seen > SIZE_GAP * stated or (seen > 0 and stated > SIZE_GAP * seen)):
         out.append(Question("unit", f"读数最大约 {seen:.3g}，初始和边界给的却在 {stated:.3g} 左右，差了 {max(seen / stated, stated / seen):.0f} 倍。"
                             "读数和描述用的是同一个单位吗？", source="check"))

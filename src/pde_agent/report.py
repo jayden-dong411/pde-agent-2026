@@ -176,6 +176,17 @@ def _boundary(plan) -> str:
             words = [said["flux" if c.startswith("flux") else "value"].format(c.split(" ", 1)[-1]) for c in pair]
             parts.append(f"{name} 在下壁{words[0]}、上壁{words[1]}")
         return "x 方向周期，上下是固壁；" + ("速度在壁上为 0；" if p.kind == "flow" else "") + "；".join(parts)
+    if p.boundary == "box":
+        said = {"value": "固定为 {}", "flux": "沿坐标轴方向的导数固定为 {}"}
+        names, parts = {"x": ("左边", "右边"), "y": ("下边", "上边")}, []
+        for axis, sides in names.items():
+            for where, c in zip(sides, p.walls.get(axis, ())):
+                value = c.split(" ", 1)[-1]
+                insulated = c.startswith("flux") and value in ("0", "0.0")
+                parts.append(where + ("绝热（没有通量）" if insulated else said["flux" if c.startswith("flux") else "value"].format(value)))
+            if axis not in p.walls:
+                parts.append(f"{axis} 方向周期")
+        return "，".join(parts)
     a, b = p.domain[0]
     from .problem import T
 

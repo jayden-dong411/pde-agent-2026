@@ -14,13 +14,20 @@ from __future__ import annotations
 import copy
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 import sympy as sp
+from scipy.interpolate import CubicSpline
 
-from .problem import T, X, Y, parse_expr, wall_condition
-from .study import FormError, StudyPlan, Table, build, plan_study
+from .ensemble_da import correction_basis
+from .lines import LineModel, read_equation
+from .observation import relative_l2
+from .plane_da import Basis
+from .planes import PlaneModel, read_plane
+from .problem import PDEProblem, T, X, Y, parse_expr, wall_condition
+from .study import FormError, StudyPlan, Table, _first_guess, build, plan_study, run_study
 
 
 @dataclass
@@ -50,7 +57,7 @@ def _form(**kw) -> dict:
     kw["columns"] = [{"column": c, "role": r, "field": f if r in ("value", "sigma") else "", "unit": u,
                       "x": (at or [0])[0], "y": at[1] if len(at) > 1 else 0} for c, r, u, f, *at in kw["columns"]]
     if "walls" in kw:
-        kw["walls"] = [{"field": n, "bottom": a, "top": b} for n, a, b in kw["walls"]]
+        kw["walls"] = [{"of": n, "first": a, "second": b} for n, a, b in kw["walls"]]
     out.update(kw)
     return out
 
@@ -151,11 +158,14 @@ def fixtures() -> list[StudyFixture]:
           _form(title="海域示踪剂", equation="u_t = -a*u_x - b*u_y + D*(u_xx + u_yy)", domain=[(0, 1), (0, 1)], t_final=0.8,
                 coefficients=[("a", 0.5, "1"), ("b", 0.3, "1"), ("D", 0.01, "1")], boundary="periodic", noise=0.02, noise_unit="1",
                 columns=XYT)),
-        f("allen-cahn-2d", "二维周期方形区域（边长 1）里的相分离，用 Allen–Cahn 方程 φ_t = 0.001 Δφ + φ - φ³，无量纲，测的是 φ，误差 0.02。",
-          _long("x,y,t,phi", [(0.1 + 0.25 * i, 0.15 + 0.25 * j) for i in range(4) for j in range(4)], [0.25 * k for k in range(1, 9)],
-                lambda x, y, t: math.tanh(s(2 * pi * x) * s(2 * pi * y) * (1 + t))),
-          _form(title="相分离", equation="u_t = eps*(u_xx + u_yy) + u - u**3", domain=[(0, 1), (0, 1)], t_final=2, coefficients=[("eps", 0.001, "1")],
-                boundary="periodic", noise=0.02, noise_unit="1", columns=[*XYT[:3], ("phi", "value", "1", "u")])),
+        f("plate-2d", "一块 40 cm × 20 cm 的铝板，左边一直保持 100 °C，右边一直保持 20 °C，上下两边包着隔热棉。铝的热扩散系数 0.97 cm²/s，"
+          "一开始整块板 20 °C。板上贴了 12 个热电偶，误差 0.5 °C，表里坐标是毫米、时间是分钟。",
+          _long("x_mm,y_mm,t_min,T_C", [(50 + 100 * i, 40 + 60 * j) for i in range(4) for j in range(3)], range(1, 11),
+                lambda x, y, t: 20 + 80 * (1 - x / 400) * (1 - e(-t / 3)) + 5 * math.cos(pi * y / 200) * e(-t / 2), 2),
+          _form(title="铝板", equation="u_t = a*(u_xx + u_yy)", unit="°C", length_unit="cm", time_unit="min", domain=[(0, 40), (0, 20)],
+                t_final=10, coefficients=[("a", 0.97, "cm^2/s")], boundary="box",
+                walls=[("x", "value 100", "value 20"), ("y", "flux 0", "flux 0")], initial="20", noise=0.5, noise_unit="°C",
+                columns=[("x_mm", "x", "mm", "u"), ("y_mm", "y", "mm", "u"), ("t_min", "t", "min", "u"), ("T_C", "value", "°C", "u")])),
         f("convection", "上下两块水平平板之间的热对流，Rayleigh 数一百万，Prandtl 数 1，无量纲：板间距 1，水平方向周期、长 4，速度用自由落体速度。"
           "下板浮力固定为 1，上板固定为 0，板上速度为零，从静止开始。只测了浮力，误差是上下温差的 1%。数据来自数值模拟。",
           _long("x,y,t,b", spots, [20 + 0.25 * k for k in range(1, 5)], lambda x, y, t: 1 - y + 0.2 * s(pi * x / 2) * s(pi * y)),
@@ -320,7 +330,7 @@ def differences(plan: StudyPlan, right: StudyPlan) -> list[str]:
                     return out
         if p.boundary == "robin" and not _close(np.array(p.robin) / a["L"], np.array(q.robin) / b["L"]):
             out.append("散热系数不对")
-    elif p.boundary == "channel":
+    elif p.boundary in ("channel", "box"):
         def walls(problem):
             return {k: [wall_condition(c, problem.coefficients) for c in v] for k, v in (problem.walls or {}).items()}
 
@@ -370,6 +380,64 @@ def summary(rows: list[dict]) -> dict:
             "missed_questions": sum(r["should_ask"] and r["outcome"] == "wrong" for r in rows)}
 
 
+# --- from the form to the verdict -------------------------------------------------------------------------
+
+
+def simulate(fixture: StudyFixture, seed: int) -> tuple[StudyPlan, Callable]:
+    """The fixture's study with readings that do obey its equation, and the hidden truth ``u(x, y, times)``: the readings
+    written in the fixtures only have to look plausible. The true initial data (and an unknown coefficient) differ from what
+    the form says, as they would in life. Not for a flow, which has an exam of its own (``flow_exam``)."""
+    plan = build(fixture.reference, Table.read(fixture.csv), fixture.text)
+    if not plan.ready or plan.route not in ("lines", "planes"):
+        raise ValueError(f"{fixture.name} cannot be simulated")
+    p, obs, rng = plan.problem, plan.obs, np.random.default_rng([seed, *fixture.name.encode()])
+    data = {**p.to_dict(), "kind": "study", "equation": plan.form["equation"]}
+    data["coefficients"] = {k: v * (1.25 if k in plan.unknown else 1.0) for k, v in p.coefficients.items()}
+    true = PDEProblem.from_dict(data)
+    if plan.route == "lines":
+        reading = read_equation(true.equation, tuple(true.coefficients))
+        model = LineModel(true, reading, 193)
+        shapes = correction_basis(model.x, true.boundary, 6)
+        off = (rng.normal(size=shapes[1].shape) * shapes[1]) @ shapes[0]
+    else:
+        model = PlaneModel(true, read_plane(true.equation, tuple(true.coefficients), true.components), 48)
+        basis = Basis(true, 3, np.ones(model.fields))
+        off = basis.on(model) @ (rng.normal(size=basis.count) * basis.wavenumber**-2.0)
+    start = model.initial()
+    size = max(float(np.max(np.abs(obs.values))), 1e-12)
+    changed = start + np.pad(0.15 * size * off / max(float(np.std(off)), 1e-12), (0, start.size - off.size))
+    if np.min(start) >= 0 and np.min(obs.values) > -5 * np.max(obs.sigma()) and plan.route == "lines":
+        changed = 0.03 * size * np.logaddexp(0.0, changed / (0.03 * size))  # a smooth way to stay positive
+    levels = np.linspace(0.0, true.t_final, 201)
+
+    def truth(x, y, times):
+        at = model.values(np.asarray(x) if y is None else np.stack([np.ravel(x), np.ravel(y)], axis=1))
+        run = model.run(changed[None, :, None], model.theta()[None], levels, None, 8, watch=at)[:, 0, :, 0]
+        return CubicSpline(levels, run)(np.asarray(times))
+
+    spots, which = np.unique(obs.coords, axis=0, return_inverse=True)
+    when, level = np.unique(obs.times, return_inverse=True)
+    clean = truth(spots[:, 0], None if true.dim == 1 else spots[:, 1], when)[level.ravel(), which.ravel()]
+    obs.values = clean + obs.sigma() * rng.normal(size=clean.size)
+    if not fixture.reference["initial"].strip():  # the first guess is made from the readings, so from these ones
+        plan.problem = PDEProblem.from_dict({**p.to_dict(), "initial": _first_guess(obs, p)})
+    return plan, truth
+
+
+def run_whole(fixture: StudyFixture, agent, seed: int) -> dict:
+    """One simulated study through assimilation and verdict, scored against the hidden truth."""
+    plan, truth = simulate(fixture, seed)
+    report = run_study(plan, agent)
+    r = report.result
+    if plan.route == "lines":
+        true, u = truth(r.x, None, r.times), r.u
+    else:
+        X, Y = np.meshgrid(r.x, r.y)
+        true, u = truth(X, Y, r.times), r.u[:, 0].reshape(r.times.size, -1)
+    return {"name": fixture.name, "seed": seed, "state": report.state, "action": report.action, "tol": report.tol,
+            "error": relative_l2(u, true), "reasons": report.reasons}
+
+
 class ReferenceBrain:
     """Stands in for a language model in tests: answers every fixture with its reference form."""
 
@@ -386,4 +454,5 @@ class ReferenceBrain:
         raise RuntimeError("no such fixture")
 
 
-__all__ = ["StudyFixture", "fixtures", "grade", "differences", "run_study_eval", "summary", "ReferenceBrain", "FormError"]
+__all__ = ["StudyFixture", "fixtures", "grade", "differences", "run_study_eval", "summary", "simulate", "run_whole", "ReferenceBrain",
+           "FormError"]

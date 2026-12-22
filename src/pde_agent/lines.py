@@ -27,7 +27,7 @@ import sympy as sp
 from scipy.interpolate import CubicSpline
 from scipy.linalg import expm
 
-from .equations import EquationBook, _inner, operator_from_text
+from .equations import EquationBook, _inner, operator_from_text, repeats, standing_part
 from .problem import PDEProblem, T, X
 from .solvers.base import Snapshots, SolverDiverged, SolveResult, SolverRegistry, SolverSpec, dt_cap
 
@@ -95,7 +95,7 @@ def read_equation(text: str, names) -> Reading:
     factor = sp.diff(operator.expr, lead) if lead is not None else sp.Integer(0)
     if factor == 0 or not factor.is_number:
         raise ValueError("时间导数项前面只能是常数")
-    rest = sp.expand(operator.expr - factor * lead)
+    rest = sp.expand(operator.expr - operator.standing - factor * lead)  # standing: a term without u, such as a heat source
     if lead in rest.free_symbols:
         raise ValueError("时间导数必须是一次的")
     rhs = sp.expand((-rest / factor).xreplace(swap))
@@ -200,7 +200,9 @@ class LineModel:
         self._closure()
         self._split()
         f = view.expr("source")
-        self.source = None if f is None or f == 0 else view.fn("source")
+        alone = reading.rhs.xreplace({s: 0 for s in (U, UX, UXX, UT)})
+        alone = alone.xreplace({sp.Symbol(n): sp.Float(view.coefficients.get(n, 0.0)) for n in reading.names})
+        self.source = None if f is None or f == 0 or (alone != 0 and repeats(alone, view)) else view.fn("source")
         g = view.expr("boundary_value")
         self.data = None if self.periodic or g is None or g == 0 else view.fn("boundary_value")
 
@@ -452,12 +454,17 @@ def converged(problem: PDEProblem, reading: Reading, levels: np.ndarray, tol: fl
 def with_general(problem: PDEProblem, registry: SolverRegistry, equations: EquationBook | None = None) -> SolverRegistry:
     """``registry``, plus this module's solver when nothing in it can take the problem and the equation's text can be
     read. A solver the agent has (built in or learned) goes first; ``registry`` itself is left alone."""
-    if registry.for_problem(problem):
+    alone = problem.dim == 1 and standing_part(problem) != 0  # the other solvers do not know of a term without u in the text
+    if registry.for_problem(problem) and not alone:
         return registry
     try:
         spec = general_solver(problem, equations)
-    except ValueError:
+    except ValueError as exc:
+        if alone:
+            raise ValueError(f"方程里有不含 u 的项，而通用求解器读不了这个方程（{exc}）：请把那些项写进源项 source") from exc
         return registry
+    if alone:
+        return SolverRegistry([spec])
     return SolverRegistry([*registry, spec])
 
 

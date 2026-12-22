@@ -35,7 +35,7 @@ from typing import Callable
 
 from .contract import CONTRACT_CHECKS, result_contract
 from .crosscheck import Check, CrossCheck, cross_check
-from .equations import builtin_equations, operator_from_text
+from .equations import builtin_equations, operator_from_text, with_standing_source
 from .features import Prediction, ProblemFeatures, calibrate, extract, predict
 from .llm import LLMError
 from .memory import COST_MODEL, ExperienceStore
@@ -293,7 +293,7 @@ class PDEAgent:
         return report
 
     def _solve(self, problem: PDEProblem, tol: float, options: dict | None, learn: bool, started: float) -> SolveReport:
-        problem = self.equations.complete(problem)
+        problem = with_standing_source(self.equations.complete(problem))
         report = SolveReport(problem=problem, tol=tol, error_kind="exact" if problem.has_exact() else "estimated")
         eq = self.equations.get(problem.kind)
         time_order = eq.time_order if eq else int(problem.time_dependent)

@@ -1,4 +1,4 @@
-"""Assimilation for any smooth 2-D time-dependent equation or small system on a periodic box (v3.13.0).
+"""Assimilation for any smooth 2-D time-dependent equation or small system on a box, periodic or with walls (v3.13.0; walls: v4.0.0).
 
 The 1-D route (``ensemble_da``) moves 60 members by their own statistics. In 2-D the unknown initial field has a few
 hundred modes, and 60 members see false correlations between far-away places that have to be cut off by hand
@@ -30,7 +30,7 @@ from scipy.stats import chi2
 
 from .equation_check import ALARM, BLIND, CLOSE, NAMED, OK, SURPRISE, UNCHECKED, WRONG, EquationCheck, Suspect
 from .observation import ObservationSet, check_inside, relative_l2
-from .planes import DERIVATIVES, SIZES, PlaneModel, PlaneReading, converged_plane, read_plane, symbol
+from .planes import DERIVATIVES, SIZES, PlaneModel, PlaneReading, axis_points, converged_plane, read_plane, sides, symbol
 from .problem import PDEProblem
 
 DEFAULTS = {
@@ -60,8 +60,8 @@ CANDIDATES = 12  # positions a side tried for the next sensor
 
 @dataclass
 class PlaneResult:
-    """``u[level, component, y, x]`` at ``times`` on the points ``x``, ``y`` (the far ends, equal to the near ones, are not
-    repeated)."""
+    """``u[level, component, y, x]`` at ``times`` on the points ``x``, ``y`` (the far ends of a periodic
+    direction, equal to the near ones, are not repeated; between walls the points are the middles of cells)."""
 
     method: str
     x: np.ndarray
@@ -84,8 +84,8 @@ def equation_of(problem: PDEProblem) -> PlaneReading:
 
 def check(problem: PDEProblem, obs: ObservationSet) -> PDEProblem:
     view = problem.for_solver()
-    if view.dim != 2 or not view.time_dependent or view.boundary != "periodic":
-        raise ValueError("通用二维同化只支持周期边界的二维时变方程")
+    if view.dim != 2 or not view.time_dependent or view.boundary not in ("periodic", "box"):
+        raise ValueError("通用二维同化只支持二维时变方程，边界是周期的，或者每条边是固定值 / 给定热流（box）")
     if obs.dim != 2 or obs.times is None:
         raise ValueError("readings need x, y and t")
     check_inside(obs, view.domain, view.t_final)
@@ -116,21 +116,43 @@ def wavevectors(modes: int) -> np.ndarray:
 
 
 class Basis:
-    """The shapes of the initial correction: per component a constant and a sine and cosine for every wavevector."""
+    """The shapes of the initial correction, for every component: products of a wave in each direction. Periodic: a constant and
+    a sine and cosine for every wavevector. A direction with walls has the half (or quarter) waves its conditions allow, up to
+    the same wavelength."""
 
     def __init__(self, view: PDEProblem, modes: int, scales: np.ndarray):
-        self.view, self.k, self.scales = view, wavevectors(modes), scales
-        length = np.sqrt(np.sum(self.k**2, axis=1))
-        self.wavenumber = np.tile(np.concatenate([[1.0], length, length]), len(scales))
-        self.amplitude = np.repeat(scales, 1 + 2 * len(self.k))
+        self.view, self.scales = view, scales
+        self.sides = sides(view, 2 * modes + 1)
+        if not self.sides:
+            self.k = wavevectors(modes)
+            length = np.sqrt(np.sum(self.k**2, axis=1))
+            one = np.concatenate([[1.0], length, length])
+        else:
+            axes = []
+            for name in "xy":  # (wavenumber in periods of the box, sort)
+                side = self.sides.get(name)
+                if side is None:
+                    axes.append([(k, "cos") for k in range(modes + 1)] + [(k, "sin") for k in range(1, modes + 1)])
+                else:
+                    axes.append([(k / 2, "sin" if side.family[0] == "s" else "cos") for k in side.waves(side.family)])
+            self.k = [(p, q) for p in axes[0] for q in axes[1] if p[0] ** 2 + q[0] ** 2 <= modes**2 + 1e-9]
+            # a wave longer than the box is no more likely to be large than one of its length
+            one = np.array([max(1.0, math.hypot(p[0], q[0])) for p, q in self.k])
+        self.wavenumber = np.tile(one, len(scales))
+        self.amplitude = np.repeat(scales, one.size)
         self.count = self.wavenumber.size
 
     def on(self, model: PlaneModel) -> np.ndarray:
         """``[node, mode]``, every shape of size ``scales`` (no decay yet)."""
         (a, b), (c, d) = self.view.domain
         px, py = ((model.X - a) / (b - a)).ravel(), ((model.Y - c) / (d - c)).ravel()
-        angle = 2 * math.pi * (np.outer(px, self.k[:, 0]) + np.outer(py, self.k[:, 1]))
-        shapes = np.concatenate([np.ones((px.size, 1)), np.sin(angle), np.cos(angle)], axis=1)
+        if self.sides:
+            waves = {(axis, w): getattr(np, w[1])(2 * math.pi * w[0] * at)
+                     for axis, at in ((0, px), (1, py)) for w in {pair[axis] for pair in self.k}}
+            shapes = np.stack([waves[0, p] * waves[1, q] for p, q in self.k], axis=1)
+        else:
+            angle = 2 * math.pi * (np.outer(px, self.k[:, 0]) + np.outer(py, self.k[:, 1]))
+            shapes = np.concatenate([np.ones((px.size, 1)), np.sin(angle), np.cos(angle)], axis=1)
         out = np.zeros((model.x.size, self.count))
         n, m = shapes.shape
         for i, scale in enumerate(self.scales):
@@ -193,7 +215,7 @@ class Fit:
         self.sizes = tuple(s for s in SIZES if s > 2 * int(opts["modes"]))  # the finest mode has to fit on the grid
         self.model, self.substeps, self.change = converged_plane(view, reading, self.levels, float(opts["solver_tol"]),
                                                                  sizes=self.sizes)
-        background = self.model.initial().reshape(self.model.fields, -1)
+        background = self.model.unknowns(self.model.initial())
         spread = background.std(axis=1)
         seen = float(np.std(obs.values))
         whole = max(float(np.sqrt(np.mean(background**2))), 1e-12)
@@ -340,9 +362,7 @@ def _norm(values: np.ndarray, weight: np.ndarray) -> np.ndarray:
 def _uncertainty(fit: Fit, levels: np.ndarray) -> dict:
     """The std of the field on a coarser grid, and the relative spread, over every plausible decay."""
     n, q = int(fit.opts["grid"]), fit.model.fields
-    (a, b), (c, d) = fit.view.domain
-    gx, gy = a + (b - a) * np.arange(n) / n, c + (d - c) * np.arange(n) / n
-    points = np.stack([g.ravel() for g in np.meshgrid(gx, gy)], axis=1)
+    points = _points(fit.view, n)
     watch = np.concatenate([fit.model.values(points, i) for i in range(q)])
     u, G = fit.bumps(fit.w, watch)
     shape = (fit.levels.size, q, n * n)
@@ -401,7 +421,8 @@ def _numerics(fit: Fit, n_out: int) -> dict:
         model = PlaneModel(fit.view, fit.reading, size)
         start = model.initial() + fit.basis.on(model) @ fit.w
         watch = np.concatenate([model.values(points, i) for i in range(q)])
-        return model.run(start[None, :, None], model.theta()[None], fit.levels, None, substeps, watch=watch)[:, 0, :, 0]
+        out = model.run(start[None, :, None], model.theta()[None], fit.levels, None, substeps, watch=watch)[:, 0, :, 0]
+        return out[int(model.lifted):]  # see ``converged_plane``
 
     n, k = fit.model.size, fit.substeps
     used, short, both = run(n, k), run(n, 2 * k), run(2 * n, 2 * k)
@@ -414,8 +435,7 @@ def _numerics(fit: Fit, n_out: int) -> dict:
 
 
 def _points(view: PDEProblem, n: int) -> np.ndarray:
-    (a, b), (c, d) = view.domain
-    return np.stack([g.ravel() for g in np.meshgrid(a + (b - a) * np.arange(n) / n, c + (d - c) * np.arange(n) / n)], axis=1)
+    return np.stack([g.ravel() for g in np.meshgrid(axis_points(view, 0, n), axis_points(view, 1, n))], axis=1)
 
 
 def _advice(fit: Fit, known: dict) -> dict | None:
@@ -434,7 +454,10 @@ def _advice(fit: Fit, known: dict) -> dict | None:
     taken, best = fit.obs.sensors(), None
     for i, spot in enumerate(spots):
         away = np.abs(taken - spot) / np.array([b - a, d - c])
-        if np.min(np.hypot(*np.minimum(away, 1 - away).T)) < 0.02:
+        for axis in (0, 1):
+            if "xy"[axis] not in fit.model.sides:
+                away[:, axis] = np.minimum(away[:, axis], 1 - away[:, axis])
+        if np.min(np.hypot(*away.T)) < 0.02:
             continue
         B = slope[rows, i] @ post.root / sigma
         inner = np.linalg.solve(np.eye(len(rows)) + B @ B.T, B @ gram @ B.T)
@@ -483,8 +506,8 @@ def question(fit: Fit, known: dict, tol: float) -> EquationCheck:
     model = PlaneModel(fit.view, more, fit.model.size)
     base, start = model.theta(), (fit.background + fit.shapes @ fit.w)[None, :, None]
     watch = np.concatenate([fit.watch, *(fit.model.values(known["points"], i) for i in range(fit.model.fields))])
-    size_u = float(np.sqrt(np.mean(fit.background**2))) + 1e-12
-    steps = np.array([1e-3 * max(abs(s.stated), 1e-3) if s.kind == "coefficient" else 1e-4 * min(1.0, size_u) for s in suspects])
+    size_u = float(np.sqrt(np.mean(fit.model.unknowns(fit.background) ** 2))) + 1e-12
+    steps = np.array([1e-3 * max(abs(s.stated), 1e-3) if s.kind == "coefficient" else _small(s.expr, size_u, fit.view.t_final) for s in suspects])
     theta = np.repeat(base[None], 2 * len(suspects), axis=0)
     for k, (s, h) in enumerate(zip(suspects, steps)):
         theta[2 * k, model.names.index(s.name)] += h
@@ -518,6 +541,9 @@ def question(fit: Fit, known: dict, tol: float) -> EquationCheck:
     top = fit.top
     total = float(d @ (d - A @ top.w))
     out.surprise = float(chi2.sf(total, max(1, d.size - 2)))
+    for k, s in enumerate(suspects):
+        if s.gain > ALARM:
+            _unbias(fit, model, s, float(steps[k]), at[:, k])
     best = max(s.gain for s in suspects)
     if best > ALARM or out.surprise < SURPRISE:
         out.state = WRONG
@@ -549,6 +575,45 @@ def question(fit: Fit, known: dict, tol: float) -> EquationCheck:
                                f"读数看不出来的改动最多让场变 {out.allowed:.2g}")
     out.runtime = time.perf_counter() - started
     return out
+
+
+def _unbias(fit: Fit, model: PlaneModel, s: Suspect, step: float, g: np.ndarray) -> None:
+    """The gain of an alarming suspect with the uncertainty of the initial data taken into account (v4.0.0).
+
+    The slope of the likelihood at the best initial data is not the slope of the marginal likelihood: with few sensors many
+    waves are uncertain, and each of them pulls the amplitude its way (a diffusion that damps them looked too strong in 7 of
+    40 cases with the right equation). What is missing is ``trace(dA C A^T)``, C the posterior covariance; ``dA``, how the
+    derivative of the readings by every mode changes with the amplitude, costs one more run per mode."""
+    theta = model.theta()[None].copy()
+    theta[0, model.names.index(s.name)] += step
+    eps, start = 1.0 if model.is_linear else 1e-3, fit.background + fit.shapes @ fit.w
+    out = model.run(np.concatenate([start[:, None], start[:, None] + eps * fit.shapes], axis=1)[None], theta, fit.levels, None,
+                    fit.substeps, watch=fit.watch)[:, 0]
+    dA = (fit.at_readings((out[:, :, 1:] - out[:, :, :1]) / eps) - fit.J) / step / fit.sigma[:, None]
+    if not np.all(np.isfinite(dA)):
+        return
+    low, found = min(p.score for p in fit.posteriors), None
+    for post in fit.posteriors:
+        if post.score - low > PLAUSIBLE:
+            continue
+        B = fit.A @ post.root
+        pull = B.T @ g
+        info = float(g @ g - pull @ pull)
+        if not math.isfinite(info) or info <= 1e-12:
+            continue
+        amplitude = (float(g @ (fit.d - fit.A @ post.w)) - float(np.sum((dA @ post.root) * B))) / info
+        if found is None or amplitude**2 * info < found[0]:
+            found = amplitude**2 * info, amplitude, 1 / math.sqrt(info)
+    if found is not None and found[0] < s.gain:
+        s.gain, s.amplitude, s.sd = found
+
+
+def _small(term: sp.Expr, size: float, span: float) -> float:
+    """An amplitude at which a term the equation lacks changes next to nothing, also where ``u**3`` is a million (v4.0.0: a
+    temperature of 100 made the runs of the check blow up)."""
+    state = sorted(term.free_symbols, key=str)
+    degree = sp.Poly(term, *state).total_degree() if state else 0
+    return 1e-4 * min(1.0, size, size / (span * size**degree))
 
 
 def _describe(s: Suspect) -> str:
@@ -649,20 +714,21 @@ def _refit(fit: Fit, model: PlaneModel, s: Suspect, rounds: int = 16, refresh: i
 
 
 def interpolate(view: PDEProblem, obs: ObservationSet, x: np.ndarray, y: np.ndarray, times: np.ndarray) -> np.ndarray:
-    """The readings alone: thin-plate splines around the periodic box at every reading time, linear in between."""
+    """The readings alone: thin-plate splines (around a periodic box) at every reading time, linear in between."""
     from scipy.interpolate import RBFInterpolator
 
     (a, b), (c, d) = view.domain
     grid = np.stack([g.ravel() for g in np.meshgrid(x, y)], axis=1)
     at = np.unique(np.round(obs.times, 12))
+    turns = [(0,) if view.boundary == "box" and axis in view.walls else (-1, 0, 1) for axis in "xy"]
     frames = []
     for t in at:
         now = np.abs(obs.times - t) <= 1e-9 * max(1.0, abs(t))
         spots, first = np.unique(np.round(obs.coords[now], 12), axis=0, return_index=True)
         values = obs.values[now][first]
-        around = np.concatenate([spots + [i * (b - a), j * (d - c)] for i in (-1, 0, 1) for j in (-1, 0, 1)])
+        around = np.concatenate([spots + [i * (b - a), j * (d - c)] for i in turns[0] for j in turns[1]])
         near = np.all((around > [a - 0.5 * (b - a), c - 0.5 * (d - c)]) & (around < [b + 0.5 * (b - a), d + 0.5 * (d - c)]), axis=1)
-        around, tiled = around[near], np.tile(values, 9)[near]
+        around, tiled = around[near], np.tile(values, len(turns[0]) * len(turns[1]))[near]
         if len(np.unique(around[:, 0])) < 2 or len(np.unique(around[:, 1])) < 2:
             frames.append(np.full(len(grid), values.mean()))
             continue
@@ -694,8 +760,7 @@ def assimilate_plane(problem: PDEProblem, obs: ObservationSet, tol: float = 0.1,
     say = opts.pop("_progress", None) or (lambda stage, text: None)
     reading = equation_of(problem)
     n = int(opts["out"])
-    (a, b), (c, d) = view.domain
-    x, y = a + (b - a) * np.arange(n) / n, c + (d - c) * np.arange(n) / n
+    x, y = axis_points(view, 0, n), axis_points(view, 1, n)
     components = reading.components
     levels = _levels(np.unique(obs.times), view.t_final, int(opts["nt"]))
     lf = low_fidelity(view, reading, x, y, levels, lf_coefficients, int(opts["lf_n"]))
@@ -723,7 +788,11 @@ def assimilate_plane(problem: PDEProblem, obs: ObservationSet, tol: float = 0.1,
     from scipy.ndimage import zoom
 
     factor = n / known["std"].shape[-1]
-    result.std = np.maximum(zoom(known["std"], (1, 1, factor, factor), order=1, mode="grid-wrap", grid_mode=True), 0.0)
+    std = known["std"]
+    for axis, name in ((3, "x"), (2, "y")):
+        std = zoom(std, [factor if i == axis else 1 for i in range(4)], order=1, grid_mode=True,
+                   mode="nearest" if name in fit.model.sides else "grid-wrap")
+    result.std = np.maximum(std, 0.0)
     result.obs_misfit = float(np.sqrt(np.mean(((fit.fitted - obs.values) / fit.sigma) ** 2)))
     say("verify", "留出传感器、加密网格和时间步、检查方程")
     result.info = {"method": "gauss_newton", "n": fit.model.size, "substeps": fit.substeps, "modes": fit.basis.count,

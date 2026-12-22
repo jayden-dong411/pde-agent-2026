@@ -1,6 +1,7 @@
 """Hidden-truth cases for the 2-D route (``plane_da``, v3.13.0).
 
-Five equations on the periodic unit square, none with code of its own anywhere in the repository. Every case is drawn at
+Five equations on the periodic unit square and one on a square with walls (v4.0.0), none with code of its own anywhere in the
+repository. Every case is drawn at
 random (``random_specs``): coefficients, the truth's initial spectrum (how fast it falls and how far it reaches), the
 error of the background, the sensors' number and layout, the noise. The thresholds of the verdict were set on 1-D cases;
 ``TUNE_FAMILIES`` were looked at while the method was written, ``HIDDEN_FAMILIES`` only once it was finished.
@@ -17,10 +18,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.interpolate import RectBivariateSpline
 
 from .observation import ObservationSet, relative_l2
 from .plane_da import PlaneResult, equation_of, interpolate, observed
-from .planes import PlaneModel, interpolation
+from .planes import PlaneModel, axis_points, interpolation
 from .problem import PDEProblem
 
 EQUATIONS = {
@@ -29,11 +31,14 @@ EQUATIONS = {
     "allen_cahn_2d": "u_t = D*(u_xx + u_yy) + r*(u - u^3)",
     "gray_scott": "u_t = A*(u_xx + u_yy) - u*v^2 + F*(1 - u); v_t = B*(v_xx + v_yy) + u*v^2 - (F + k)*v",
     "burgers_2d": "u_t = D*(u_xx + u_yy) - u*u_x - u*u_y",
+    "plate_2d": "u_t = D*(u_xx + u_yy) - r*u + q",
 }
+PLATE = {"x": ("value 1", "value 0.2"), "y": ("flux 0", "flux 0")}  # v4.0.0: held at two values left and right, insulated below and above
 NAMES = {"convection_diffusion_2d": "2D 对流扩散", "fisher_kpp_2d": "2D Fisher–KPP", "allen_cahn_2d": "2D Allen–Cahn",
-         "gray_scott": "Gray–Scott（两个未知量，只测 v）", "burgers_2d": "2D 黏性 Burgers"}
+         "gray_scott": "Gray–Scott（两个未知量，只测 v）", "burgers_2d": "2D 黏性 Burgers",
+         "plate_2d": "板的散热（左右固定值，上下绝热）"}
 FAMILIES = tuple(EQUATIONS)
-TUNE_FAMILIES, HIDDEN_FAMILIES = FAMILIES[:4], FAMILIES[4:]
+TUNE_FAMILIES, HIDDEN_FAMILIES = FAMILIES[:4], FAMILIES[4:5]
 WRONG = {  # kind -> (family of the truth, the equation the agent is told, what is wrong)
     "no_transport_2d": ("convection_diffusion_2d", "u_t = D*(u_xx + u_yy)", "漏了对流项"),
     "no_crosswind": ("convection_diffusion_2d", "u_t = D*(u_xx + u_yy) - c*u_x", "漏了 y 方向的对流"),
@@ -46,6 +51,8 @@ WRONG = {  # kind -> (family of the truth, the equation the agent is told, what 
     "off_allen_cahn": ("allen_cahn_2d", "", "Allen–Cahn 的一个系数差 1.5–2 倍"),
     "off_gray_scott": ("gray_scott", "", "Gray–Scott 的一个系数差 1.5–2 倍"),
     "no_steepening": ("burgers_2d", "u_t = D*(u_xx + u_yy)", "漏了非线性对流项"),
+    "no_loss": ("plate_2d", "u_t = D*(u_xx + u_yy) + q", "漏了散热项"),
+    "off_plate": ("plate_2d", "", "板的一个系数差 1.5–2 倍"),
 }
 LAYOUTS = ("grid", "random", "clustered", "gap")
 TRUTH_SIZE, TRUTH_LEVELS = 64, 33
@@ -72,8 +79,17 @@ class PlaneCase:
         when = np.unique(np.round(obs.times, 12))
         level = [int(np.argmin(np.abs(self.times - t))) for t in when]
         n = self.truth.shape[-1]
+        if self.problem.boundary == "box":
+            i = observed(self.problem, obs)
+            gx, gy = axis_points(self.problem, 0, n), axis_points(self.problem, 1, n)
+            clean = np.array([RectBivariateSpline(gy, gx, self.truth[k, i])(at[1], at[0])[0, 0] for k in level])
+            return self._added(obs, at, when, clean, seed)
         px, py = interpolation(n, np.array([at[0]])), interpolation(n, np.array([at[1]]))
         clean = np.einsum("lyx,y,x->l", self.truth[level, observed(self.problem, obs)], py[0], px[0])
+        return self._added(obs, at, when, clean, seed)
+
+    @staticmethod
+    def _added(obs, at, when, clean, seed) -> ObservationSet:
         noise = float(np.median(obs.sigma()))
         rng = np.random.default_rng([99, seed, *(int(1e6 * v) for v in at)])
         return ObservationSet(np.concatenate([obs.coords, np.tile(np.asarray(at, dtype=float), (when.size, 1))]),
@@ -134,11 +150,20 @@ def plane_case(spec: dict) -> PlaneCase:
     err, reach, decay = float(spec["background_error"]), int(spec["reach"]), float(spec["decay"])
     several = family == "gray_scott"
     means, sizes = {"convection_diffusion_2d": ((0.0,), (0.7,)), "fisher_kpp_2d": ((0.45,), (0.25,)),
-                    "allen_cahn_2d": ((0.0,), (0.5,)), "gray_scott": ((0.6, 0.25), (0.15, 0.1)), "burgers_2d": ((0.3,), (0.3,))}[family]
+                    "allen_cahn_2d": ((0.0,), (0.5,)), "gray_scott": ((0.6, 0.25), (0.15, 0.1)), "burgers_2d": ((0.3,), (0.3,)), "plate_2d": ((0.0,), (0.3,))}[family]
     limits = {"convection_diffusion_2d": (-9, 9), "fisher_kpp_2d": (0.02, 1.3), "allen_cahn_2d": (-1.3, 1.3),
-              "gray_scott": (0.01, 1.2), "burgers_2d": (-0.8, 1.2)}[family]
+              "gray_scott": (0.01, 1.2), "burgers_2d": (-0.8, 1.2), "plate_2d": (-9, 9)}[family]
     truth, guess = [], []
-    for mean, size in zip(means, sizes):
+    if family == "plate_2d":
+        waves = [(i, j) for i in range(1, reach + 1) for j in range(0, reach + 1) if i * i + j * j <= reach * reach + 1]
+        rms = math.sqrt(sum((i * i + j * j) ** -decay for i, j in waves))
+        for out, extra in ((truth, 0.0), (guess, err)):
+            seeded = np.random.default_rng([seed, 77])  # the guess is the truth plus an error of its own
+            size = [(i, j, 0.6 / rms * (i * i + j * j) ** (-decay / 2)) for i, j in waves]
+            first = seeded.normal(size=len(waves))
+            amplitudes = first + extra * seeded.normal(size=len(waves))
+            out.append("1 - 0.8*x" + "".join(f" + ({float(s * a)!r})*sin({i}*pi*x)*cos({j}*pi*y)" for (i, j, s), a in zip(size, amplitudes)))
+    for mean, size in zip(means, sizes) if family != "plate_2d" else ():
         waves = _bounded(_spectrum(rng, reach, decay, size), mean, *limits)
         wrong = [(i, j, a + err * da, b + err * db) for (i, j, a, b), (_, _, da, db)
                  in zip(waves, _spectrum(rng, reach, decay, size))]
@@ -146,7 +171,8 @@ def plane_case(spec: dict) -> PlaneCase:
         truth.append(_text(waves, mean))
         guess.append(_text(_bounded(wrong, off, *limits), off))
     common = {"kind": family, "domain": [(0.0, 1.0), (0.0, 1.0)], "t_final": t_final, "coefficients": c,
-              "boundary": "periodic", "equation": EQUATIONS[family], "components": ("u", "v") if several else None}
+              "boundary": "box" if family == "plate_2d" else "periodic", "walls": PLATE if family == "plate_2d" else None,
+              "equation": EQUATIONS[family], "components": ("u", "v") if several else None}
     name = f"{family}-{spec['kind']}-{spec['sensors']}-{seed}"
     exact = PDEProblem(initial=";".join(truth), **common)
     model = PlaneModel(exact, equation_of(exact), TRUTH_SIZE)
@@ -163,7 +189,7 @@ def plane_case(spec: dict) -> PlaneCase:
     first = next(iter(c))
     lf = {**c, first: c[first] * (1 + 0.3 * float(spec["bias"]))}
     return PlaneCase(name, family, PDEProblem(initial=";".join(guess), name=name, **common), obs, lf,
-                     u.reshape(TRUTH_LEVELS, model.fields, TRUTH_SIZE, TRUTH_SIZE), levels, spec["kind"], tuple(truth))
+                     np.stack([model.unknowns(state) for state in u]).reshape(TRUTH_LEVELS, model.fields, TRUTH_SIZE, TRUTH_SIZE), levels, spec["kind"], tuple(truth))
 
 
 def random_specs(count: int, families=FAMILIES, seed: int = 13) -> list[dict]:
@@ -185,6 +211,8 @@ def random_specs(count: int, families=FAMILIES, seed: int = 13) -> list[dict]:
                 c, t = {"D": about(1e-3, 1e-2), "r": between(1.0, 5.0)}, between(0.3, 1.0)
             elif family == "allen_cahn_2d":
                 c, t = {"D": about(1e-3, 1e-2), "r": between(1.0, 5.0)}, between(0.3, 1.0)
+            elif family == "plate_2d":
+                c, t = {"D": about(1e-2, 1e-1), "r": between(0.5, 3.0), "q": between(0.2, 1.0)}, between(0.3, 1.0)
             elif family == "burgers_2d":  # viscous enough for the truth's grid
                 c, t = {"D": about(5e-3, 2e-2)}, between(0.2, 0.6)
             else:
@@ -220,7 +248,8 @@ def demo_plane(equation: str, seed: int = 0, sensors: int = 36, layout: str = "u
 
 def _run(problem: PDEProblem, levels: np.ndarray, size: int = 32) -> np.ndarray:
     model = PlaneModel(problem, equation_of(problem), size)
-    return model.run(model.initial()[None, :, None], model.theta()[None], levels, None, 16)[:, 0, :, 0]
+    out = model.run(model.initial()[None, :, None], model.theta()[None], levels, None, 16)[:, 0, :, 0]
+    return np.stack([model.unknowns(state).ravel() for state in out])
 
 
 def wrong_plane_case(kind: str, index: int, seed: int) -> tuple[PlaneCase, float] | None:
@@ -237,9 +266,10 @@ def wrong_plane_case(kind: str, index: int, seed: int) -> tuple[PlaneCase, float
         name = str(rng.choice(sorted(data["coefficients"])))
         data["coefficients"][name] *= float(rng.uniform(1.5, 2.0)) ** int(rng.choice([-1, 1]))
         case.lf_coefficients = {**data["coefficients"], **{k: v for k, v in case.lf_coefficients.items() if k != name}}
-    truth = case.truth[:, :, ::2, ::2].reshape(TRUTH_LEVELS, -1)
+    walled = case.problem.boundary == "box"  # whose points are the middles of cells: a coarser grid has other ones
+    truth = (case.truth if walled else case.truth[:, :, ::2, ::2]).reshape(TRUTH_LEVELS, -1)
     at_truth = {**data, "initial": ";".join(case.initial)}
-    moved = _run(PDEProblem.from_dict(at_truth), case.times)
+    moved = _run(PDEProblem.from_dict(at_truth), case.times, TRUTH_SIZE if walled else 32)
     q = case.truth.shape[1]
     parts = [relative_l2(a, b) for a, b in zip(np.split(moved, q, axis=1), np.split(truth, q, axis=1))] \
         if np.all(np.isfinite(moved)) else [math.inf]

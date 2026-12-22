@@ -29,6 +29,9 @@ Expected errors:
 Costs: the seconds of the round just run, times the expected growth for a refinement (measured per kind);
 a sensor uses one sensor of the budget plus one more round at the same grid.
 
+Every other equation (v4.0.0): the generic routes pick their own grid while they run, so there is one option, a sensor where
+the route itself advises it, with the error it expects from it. Seconds are watched between rounds; a flow stops within one.
+
 Without ``measure`` (the sensors cannot be read here) the sensor option is still priced: when it is the best
 next step the agent stops and recommends it, with the error it expects; that is the request a person acts on.
 """
@@ -479,7 +482,7 @@ def _convection(problem, obs, tol, budget: Budget, measure, options, start_lf_n,
 def _any(problem, obs, tol, budget: Budget, measure, options, say, runner) -> BudgetReport:
     """Every other equation (v4.0.0). The generic routes choose their own grid, so the choice left is whether another sensor is
     worth it: its expected error comes from the route's own advice, its cost from the round just done."""
-    from .da_agent import DONE, MODEL_MISMATCH, OUT_OF_BUDGET, REQUEST_SENSOR
+    from .da_agent import DONE, MODEL_MISMATCH, NO_VERDICT, OUT_OF_BUDGET, REQUEST_SENSOR
 
     spent, rounds, added, reasons = Spent(), [], [], []
     report = best = nxt = None
@@ -510,13 +513,16 @@ def _any(problem, obs, tol, budget: Budget, measure, options, say, runner) -> Bu
                 reasons.append("读数和方程对不上：补测不该花预算")
             break
         rec = report.recommendation
+        if action == NO_VERDICT:
+            reasons.append("这种算法没有误差估计，没法衡量补测值不值")
+            break
         if rec is None:
             reasons.append("没有值得补的位置了：停在这里")
             break
         where = float(rec.x) if getattr(rec, "y", None) is None else (float(rec.x), float(rec.y))
         now = predicted if predicted is not None else 2.0 * tol
         after = getattr(rec, "predicted_after", None)
-        expected = float(after) if after else now * PRIOR_RATIO["sensor"]
+        expected = float(after) if after else now * CONVECTION_PRIORS["sensor"]
         why = "同化算法自己估计的收益" if after else "以往实测：补一个传感器平均降到这个比例"
         r.options = price([Option("sensor", expected, seconds, 1, where, why)], now, budget, spent)
         nxt = r.options[0]

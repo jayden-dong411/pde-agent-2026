@@ -25,7 +25,8 @@ import sympy as sp
 
 X, Y, T = sp.symbols("x y t", real=True)
 
-BOUNDARY_KINDS = ("dirichlet", "periodic", "channel",  # channel: periodic in x, walls in y (v3.2.0)
+BOUNDARY_KINDS = ("dirichlet", "periodic", "channel",  # channel: periodic in x, walls in y (v3.2.0, "box")
+                  "box",  # 2-D: conditions on the sides, see PDEProblem.walls (v4.0.0)
                   "neumann", "robin")  # 1-D only: u_n = g, u_n + k u = g with u_n along the outward normal (v3.12.0)
 
 # sympify is an eval, so expressions are restricted to arithmetic on numbers
@@ -193,6 +194,9 @@ class PDEProblem:
     ``neumann`` (-u_x at the left end, u_x at the right end), of u_n + k u for ``robin`` with ``robin = (k at the
     left end, k at the right end)``.
 
+    ``box`` (2-D, v4.0.0): ``walls`` gives the conditions on the sides, ``{"x": (left, right), "y": (bottom, top)}``; a
+    direction it does not name is periodic.
+
     ``channel`` (2-D): periodic in x, walls at the bottom and the top; ``walls`` gives every field's condition on them
     (``wall_condition``). A velocity ``u``, ``v`` does not slip.
 
@@ -221,7 +225,7 @@ class PDEProblem:
     initial_x: tuple[float, ...] | None = None
     components: tuple[str, ...] | None = None  # a multi-field problem's unknowns, e.g. ("b", "u", "v", "p")
     robin: tuple[float, float] | None = None  # k of u_n + k u = g at the two ends (boundary "robin")
-    walls: dict[str, tuple[str, str]] | None = None  # boundary "channel": field -> (bottom, top), see wall_condition
+    walls: dict[str, tuple[str, str]] | None = None  # channel: field -> (bottom, top); box: axis -> its two ends
     _exprs: dict[str, sp.Expr] = field(default_factory=dict, init=False, repr=False, compare=False)
     _fields: dict[str, Field] = field(default_factory=dict, init=False, repr=False, compare=False)
     _view: PDEProblem | None = field(default=None, init=False, repr=False, compare=False)
@@ -254,6 +258,8 @@ class PDEProblem:
             raise ValueError("robin factors go with a robin boundary only")
         if self.walls is not None:
             self._check_walls()
+        elif self.boundary == "box":
+            raise ValueError('a box needs walls: {"x": [left, right], "y": [bottom, top]} (leave out a periodic direction)')
         if self.components is not None:
             if isinstance(self.components, str):
                 raise ValueError("components must be a sequence of field names, not a string")
@@ -308,13 +314,13 @@ class PDEProblem:
             raise ValueError("a steady problem cannot have a time-dependent exact solution")
 
     def _check_walls(self) -> None:
-        if self.boundary != "channel":
-            raise ValueError("walls go with a channel boundary only (periodic in x, walls at the bottom and the top)")
+        if self.boundary not in ("channel", "box") or self.dim != 2:
+            raise ValueError("walls go with a 2-D channel (periodic in x, walls at the bottom and the top) or box only")
         if not isinstance(self.walls, dict):
             raise ValueError("walls must map a field to its conditions at the bottom and at the top")
         clean = {}
         for name, pair in self.walls.items():
-            if name not in (self.components or ("u",)):
+            if name not in (("x", "y") if self.boundary == "box" else self.components or ("u",)):
                 raise ValueError(f"walls name an unknown field {name!r}")
             if isinstance(pair, str) or len(pair) != 2:
                 raise ValueError(f"walls[{name!r}] needs two conditions: [bottom, top]")

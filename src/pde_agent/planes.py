@@ -1,18 +1,20 @@
-"""A solver for smooth 2-D time-dependent equations and small systems written as text, on a periodic box (v3.13.0).
+"""A solver for smooth 2-D time-dependent equations and small systems written as text, on a box that is periodic or has walls (v3.13.0; walls: v4.0.0).
 
 The 2-D counterpart of ``lines``: it reads ``u_t = D*(u_xx + u_yy) + r*u*(1 - u) + f`` or, for a problem with
 ``components``, one equation per component separated by semicolons (Gray-Scott: ``u_t = ...; v_t = ...``), and runs it for
 many initial states and many values of the coefficients at once.
 
-- space: Fourier collocation on n x n points;
-- time: every component's own linear part with constant coefficients is diagonal in Fourier space and goes through its
+- space: Fourier collocation on n x n points. In a direction with walls (boundary "box") cosines or sines take the place of
+  the Fourier modes: whole waves between two walls of the same sort (held at a value: sines, held flux: cosines), quarter
+  waves between two different ones. Values and fluxes other than zero are carried by a polynomial that is taken off first;
+- time: every component's own linear part with constant coefficients is diagonal in mode space and goes through its
   exponential; the rest (reactions, products, terms that couple the components, the source) through the fourth-order
   exponential Runge-Kutta scheme of Cox and Matthews. A linear equation without source or coupling is stepped exactly.
 
 ``PlaneModel`` has the interface of ``lines.LineModel`` (states are flat vectors: component, then y, then x), so finding
 coefficients, questioning the equation and the assimilation itself work on both without knowing which one they got.
 
-Limits: periodic boxes, first order in time, derivatives up to the second, smooth solutions.
+Limits: walls with constant conditions, the same for every component, first order in time, derivatives up to the second, smooth solutions.
 """
 
 from __future__ import annotations
@@ -26,7 +28,8 @@ import scipy.fft as sfft
 import sympy as sp
 from sympy.codegen.rewriting import create_expand_pow_optimization
 
-from .problem import PDEProblem, T, X, Y, parse_expr
+from .equations import repeats
+from .problem import PDEProblem, T, X, Y, lambdify_field, parse_expr, wall_condition
 
 SIZES = (16, 24, 32, 48, 64, 96)
 BLOW_UP = 1e8
@@ -112,8 +115,116 @@ def interpolation(size: int, at: np.ndarray) -> np.ndarray:
     return np.real(phase @ np.fft.fft(np.eye(size), axis=0)) / size
 
 
+def lifting(problem: PDEProblem) -> dict[str, sp.Expr]:
+    """``g`` and its derivatives: a polynomial that meets every wall condition, so that the unknown minus ``g`` has zeros on
+    the walls."""
+    if problem.boundary != "box":
+        return {}
+    ends = {axis: [wall_condition(t, problem.coefficients) for t in pair] for axis, pair in problem.walls.items()}
+    every = [c for pair in ends.values() for c in pair]
+    held = [axis for axis, pair in ends.items() if any(kind == "value" for kind, _ in pair)]
+    if len(held) == 2:
+        values = {v for kind, v in every if kind == "value"}
+        if len(values) > 1 or any(v for kind, v in every if kind == "flux"):
+            raise ValueError("四条边里左右和上下都有固定值时，这些值要相同，绝热以外的热流也不支持（否则角上不连续）")
+        g = sp.Float(values.pop())
+    else:
+        g = sp.Integer(0)
+        for axis, (first, last) in ends.items():
+            if held and axis not in held and (first[1] or last[1]):
+                raise ValueError("一个方向是固定值时，另一个方向只支持绝热或周期")
+            (a, b), z = problem.domain["xy".index(axis)], X if axis == "x" else Y
+            s, length = z - a, b - a
+            kinds, p, q = first[0] + last[0], first[1], last[1]
+            g += {"valuevalue": p + (q - p) * s / length, "fluxflux": p * s + (q - p) * s**2 / (2 * length),
+                  "valueflux": p + q * s, "fluxvalue": q + p * (s - length)}[kinds]
+    return {"": g, **{a: sp.diff(g, *(X if c == "x" else Y for c in a)) for a in DERIVATIVES[1:]}}
+
+
+class _Side:
+    """One direction with walls: its modes, and what a derivative does to them. ``family`` of the unknown itself: ``s``ines or
+    ``c``osines, ``h`` for quarter waves; each derivative swaps sines and cosines."""
+
+    def __init__(self, conditions, length: float, n: int):
+        self.family = {("value", "value"): "s", ("flux", "flux"): "c", ("value", "flux"): "sh", ("flux", "value"): "ch"}[
+            tuple(wall_condition(c)[0] for c in conditions)]
+        self.length, self.n = length, n
+
+    def after(self, count: int) -> str:
+        return self.family if count % 2 == 0 else ("c" if self.family[0] == "s" else "s") + self.family[1:]
+
+    def waves(self, family: str) -> np.ndarray:
+        """Half waves in the length, for every mode."""
+        return np.arange(self.n) + {"s": 1.0, "c": 0.0, "sh": 0.5, "ch": 0.5}[family]
+
+    def forward(self, values, axis: int, family: str | None = None):
+        family = family or self.family
+        return (sfft.dst if family[0] == "s" else sfft.dct)(values, type=4 if family[1:] else 2, axis=axis)
+
+    def project(self, values, axis: int):
+        """``forward`` for a right-hand side, which need not vanish where the unknown is held. Sampling the sines of a function
+        with a jump at the wall is off by (k / n)^2 in every one of them; so a straight line through its wall values is taken
+        off, and that line's own coefficients, known exactly, are put back."""
+        if self.n < 4 or self.family == "c":
+            return self.forward(values, axis)
+        values = np.moveaxis(values, axis, -1)
+        near = np.array([35.0, -35.0, 21.0, -5.0]) / 16  # the value at the wall from the four nearest points
+        s, k = (np.arange(self.n) + 0.5) / self.n, math.pi * self.waves(self.family)
+        first, last = values[..., :4] @ near, values[..., : -5 : -1] @ near
+        flip = (-1.0) ** np.arange(self.n)
+        lines = {"s": [(first, 1 - s, 2 / k), (last, s, 2 * flip / k)], "sh": [(first, np.ones(self.n), 2 / k)],
+                 "ch": [(last, np.ones(self.n), 2 * flip / k)]}[self.family]
+        rest, known = values, 0.0
+        for wall, line, waves in lines:
+            rest = rest - wall[..., None] * line
+            known = known + wall[..., None] * self.n * waves
+        return np.moveaxis(self.forward(rest, -1) + known, -1, axis)
+
+    def back(self, state, axis: int, family: str):
+        return (sfft.idst if family[0] == "s" else sfft.idct)(state, type=4 if family[1:] else 2, axis=axis)
+
+    def derive(self, state, axis: int, family: str):
+        """The modes of the derivative (of the other family)."""
+        state = np.moveaxis(state, axis, -1)
+        k = math.pi / self.length * self.waves(family)
+        if family[1:]:
+            out = (k if family[0] == "s" else -k) * state
+        elif family == "s":  # sin k -> cos k; the last sine has a cosine that vanishes on the points
+            out = np.concatenate([np.zeros_like(state[..., :1]), (k * state)[..., :-1]], axis=-1)
+        else:
+            out = np.concatenate([(-k * state)[..., 1:], np.zeros_like(state[..., :1])], axis=-1)
+        return np.moveaxis(out, -1, axis)
+
+    def interpolation(self, at: np.ndarray) -> np.ndarray:
+        k = self.waves(self.family)
+        shapes = (np.sin if self.family[0] == "s" else np.cos)(math.pi * np.outer(at, k)) / self.n
+        if self.family == "s":
+            shapes[:, -1] /= 2
+        elif self.family == "c":
+            shapes[:, 0] /= 2
+        return shapes @ self.forward(np.eye(self.n), 0)
+
+
+def sides(problem: PDEProblem, n: int) -> dict[str, _Side]:
+    """The directions with walls."""
+    if problem.boundary != "box":
+        return {}
+    return {axis: _Side(pair, problem.domain["xy".index(axis)][1] - problem.domain["xy".index(axis)][0], n)
+            for axis, pair in problem.walls.items()}
+
+
+def axis_points(problem: PDEProblem, axis: int, n: int) -> np.ndarray:
+    """``n`` equal points: from the near end in a periodic direction, the middles of ``n`` cells between walls."""
+    a, b = problem.domain[axis]
+    walled = problem.boundary == "box" and "xy"[axis] in problem.walls
+    return a + (b - a) * (np.arange(n) + (0.5 if walled else 0.0)) / n
+
+
 class PlaneModel:
-    """The equation on ``size x size`` points; see ``lines.LineModel`` for ``run``."""
+    """The equation on ``size x size`` points; see ``lines.LineModel`` for ``run``.
+
+    With walls a state holds the unknown minus the polynomial of ``lifting``, and a last entry 1 that ``values`` multiplies
+    that polynomial with: reading a state gives the unknown itself, and the difference of two states has zeros there."""
 
     periodic = True
 
@@ -121,27 +232,78 @@ class PlaneModel:
         view = problem.for_solver()
         if view.dim != 2 or not view.time_dependent:
             raise ValueError("通用二维求解器只解二维时变方程")
-        if view.boundary != "periodic":
-            raise ValueError(f"通用二维求解器目前只支持周期边界，不支持 {view.boundary}")
+        if view.boundary not in ("periodic", "box"):
+            raise ValueError(f"通用二维求解器只支持周期边界和 box（固定值或给定热流的边），不支持 {view.boundary}")
         self.view, self.reading, self.names, self.size = view, reading, reading.names, int(size)
         (a, b), (c, d) = view.domain
         self.lengths = np.array([b - a, d - c])
-        self.gx, self.gy = a + (b - a) * np.arange(size) / size, c + (d - c) * np.arange(size) / size
+        self.sides, self.lift = sides(view, self.size), lifting(view)
+        self.gx, self.gy = axis_points(view, 0, self.size), axis_points(view, 1, self.size)
         self.X, self.Y = np.meshgrid(self.gx, self.gy)  # [y, x]
         self.fields = len(reading.components)
-        self.x = np.empty(self.fields * size * size)  # only its size is asked for
-        k = 2 * math.pi * np.fft.fftfreq(size, 1.0 / size)
-        kx, ky = 2 * math.pi * np.fft.rfftfreq(size, 1.0 / size) / (b - a), k / (d - c)
-        odd_x, odd_y = kx.copy(), ky.copy()
-        if size % 2 == 0:
-            odd_x[-1] = odd_y[size // 2] = 0.0
-        one = np.ones((size, kx.size))
-        self.factors = {"": one + 0j, "x": 1j * odd_x * one, "y": 1j * odd_y[:, None] * one, "xx": -(kx**2) * one + 0j,
-                        "yy": -(ky**2)[:, None] * one + 0j, "xy": -odd_x * odd_y[:, None] * one + 0j}
+        self.lifted = bool(self.sides)
+        self.x = np.empty(self.fields * size * size + self.lifted)  # only its size is asked for
+        self.half = None if len(self.sides) == 2 else "y" if "x" in self.sides else "x"  # the direction of the real transform
+        factors = {}
+        for i, axis in enumerate("xy"):
+            if axis in self.sides:
+                k = math.pi / self.lengths[i] * self.sides[axis].waves(self.sides[axis].family)
+                factors[axis], factors[2 * axis] = None, -(k**2) + 0j  # an odd derivative changes the family
+                continue
+            k = 2 * math.pi / self.lengths[i] * (np.fft.rfftfreq if self.half == axis else np.fft.fftfreq)(size, 1.0 / size)
+            odd = k.copy()
+            if size % 2 == 0:
+                odd[-1 if self.half == axis else size // 2] = 0.0
+            factors[axis], factors[2 * axis] = 1j * odd, -(k**2) + 0j
+        one = np.ones((factors["yy"].size, factors["xx"].size))
+        self.factors = {"": one + 0j, "xx": factors["xx"] * one, "yy": factors["yy"][:, None] * one}
+        if factors["x"] is not None:
+            self.factors["x"] = factors["x"] * one
+        if factors["y"] is not None:
+            self.factors["y"] = factors["y"][:, None] * one
+        if not self.sides:
+            self.factors["xy"] = (factors["x"] * factors["y"][:, None]) * one
         self._split()
         f = view.expr("source")
-        self.source = None if f is None or f == 0 else view.fn("source")
+        alone = reading.rhs[0].xreplace({s: 0 for s in reading.rhs[0].free_symbols if s.name.endswith("_")})
+        alone = alone.xreplace({sp.Symbol(n): sp.Float(view.coefficients.get(n, 0.0)) for n in reading.names})
+        self.source = None if f is None or f == 0 or (alone != 0 and repeats(alone, view)) else view.fn("source")
+        self.on_nodes = {a: np.asarray(lambdify_field(g)(self.X, self.Y), dtype=float) for a, g in self.lift.items() if g != 0}
         self._steps: tuple = (None, None)
+
+    # --- between the points and the modes ---
+
+    def modes(self, values, project: bool = False):
+        """``values[..., y, x]`` of the unknown, or (``project``) of an equation's right-hand side -> modes."""
+        if not self.sides:
+            return sfft.rfft2(values, axes=(-2, -1))
+        for axis, side in self.sides.items():
+            values = (side.project if project else side.forward)(values, -1 if axis == "x" else -2)
+        return values if self.half is None else sfft.rfft(values, axis=-1 if self.half == "x" else -2)
+
+    def points(self, state, axes: str = ""):
+        """The derivative ``axes`` of a state, on the points."""
+        n = self.size
+        if axes in self.factors:
+            state = self.factors[axes] * state if axes else state
+            if self.half is None:
+                state = state.real
+            odd = {}
+        else:
+            odd = {}
+            for axis in axes:
+                if axis in self.sides:
+                    state = self.sides[axis].derive(state, -1 if axis == "x" else -2, self.sides[axis].family)
+                    odd[axis] = 1
+                else:
+                    state = self.factors[axis] * state
+        if not self.sides:
+            return sfft.irfft2(state, s=(n, n), axes=(-2, -1))
+        if self.half is not None:
+            state = sfft.irfft(state, n=n, axis=-1 if self.half == "x" else -2)
+        for axis, side in self.sides.items():
+            state = side.back(state, -1 if axis == "x" else -2, side.after(odd.get(axis, 0)))
+        return state
 
     def _split(self) -> None:
         reading = self.reading
@@ -153,6 +315,8 @@ class PlaneModel:
         for c, rhs in zip(reading.components, reading.rhs):
             own, rest = {}, rhs
             for axes in DERIVATIVES:
+                if axes not in self.factors or (not axes and self.lift.get("", 0) != 0):
+                    continue
                 s = symbol(c, axes)
                 constant = sp.diff(rhs, s).xreplace(zero)
                 if constant.free_symbols & {X, Y, T}:
@@ -182,40 +346,54 @@ class PlaneModel:
         wide = [c[:, None, None, None] for c in coef]  # [group, member, y, x]
         steps = (levels.size - 1) * substeps
         dt = float(levels[-1] - levels[0]) / steps
-        forced = self.rest is not None or self.source is not None
+        curved = [a for a in ("xx", "yy") if a in self.on_nodes and any(a in own for own in self.linear)]
+        forced = self.rest is not None or self.source is not None or bool(curved)
         key = (theta.tobytes(), forced, float(f"{dt:.10e}"))
         if self._steps[0] != key:
-            L = np.zeros((groups, q, n, n // 2 + 1), dtype=complex)
+            L = np.zeros((groups, q) + self.factors[""].shape, dtype=complex)
             for i, own in enumerate(self.linear):
                 for axes, value in own.items():
                     L[:, i] += np.broadcast_to(np.asarray(value(*coef), dtype=float), (groups,))[:, None, None] \
                         * self.factors[axes]
-            self._steps = key, _etd(L[:, :, None], dt, forced)
+            parts = _etd(L[:, :, None], dt, forced)
+            self._steps = key, tuple(p.real for p in parts) if self.half is None else parts
         parts = self._steps[1]
-        axes = (-2, -1)
         steady = None
         if self.source is not None and T not in self.view.expr("source").free_symbols:
-            steady = sfft.rfft2(np.asarray(self.source(self.X, self.Y, 0.0), dtype=float))
+            steady = self.modes(np.asarray(self.source(self.X, self.Y, 0.0), dtype=float), True)
+
+        bent = None
+        if curved:  # the linear part acts on the unknown without its polynomial: here is what it does to that
+            bent = np.zeros((groups, q, 1) + self.factors[""].shape, dtype=float if self.half is None else complex)
+            for i, own in enumerate(self.linear):
+                for a in curved:
+                    if a in own:
+                        scale = np.broadcast_to(np.asarray(own[a](*coef), dtype=float), (groups,))
+                        bent[:, i] += scale[:, None, None, None] * self.modes(self.on_nodes[a], True)
 
         def push(state, t):
             out = np.zeros_like(state)
             if self.source is not None:
-                out[:, 0] += steady if steady is not None else sfft.rfft2(
-                    np.asarray(self.source(self.X, self.Y, t), dtype=float))
+                out[:, 0] += steady if steady is not None else self.modes(
+                    np.asarray(self.source(self.X, self.Y, t), dtype=float), True)
+            if bent is not None:
+                out += bent
             if self.rest is not None:
-                values = [sfft.irfft2(self.factors[a] * state[:, i] if a else state[:, i], s=(n, n), axes=axes)
-                          for i, a in self.needed]
+                values = [self.points(state[:, i], a) + self.on_nodes.get(a, 0.0) for i, a in self.needed]
                 for i, term in enumerate(self.rest):
                     if term is not None:
                         got = np.broadcast_to(term(*values, self.X, self.Y, t, *wide), (groups, members, n, n))
-                        out[:, i] += sfft.rfft2(got, axes=axes)
+                        out[:, i] += self.modes(np.asarray(got), True)
             return out
 
-        u0 = np.moveaxis(starts, 2, 1).reshape(groups, members, q, n, n).swapaxes(1, 2)  # [group, field, member, y, x]
-        state = sfft.rfft2(u0, axes=axes)
+        fields = starts[:, :-1] if self.lifted else starts
+        u0 = np.moveaxis(fields, 2, 1).reshape(groups, members, q, n, n).swapaxes(1, 2)  # [group, field, member, y, x]
+        state = self.modes(u0)
 
         def seen(state):
-            u = sfft.irfft2(state, s=(n, n), axes=axes).swapaxes(1, 2).reshape(groups, members, -1)
+            u = self.points(state).swapaxes(1, 2).reshape(groups, members, -1)
+            if self.lifted:
+                u = np.concatenate([u, np.moveaxis(starts[:, -1:], 2, 1)], axis=2)
             return np.moveaxis(u if watch is None else u @ watch.T, 1, 2)
 
         first = np.asarray(starts, dtype=float)
@@ -247,8 +425,15 @@ class PlaneModel:
 
     def initial(self) -> np.ndarray:
         """The background's initial data as one vector."""
-        return np.concatenate([np.asarray(fn(self.X, self.Y, 0.0), dtype=float).ravel()
-                               for fn in self.view.initial_fields()])
+        g = self.on_nodes.get("", 0.0)
+        parts = [(np.asarray(fn(self.X, self.Y, 0.0), dtype=float) - g).ravel() for fn in self.view.initial_fields()]
+        return np.concatenate(parts + [np.ones(1)] * self.lifted)
+
+    def unknowns(self, state: np.ndarray) -> np.ndarray:
+        """``[component, point]`` of one state."""
+        if not self.lifted:
+            return state.reshape(self.fields, -1)
+        return state[:-1].reshape(self.fields, -1) + state[-1] * np.ravel(self.on_nodes.get("", 0.0))
 
     def theta(self) -> np.ndarray:
         return np.array([self.view.coefficients.get(name, 0.0) for name in self.names])
@@ -256,11 +441,13 @@ class PlaneModel:
     def values(self, at: np.ndarray, field: int = 0) -> np.ndarray:
         """Matrix that reads component number ``field`` of a state vector at the points ``at[point, (x, y)]``."""
         at = np.atleast_2d(at)
-        (a, b), (c, d) = self.view.domain
-        px, py = interpolation(self.size, (at[:, 0] - a) / (b - a)), interpolation(self.size, (at[:, 1] - c) / (d - c))
+        px, py = (self.sides[name].interpolation(s) if name in self.sides else interpolation(self.size, s) for name, s in
+                  zip("xy", ((at[:, i] - self.view.domain[i][0]) / self.lengths[i] for i in (0, 1))))
         out = np.zeros((len(at), self.x.size))
         block = self.size**2
         out[:, field * block:(field + 1) * block] = (py[:, :, None] * px[:, None, :]).reshape(len(at), -1)
+        if "" in self.on_nodes:
+            out[:, -1] = lambdify_field(self.lift[""])(at[:, 0], at[:, 1])
         return out
 
 
@@ -292,7 +479,9 @@ def converged_plane(problem: PDEProblem, reading: PlaneReading, levels: np.ndarr
         u0 = model.initial() if start is None else start(model)
         watch = np.concatenate([model.values(probe, i) for i in range(model.fields)])
         out = model.run(u0[None, :, None], model.theta()[None], levels, None, substeps, watch=watch)[:, 0, :, 0]
-        return model, out.reshape(levels.size, model.fields, -1)
+        # between walls the start may jump at a wall held at another value: that is not the solver's doing, and it is gone
+        # as soon as there is diffusion
+        return model, out[int(model.lifted):].reshape(levels.size - model.lifted, model.fields, -1)
 
     def moved(coarse, fine):
         size, gap = np.sqrt(np.sum(fine**2, axis=(0, 2))), np.sqrt(np.sum((coarse - fine) ** 2, axis=(0, 2)))

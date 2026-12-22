@@ -280,6 +280,16 @@ def demo_case(family: str, seed: int = 0, sensors: int = 6, kind: str = "uniform
                          "modes": 6})
 
 
+def misinformed(case: GenericCase, factor: float = 1.5) -> GenericCase:
+    """The same readings, but the problem's first coefficient is ``factor`` times too large (v3.12.0)."""
+    from dataclasses import replace
+
+    told = dict(case.problem.coefficients)
+    name = next(iter(told))
+    told[name] *= factor
+    return replace(case, problem=PDEProblem.from_dict({**case.problem.to_dict(), "coefficients": told}))
+
+
 def random_specs(count: int, families=FAMILIES, seed: int = 20_261_222) -> list[dict]:
     """``count`` cases per family, at random: 2 to 10 sensors in any layout, noise 0.5% to 5%, 10 to 40 readings per
     sensor, background error 0.15 to 0.6 (over the mode number), 3 to 16 initial modes, random coefficients.

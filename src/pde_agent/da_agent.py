@@ -33,6 +33,10 @@ the round repeated; when the information is, a sensor is recommended.
 ``options["method"]`` can force ``ensemble`` or ``dedicated``; ``auto`` keeps the dedicated method for the heat
 equation, whose posterior is what the verdict is made of.
 
+The equation itself is questioned too (v3.12.0, ``equation_check``): an answer is VERIFIED only if the readings ask
+for no change of the stated equation and would have shown one that matters. Coefficients named in ``unknown`` are
+estimated from the readings first (``parameters``), and their uncertainty counts in the error estimate.
+
 What was done is remembered (``AssimilationMemory``, a file of its own, kept apart from the solve experience):
 the LF grid that sufficed, the sparsity, the outcome. Next time the agent starts from that grid. The
 regularisation stays fixed: refitting it from the data was tried in v2.8.0 and made the answers noisier.
@@ -51,7 +55,9 @@ from pathlib import Path
 
 import numpy as np
 
+from . import equation_check as ec
 from .assimilate import DEFAULTS, AssimilationResult, grid, low_fidelity
+from .equation_check import EquationCheck, check_equation
 from .identifiability import (
     CANDIDATE,
     FAR,
@@ -67,7 +73,9 @@ from .identifiability import (
     assess,
     posterior,
 )
+from .inversion import UNIDENTIFIABLE
 from .observation import ObservationSet, relative_l2
+from .parameters import ParameterFit, find_coefficients
 from .problem import PDEProblem
 from .verdict_calibration import verdict_window
 from .verify import SHOCK_KINDS
@@ -173,6 +181,8 @@ class DAReport:
     memory_hint: int | None = None
     window: dict | None = None  # v3.7.0: the time window the verdict speaks about (verdict_calibration.verdict_window)
     scales: dict | None = None  # v3.9.0 (convection): the per-scale verdicts (large-scale circulation, Nu, KE)
+    equation: EquationCheck | None = None  # v3.12.0 (1-D): is the stated equation the right one?
+    estimate: ParameterFit | None = field(default=None, repr=False)  # v3.12.0: the coefficients found from the readings
 
     def std(self) -> np.ndarray | None:
         """Posterior std of every point of the field (levels, nodes), or an ensemble's spread, if there is one."""
@@ -199,6 +209,8 @@ class DAReport:
             if r.lf_change is not None:
                 parts.append(f"LF 加密一倍的变化 {r.lf_change:.2g}")
             lines.append(f"  第 {k} 轮：{'，'.join(parts)} → {r.decision}")
+        if self.estimate is not None:
+            lines += [f"  系数 {c.text()}" for c in self.estimate.coefficients]
         lines += [f"  · {r}" for r in self.reasons]
         if self.scales:
             lines.append("  分尺度判定（同一时间窗）：")
@@ -217,6 +229,8 @@ class DAReport:
         return {"state": self.state, "action": self.action, "tol": self.tol, "lf_n": self.lf_n,
                 "rounds": [r.to_dict() for r in self.rounds], "reasons": self.reasons, "runtime": self.runtime,
                 "memory_hint": self.memory_hint, "window": self.window, "scales": self.scales,
+                "equation": None if self.equation is None else self.equation.to_dict(),
+                "estimate": None if self.estimate is None else self.estimate.to_dict(),
                 "verdict": None if self.verdict is None else {
                     **self.verdict.evidence.to_dict(), "loso": None, "r_star": None, "r_need": None,
                     "reasons": self.verdict.reasons} if hasattr(self.verdict.evidence, "held") else {
@@ -250,14 +264,20 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
                           lf_coefficients: dict | None = None, options: dict | None = None,
                           memory: AssimilationMemory | None = None, start_lf_n: int | None = None,
                           loso: bool = True, emit: Callable[[str, str], None] | None = None,
-                          registry=None, time_order: int = 1) -> DAReport:
+                          registry=None, time_order: int = 1, equations=None, unknown=None) -> DAReport:
     """Assimilate, judge, and decide: refine the LF model, ask for a sensor, or stop (see the module notes).
+
+    ``unknown``: names of coefficients to estimate from the readings (1-D; their values in the problem are guesses).
+    ``equations``: the equation book that knows the text of the problem's kind (default: the built-in one).
+    ``options["question"] = False`` skips the check of the equation (1-D): VERIFIED then rests on it being right.
 
     ``registry``: the solvers the ensemble smoother may call (default: the built-in ones); ``time_order``: the
     equation's order in time."""
     started = time.perf_counter()
     say = emit or (lambda stage, text: None)
     view = problem.for_solver()  # never the exact solution
+    if unknown and (view.dim != 1 or view.kind in ("kolmogorov", "rayleigh_benard")):
+        raise ValueError("未知系数目前只能在一维时变方程里反演")
     if view.kind == "kolmogorov":
         return _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started)
     if view.kind == "rayleigh_benard":
@@ -265,17 +285,25 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
     tol = TOL if tol is None else float(tol)  # None: the default of the problem's own kind (2-D has its own)
     options = dict(options or {})
     method = options.pop("method", None) or "auto"
+    question = bool(options.pop("question", True))
     if method not in METHOD_CHOICES:
         raise ValueError(f"method must be one of {', '.join(METHOD_CHOICES)}")
     own_method = view.kind in ("heat", "burgers") and view.dim == 1 and view.boundary == "dirichlet"
-    if method == "ensemble" or (method == "auto" and not own_method):
+    estimate = None
+    if unknown:
+        say("inversion", "先用读数反演未知系数：" + "、".join([unknown] if isinstance(unknown, str) else unknown))
+        estimate = find_coefficients(view, obs, unknown, equations)
+        for c in estimate.coefficients:
+            say("inversion", c.text())
+        view = PDEProblem.from_dict({**view.to_dict(), "coefficients": {**view.coefficients, **estimate.values}})
+    if estimate is not None or method == "ensemble" or (method == "auto" and not own_method):
         if not loso:
             options.setdefault("folds", 0)  # no left-out sensors: a candidate at best
         return _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, registry, time_order,
-                         budget)
+                         budget, equations, estimate, question)
     if view.kind == "burgers":
         return _burgers(view, obs, tol, lf_coefficients, options, memory, say, started,
-                        registry if method == "auto" else None)
+                        registry if method == "auto" else None, equations, question)
     opts = {**DEFAULTS, **(options or {})}
     sparsity = _sparsity(obs)
     signature = view.signature()
@@ -331,8 +359,11 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
         break
     report = DAReport(view, tol, verdict.state, action, result, verdict, judged, rounds=rounds, reasons=reasons,
                       lf_n=lf_n, memory_hint=hint, window=verdict_window("heat", t_final=float(view.t_final)))
+    if question and view.boundary == "dirichlet" and (verdict.state == VERIFIED or action == MODEL_MISMATCH):
+        _question(report, obs, equations, say)
+        action = report.action
     contradicted = verdict.evidence.misfit > MISFIT_BAD  # out of budget with the data contradicting the model
-    if action in (REQUEST_SENSOR, OUT_OF_BUDGET) and verdict.state != VERIFIED and not contradicted:
+    if action in (REQUEST_SENSOR, OUT_OF_BUDGET) and report.state != VERIFIED and not contradicted:
         from .active_sensing import recommend
 
         own = posterior(view, obs, result, {**opts, "lf_n": lf_n})
@@ -349,8 +380,26 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
     return report
 
 
+def _question(report: DAReport, obs, equations, say) -> None:
+    """v3.12.0, for the dedicated heat verdict: an answer that would be VERIFIED has to pass the check of the equation
+    as well, and one the readings contradict gets told which change of the equation would fit them."""
+    say("equation", "检查方程：读数有没有要求改方程，方程写错的话看不看得出来")
+    check = report.equation = check_equation(report.problem, obs, report.tol, equations)
+    report.reasons += check.reasons
+    if check.ok or report.state != VERIFIED:
+        return
+    wrong = check.state == ec.WRONG
+    report.state = UNVERIFIED if wrong else CANDIDATE
+    report.action = MODEL_MISMATCH if wrong else REQUEST_SENSOR if check.state == ec.BLIND else NO_VERDICT
+    if report.verdict is not None:
+        report.verdict.state = report.state
+        report.verdict.reasons = check.reasons
+    if report.rounds:
+        report.rounds[-1].state, report.rounds[-1].decision = report.state, ec.CHECK_NAMES[check.state]
+
+
 def _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, registry, time_order,
-              budget: int = BUDGET) -> DAReport:
+              budget: int = BUDGET, equations=None, estimate=None, question: bool = True) -> DAReport:
     """Any 1-D time-dependent equation with a solver in the registry (v3.10.0), judged by ``generic_verdict`` (v3.11.0).
 
     Rounds: while the solver's own error takes too much of the tolerance, the grid is
@@ -358,7 +407,10 @@ def _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, re
     from . import generic_verdict as gv
     from .ensemble_da import DEFAULTS as ENSEMBLE
     from .ensemble_da import assimilate_ensemble
+    from .lines import with_general
+    from .solvers import builtin_registry
 
+    registry = with_general(view, registry if registry is not None else builtin_registry(), equations)
     say("assimilate", "通用同化：先量一遍现有求解器，再用集合平滑器只调用求解器来重构")
     options = {"folds": gv.FOLDS, "numerics": True, **options}
     # the solver has to be good enough for this tolerance; a stricter default would only cost time
@@ -366,12 +418,21 @@ def _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, re
     max_n = int(options.get("max_n", ENSEMBLE["max_n"]))
     rounds: list[DARound] = []
     k = 0
+    check = None
+    if question and view.kind not in SHOCK_KINDS:
+        say("equation", "检查方程：读数有没有要求改方程，方程写错的话看不看得出来")
+        check = check_equation(view, obs, tol, equations, unknown=estimate.values if estimate is not None else None)
     while True:
         result = assimilate_ensemble(view, obs, registry, "ensemble", lf_coefficients, {**options, "_progress": say},
                                      time_order)
         info, ev = result.info, gv.evidence(result, obs, tol)
+        ev.equation = check
+        ev.coefficients = estimate.field_error if estimate is not None else 0.0
         verdict = gv.judge(ev)
         predicted = ev.predicted if math.isfinite(ev.predicted) else None
+        if estimate is not None and estimate.state == UNIDENTIFIABLE and verdict.state == VERIFIED:
+            verdict.state = CANDIDATE
+            verdict.reasons = ["有系数不可辨识：场拟合得上读数，但方程没有定下来"]
         coarse = ev.numerical > ev.numerical_limit  # readings that do not fit prove nothing yet: the solver may be why
         again = coarse and k + 1 < max(1, int(budget)) and 2 * int(info["n"]) <= max_n
         decision = f"通用集合平滑，{info['solver']}"
@@ -386,6 +447,10 @@ def _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, re
     learned = "（大模型写的技能）" if info["origin"] == "learned" else ""
     reasons = [f"求解器 {info['solver']}{learned}，n = {info['n']}，{info['members']} 个成员 × {info['iterations']} 次更新"]
     reasons += verdict.reasons
+    if estimate is not None:
+        reasons += estimate.reasons
+        if ev.coefficients > 0:
+            reasons.append(f"系数不确定带来的场误差约 {ev.coefficients:.2g}，已算进误差估计")
     if view.kind in SHOCK_KINDS:
         reasons.append("解里可能有激波：各成员的激波位置不同，平均后会抹平；激波题没有校准过判定，最多判候选")
         if verdict.state == VERIFIED:
@@ -402,7 +467,8 @@ def _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, re
         reasons.append(f"有 {info['retried']} 次成员求解发散，拉回集合中心后重算")
     if time_order == 2:
         reasons.append("时间二阶的方程只修正初始位移，初速度按题目给的用")
-    reasons.append("前提是方程和系数写对了：写错但仍拟合得上读数的情况，现在还查不出来")
+    if check is None:
+        reasons.append("没有检查方程本身：前提是方程、系数和边界写对了")
     if verdict.state == VERIFIED:
         action = DONE
     elif coarse and (verdict.contradicted or verdict.unconverged or ev.predicted <= FAR * tol):
@@ -412,7 +478,8 @@ def _ensemble(view, obs, tol, lf_coefficients, options, memory, say, started, re
     else:
         action = REQUEST_SENSOR
     report = DAReport(view, tol, verdict.state, action, result, verdict, rounds=rounds, reasons=reasons,
-                      lf_n=int(info["n"]), window=verdict_window("generic", t_final=float(view.t_final)))
+                      lf_n=int(info["n"]), window=verdict_window("generic", t_final=float(view.t_final)),
+                      equation=check, estimate=estimate)
     if action == REQUEST_SENSOR:
         report.recommendation = gv.next_sensor(result, ev)
         if report.recommendation is not None:
@@ -451,7 +518,8 @@ def _against_ensemble(view, obs, result, dedicated, lf_coefficients, say, regist
     return result, text + "，采用专用算法"
 
 
-def _burgers(view, obs, tol, lf_coefficients, options, memory, say, started, registry=None) -> DAReport:
+def _burgers(view, obs, tol, lf_coefficients, options, memory, say, started, registry=None, equations=None,
+             question: bool = True) -> DAReport:
     from .burgers_da import assimilate_burgers, rolling
 
     opts = dict(options or {})
@@ -486,7 +554,8 @@ def _burgers(view, obs, tol, lf_coefficients, options, memory, say, started, reg
         rounds.append(DARound(int(picked.info.get("n", rounds[0].lf_n)), "candidate", None, None, picked.obs_misfit,
                               None, "留出传感器比较后" + ("换成通用集合平滑" if picked is not result else "仍用专用算法")))
     if picked.method == "ensemble":  # v3.11.0: this answer can be judged
-        report = _ensemble(view, obs, tol, lf_coefficients, {}, memory, say, started, registry, 1)
+        report = _ensemble(view, obs, tol, lf_coefficients, {}, memory, say, started, registry, 1,
+                           equations=equations, question=question)
         report.rounds = rounds + report.rounds
         report.reasons = [why] + report.reasons
         return report

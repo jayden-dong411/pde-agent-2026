@@ -319,7 +319,15 @@ class PDEAgent:
         report.feature_time = time.perf_counter() - started
         self._emit("features", f"题目特征：{report.features.describe()}")
         candidates = self.registry.for_problem(problem)
-        can_learn = learn and self.brain is not None
+        if not candidates and problem.boundary in ("neumann", "robin"):  # v3.12.0: run from the equation's text
+            from .lines import general_solver
+
+            try:
+                candidates = [general_solver(problem, self.equations)]
+            except ValueError as exc:
+                report.message = str(exc)
+        # a new skill's exam knows Dirichlet and periodic problems only
+        can_learn = learn and self.brain is not None and problem.boundary not in ("neumann", "robin")
 
         if not candidates and can_learn:
             outcome = self._timed_learn(report, problem, "no method covers this problem class yet")
@@ -328,7 +336,7 @@ class PDEAgent:
                 candidates = self.registry.for_problem(problem)
 
         if not candidates:
-            report.message = "还没有能解这类问题的方法"
+            report.message = "还没有能解这类问题的方法" + (f"（{report.message}）" if report.message else "")
             if self.brain is None:
                 report.message += "（接入大模型 Claude 或 DeepSeek 后，agent 可以自己学一个）"
             elif report.learned:
@@ -352,14 +360,17 @@ class PDEAgent:
 
     def assimilate(self, problem: PDEProblem, obs, tol: float | None = None, budget: int | None = None,
                    lf_coefficients: dict | None = None, options: dict | None = None, loso: bool = True,
-                   learn: bool = False):
+                   learn: bool = False, unknown=None):
         """Sparse-data assimilation with an honest verdict: the agent refines the LF model while that helps,
         otherwise says what is missing (a sensor, and where; or a model that fits the data). Returns a
         ``da_agent.DAReport``. ``budget``: assimilate-and-judge rounds at most (default ``da_agent.BUDGET``).
         ``tol``: None means the default of the problem's kind (0.1, or 0.5 for 2-D Kolmogorov flow).
 
         v3.10.0: any 1-D time-dependent equation with a solver in the registry, learned skills included. With
-        ``learn`` the language model is asked for a solver when there is none yet."""
+        ``learn`` the language model is asked for a solver when there is none yet.
+
+        v3.12.0: ``unknown`` names coefficients to estimate from the readings together with the field; an equation
+        without a solver of its own is run from its text (``lines``)."""
         from .da_agent import BUDGET, DEDICATED, assimilate_with_agent
 
         time_order = 1
@@ -368,16 +379,20 @@ class PDEAgent:
         eq = self.equations.get(problem.kind)
         if eq is not None and eq.time_order:
             time_order = eq.time_order
+        elif eq is None and problem.equation:
+            time_order = operator_from_text(problem.equation, tuple(problem.coefficients)).time_order or 1
         return assimilate_with_agent(problem, obs, tol, budget or BUDGET, lf_coefficients, options,
                                      memory=self.da_memory, loso=loso,
                                      emit=lambda stage, text: self._emit(stage, text),
-                                     registry=self.registry, time_order=time_order)
+                                     registry=self.registry, time_order=time_order, equations=self.equations,
+                                     unknown=unknown)
 
     def assimilation_problem(self, problem: PDEProblem, learn: bool = False) -> PDEProblem:
         """The problem with its default coefficients filled in, after learning a solver for it if there is none
         (``learn``, and a language model). Raises ``ValueError`` when that fails."""
         problem = self.equations.complete(problem)
-        if learn and self.brain is not None and not self.registry.for_problem(problem):
+        if (learn and self.brain is not None and problem.boundary not in ("neumann", "robin")
+                and not self.registry.for_problem(problem)):
             outcome = self.learn(problem, reason="sparse-data assimilation needs a solver for this equation")
             if not outcome.success:
                 raise ValueError(f"没有能解这个方程的求解器，学习也没成功：{outcome.message}")

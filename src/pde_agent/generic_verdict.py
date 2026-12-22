@@ -21,7 +21,9 @@ to the noise within what chance allows for their number, the solver's error a sm
 least two sensors (with one there is nothing to leave out). UNVERIFIED: the readings contradict the model, the solver
 has not converged, or the predicted error is beyond ``FAR`` x tol. Everything else is CANDIDATE.
 
-What it cannot see: an error shared by every ensemble, such as a wrong equation that still fits the readings (v3.12.0).
+An error shared by every ensemble, such as a wrong equation that still fits the readings, is invisible to all of the
+above. v3.12.0 asks about it separately (``equation_check``): VERIFIED also needs that no change of the equation is
+called for by the readings, and that they would have shown one that matters.
 The thresholds were chosen on four equations and checked on two others (``generic_exam``). The first check (240 cases)
 let one answer through that was wrong: two sensors, and without either one the ensemble knew next to nothing, so its
 left-out check could not fail. The limit on that miss was added then, and the check repeated on new cases.
@@ -32,6 +34,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from .equation_check import WRONG
 from .identifiability import CANDIDATE, FAR, MISFIT_OK, SAFETY, UNVERIFIED, VERIFIED
 
 FOLDS = 3
@@ -51,6 +54,8 @@ class GenericEvidence:
     spread: float  # the ensemble's rms spread / rms field, whole space-time
     held: dict | None  # ``ensemble_da._held_out``; None with a single sensor
     numerics: dict | None  # ``ensemble_da.numerical_errors``
+    equation: object | None = None  # ``equation_check.EquationCheck``; None: not asked
+    coefficients: float = 0.0  # error of the field from coefficients that were estimated too, relative (one std)
 
     @property
     def misfit_limit(self) -> float:
@@ -90,7 +95,7 @@ class GenericEvidence:
 
     @property
     def predicted(self) -> float:
-        return math.hypot(self.spread * self.inflation, self.numerical)
+        return math.hypot(self.spread * self.inflation, self.coefficients * self.inflation, self.numerical)
 
     def to_dict(self) -> dict:
         def number(v):
@@ -102,7 +107,9 @@ class GenericEvidence:
                 "held_error": number(self.held_error), "held_error_limit": self.held_error_limit,
                 "folds": (self.held or {}).get("folds"),
                 "misfit": number(self.misfit), "misfit_limit": self.misfit_limit, "numerical": number(self.numerical),
-                "numerical_limit": self.numerical_limit, "space": number(n.get("space")), "time": number(n.get("time"))}
+                "numerical_limit": self.numerical_limit, "space": number(n.get("space")), "time": number(n.get("time")),
+                "coefficients": number(self.coefficients),
+                "equation": None if self.equation is None else self.equation.to_dict()}
 
 
 @dataclass
@@ -158,6 +165,10 @@ def judge(ev: GenericEvidence) -> GenericVerdict:
     unconverged = ev.numerical > tol
     if contradicted:
         reasons.append(f"读数只拟合到 {ev.misfit:.3g} 倍噪声：方程、系数、边界或求解器和数据对不上")
+    asked = ev.equation
+    if asked is not None and asked.state == WRONG:
+        contradicted = True
+        reasons += asked.reasons
     if unconverged:
         reasons.append(f"求解器自身的误差约 {ev.numerical:.2g}，超过容差 {tol:g}：网格或时间步不够细")
     if ev.predicted > FAR * tol:
@@ -178,6 +189,9 @@ def judge(ev: GenericEvidence) -> GenericVerdict:
                        "可能有集合修正不了的细节")
     if ev.numerical > ev.numerical_limit:
         reasons.append(f"求解器自身的误差约 {ev.numerical:.2g}，占容差太多（要 ≤ {ev.numerical_limit:.2g}）")
+    if asked is not None and not asked.ok:
+        reasons += asked.reasons
     if reasons:
         return GenericVerdict(CANDIDATE, ev, reasons)
-    return GenericVerdict(VERIFIED, ev, ["误差估计有余量、留出的传感器预测得准、读数拟合到噪声水平、求解器误差够小"])
+    return GenericVerdict(VERIFIED, ev, ["误差估计有余量、留出的传感器预测得准、读数拟合到噪声水平、求解器误差够小",
+                                         *(asked.reasons if asked is not None else [])])

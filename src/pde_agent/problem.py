@@ -25,7 +25,8 @@ import sympy as sp
 
 X, Y, T = sp.symbols("x y t", real=True)
 
-BOUNDARY_KINDS = ("dirichlet", "periodic", "channel")  # channel: periodic in x, walls in y (v3.2.0)
+BOUNDARY_KINDS = ("dirichlet", "periodic", "channel",  # channel: periodic in x, walls in y (v3.2.0)
+                  "neumann", "robin")  # 1-D only: u_n = g, u_n + k u = g with u_n along the outward normal (v3.12.0)
 
 # sympify is an eval, so expressions are restricted to arithmetic on numbers
 # and a whitelist of names: no quotes, underscores, attributes or builtins.
@@ -157,6 +158,10 @@ class PDEProblem:
     ``for_solver()``, a copy without ``exact`` whose fallbacks keep only
     boundary information.
 
+    ``boundary_value`` is g(x, t): the value of u for ``dirichlet``, of the outward normal derivative u_n for
+    ``neumann`` (-u_x at the left end, u_x at the right end), of u_n + k u for ``robin`` with ``robin = (k at the
+    left end, k at the right end)``.
+
     ``initial`` is a formula, or (1-D only) a list of numbers: the values at
     the nodes ``initial_x`` (default: equally spaced from one end of the
     domain to the other). Array data have no formula: ``expr("initial")`` is
@@ -178,6 +183,7 @@ class PDEProblem:
     description: str = ""
     initial_x: tuple[float, ...] | None = None
     components: tuple[str, ...] | None = None  # a multi-field problem's unknowns, e.g. ("b", "u", "v", "p")
+    robin: tuple[float, float] | None = None  # k of u_n + k u = g at the two ends (boundary "robin")
     _exprs: dict[str, sp.Expr] = field(default_factory=dict, init=False, repr=False, compare=False)
     _fields: dict[str, Field] = field(default_factory=dict, init=False, repr=False, compare=False)
     _view: PDEProblem | None = field(default=None, init=False, repr=False, compare=False)
@@ -197,6 +203,17 @@ class PDEProblem:
                 raise ValueError("t_final must be positive")
         if self.boundary not in BOUNDARY_KINDS:
             raise ValueError(f"boundary must be one of {BOUNDARY_KINDS}")
+        if self.boundary in ("neumann", "robin") and self.dim != 1:
+            raise ValueError(f"{self.boundary} boundaries are only supported in 1-D")
+        if self.boundary == "robin":
+            ks = (self.robin, self.robin) if isinstance(self.robin, (int, float)) else self.robin
+            if ks is None or isinstance(ks, str) or len(ks) != 2:
+                raise ValueError("a robin boundary needs robin = [k at the left end, k at the right end] (u_n + k u = g)")
+            self.robin = (float(ks[0]), float(ks[1]))
+            if not all(math.isfinite(k) and k >= 0 for k in self.robin):
+                raise ValueError("the robin factors k must be finite and not negative (a negative one feeds the solution)")
+        elif self.robin is not None:
+            raise ValueError("robin factors go with a robin boundary only")
         if self.components is not None:
             if isinstance(self.components, str):
                 raise ValueError("components must be a sequence of field names, not a string")
@@ -272,6 +289,8 @@ class PDEProblem:
             return None
         exact = self._exprs.get("exact")
         if name == "boundary_value":
+            if exact is not None and self.boundary in ("neumann", "robin"):
+                return self._normal_data(exact)
             return exact if exact is not None else sp.Integer(0)
         if name == "initial":
             return exact.subs(T, 0) if exact is not None else None
@@ -283,6 +302,16 @@ class PDEProblem:
         if name == "source":
             return sp.Integer(0)
         return None
+
+    def _normal_data(self, exact: sp.Expr) -> sp.Expr:
+        """``u_n + k u`` of ``exact`` at the two ends, joined by a straight line (its interior means nothing)."""
+        a, b = self.domain[0]
+        left, right = self.robin or (0.0, 0.0)
+        slope = sp.diff(exact, X)
+        at_a = (-slope + left * exact).subs(X, a)
+        at_b = (slope + right * exact).subs(X, b)
+        s = (X - a) / (b - a)
+        return (1 - s) * at_a + s * at_b
 
     def for_solver(self) -> PDEProblem:
         """The problem as a solver gets it: a copy without ``exact``, made once and cached.
@@ -318,6 +347,8 @@ class PDEProblem:
                     filled["initial_velocity"] = velocity
             if self.boundary == "dirichlet" and "boundary_value" not in view._exprs:
                 filled["boundary_value"] = _boundary_interpolant(exact, self.domain)
+            if self.boundary in ("neumann", "robin") and "boundary_value" not in view._exprs:
+                filled["boundary_value"] = self._normal_data(exact)
             for name, expr in filled.items():
                 view._exprs[name] = expr
                 setattr(view, name, str(expr))  # the strings only serve debugging
@@ -385,6 +416,10 @@ class PDEProblem:
             data.pop("components")
         else:
             data["components"] = list(self.components)
+        if self.robin is None:
+            data.pop("robin")
+        else:
+            data["robin"] = list(self.robin)
         return data
 
     @classmethod

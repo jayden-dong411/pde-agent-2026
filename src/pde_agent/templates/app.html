@@ -390,6 +390,11 @@ th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 .da-controls input[type=number] { width: 110px; }
 #da-stats { grid-template-columns: repeat(auto-fit, minmax(180px, 300px)); }
 .da-controls .go { height: 44px; padding: 0 22px; }
+.da-data textarea#study-text { min-height: 150px; font-family: var(--sans); font-size: 15px; }
+#study-csv { margin-top: 8px; min-height: 104px; }
+.study-ask { display: grid; gap: 14px; max-width: 640px; }
+.study-ask .go { justify-self: start; }
+#study-report { width: 100%; height: min(80vh, 900px); border: 1px solid var(--line); border-radius: var(--r-inner); background: #fff; margin-top: 12px; }
 .da-data { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .da-data textarea { min-height: 150px; font-family: var(--mono); font-size: 12.5px; }
 @media (max-width: 720px) { .da-data { grid-template-columns: 1fr; } }
@@ -524,6 +529,7 @@ label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13
       <a href="#solve" class="current" aria-current="true">求解</a>
       <a href="#chat">数学问答</a>
       <a href="#explore">自我探索</a>
+      <a href="#study">数据到结论</a>
       <a href="#assim">稀疏同化</a>
       <a href="#memory">经验记忆</a>
       <a href="#methods">方程和方法</a>
@@ -861,6 +867,32 @@ y2' = -y1</textarea>
     <p class="alert hidden" id="explore-error" role="alert"></p>
     <div class="table-wrap"><table id="explore-table"></table></div>
     <div class="stack" id="explore-found"></div>
+  </section>
+
+  <section class="card panel" id="study" aria-labelledby="study-title">
+    <div class="section-head">
+      <h2 id="study-title">数据到结论</h2>
+      <span>一段描述加一份传感器 CSV，得到带判定的报告</span>
+    </div>
+    <p class="hint">用平常的话说明这是什么系统、多大、边界怎样、传感器误差多大。大模型把它写成方程，程序核对单位和量纲；拿不准的会先问你，答完才开始算。描述和表格的前几行会发给你在“设置”里选的大模型。</p>
+    <div class="da-data" id="study-form">
+      <div class="field wide"><label for="study-text">描述</label>
+        <textarea id="study-text" class="short" rows="4" placeholder="例如：一根 20 厘米长的铜棒，左端接 100 °C 的水浴，右端放在冰水里，一开始是室温。沿棒装了 6 个热电偶，误差约 0.5 °C。"></textarea></div>
+      <div class="field wide"><label for="study-file">传感器读数（CSV，第一行是列名）</label>
+        <input type="file" id="study-file" accept=".csv,.txt,.tsv,text/csv">
+        <textarea id="study-csv" spellcheck="false" aria-label="CSV 内容" placeholder="position_mm,time_s,temperature_C&#10;20,5,61.2&#10;…"></textarea></div>
+    </div>
+    <div class="da-controls">
+      <button type="button" class="go" id="study-go" disabled>开始</button>
+      <button type="button" class="plain-btn hidden" id="study-cancel">取消</button>
+    </div>
+    <p class="status hidden" id="study-status" role="status"></p>
+    <p class="alert hidden" id="study-error" role="alert"></p>
+    <form class="study-ask hidden" id="study-ask" aria-label="要先问清楚的问题"></form>
+    <div class="hidden" id="study-out">
+      <div class="result-head"><span class="badge" id="study-badge"></span><span class="result-meta" id="study-links"></span></div>
+      <iframe id="study-report" title="同化报告" sandbox="allow-scripts"></iframe>
+    </div>
   </section>
 
   <section class="card panel" id="assim" aria-labelledby="assim-title">
@@ -3172,6 +3204,81 @@ async function daRun(added = 0, prevSaved = null, restorePending = null) {
   finally { da.running = false; da.jobId = null; $("da-go").disabled = false; $("da-cancel").classList.add("hidden"); $("da-status").classList.add("hidden"); }
 }
 
+// from data to a report ------------------------------------------------------------
+const study = { answers: [], job: null, urls: [] };
+async function studyRun() {
+  for (const id of ["study-error", "study-ask", "study-out"]) $(id).classList.add("hidden");
+  $("study-go").disabled = true;
+  $("study-cancel").disabled = false;
+  $("study-cancel").classList.remove("hidden");
+  $("study-status").textContent = "正在读描述和表格……";
+  $("study-status").classList.remove("hidden");
+  try {
+    const started = await api("/api/study", { description: $("study-text").value, csv: $("study-csv").value, answers: study.answers });
+    study.job = started.job.id;
+    let job = started.job;
+    while (job.state === "running") {
+      await new Promise((r) => setTimeout(r, 450));
+      job = await api(`/api/jobs/${study.job}`);
+      const ev = job.events && job.events[job.events.length - 1];
+      if (ev && ev.text) $("study-status").textContent = `${ev.text}（已用 ${fmt(job.elapsed, 2)} 秒）`;
+    }
+    if (job.state !== "done") throw new Error(job.error || "没有算完");
+    studyShow(job.result);
+  } catch (e) {
+    $("study-error").textContent = e.message;
+    $("study-error").classList.remove("hidden");
+  } finally {
+    study.job = null;
+    $("study-go").disabled = false;
+    $("study-cancel").classList.add("hidden");
+    $("study-status").classList.add("hidden");
+  }
+}
+function studyShow(r) {
+  if (r.unsupported) throw new Error("这个问题目前算不了：" + r.unsupported);
+  if (r.questions.length) {
+    const box = $("study-ask");
+    box.replaceChildren(el("p", {}, "开始算之前，要先问清楚："), ...r.questions.map((q, i) => {
+      const id = `study-q${i}`, list = `${id}-options`;
+      return el("div", { class: "field wide" }, el("label", { for: id }, q.question), q.why ? el("p", { class: "hint" }, q.why) : "",
+        el("input", { type: "text", id, "data-question": q.question, autocomplete: "off", ...(q.options.length ? { list } : {}) }),
+        q.options.length ? el("datalist", { id: list }, ...q.options.map((o) => el("option", { value: o }))) : "");
+    }), el("button", { type: "submit", class: "go" }, "回答并继续"));
+    box.classList.remove("hidden");
+    box.querySelector("input").focus();
+    return;
+  }
+  study.urls.forEach((u) => URL.revokeObjectURL(u));
+  const bytes = Uint8Array.from(atob(r.field), (c) => c.charCodeAt(0));
+  study.urls = [URL.createObjectURL(new Blob([r.report], { type: "text/html" })), URL.createObjectURL(new Blob([bytes]))];
+  $("study-badge").textContent = r.headline;
+  $("study-badge").className = "badge " + (r.state === "verified" ? "ok" : r.state === "candidate" ? "warn" : "bad");
+  $("study-links").replaceChildren(el("a", { href: study.urls[0], download: "report.html" }, "下载报告"), " · ",
+    el("a", { href: study.urls[1], download: "field.npz" }, "下载整个场（npz）"));
+  $("study-report").srcdoc = r.report;
+  $("study-out").classList.remove("hidden");
+}
+function setupStudy() {
+  $("study-file").addEventListener("change", async () => {
+    const file = $("study-file").files[0];
+    if (file) $("study-csv").value = await file.text();
+  });
+  for (const id of ["study-text", "study-csv", "study-file"]) $(id).addEventListener("change", () => { study.answers = []; });
+  $("study-go").addEventListener("click", () => { study.answers = []; studyRun(); });
+  $("study-ask").addEventListener("submit", (e) => {
+    e.preventDefault();
+    for (const input of $("study-ask").querySelectorAll("input")) study.answers.push({ question: input.dataset.question, answer: input.value });
+    studyRun();
+  });
+  $("study-cancel").addEventListener("click", async () => {
+    if (!study.job) return;
+    $("study-cancel").disabled = true;
+    try { await api(`/api/jobs/${study.job}/cancel`, {}); } catch (e) { /* the poll reports it */ }
+  });
+  $("study-go").disabled = false;
+}
+
 function setupAssim() {
   $("da-tab-demo").addEventListener("click", () => daSource("demo"));
   $("da-tab-data").addEventListener("click", () => daSource("data"));
@@ -3306,6 +3413,7 @@ async function init() {
   if (info.examples.length) { $("preset").value = info.examples[0].name; $("preset").dispatchEvent(new Event("change")); }
   else updateEquation();
   setupChat();
+  setupStudy();
   setupAssim();
   loadStats();
   loadExplore();

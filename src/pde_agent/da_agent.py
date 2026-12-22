@@ -58,6 +58,7 @@ import numpy as np
 from . import equation_check as ec
 from .assimilate import DEFAULTS, AssimilationResult, grid, low_fidelity
 from .equation_check import EquationCheck, check_equation
+from .flows import is_flow
 from .identifiability import (
     CANDIDATE,
     FAR,
@@ -282,6 +283,8 @@ def assimilate_with_agent(problem: PDEProblem, obs: ObservationSet, tol: float |
         return _kolmogorov(view, obs, tol, lf_coefficients, options, memory, say, started)
     if view.kind == "rayleigh_benard":
         return _convection(view, obs, tol, options, memory, say, started, budget, start_lf_n=start_lf_n)
+    if is_flow(view):
+        return _flow(view, obs, tol, options, memory, say, started)
     tol = TOL if tol is None else float(tol)  # None: the default of the problem's own kind (2-D has its own)
     options = dict(options or {})
     if view.dim == 2:
@@ -545,6 +548,45 @@ def _plane(view, obs, tol, lf_coefficients, options, memory, say, started, loso:
                     "method": "ensemble", "solver": info["solver"], "n": int(info["n"]), "predicted": predicted,
                     "spread": ev.spread if math.isfinite(ev.spread) else None, "misfit": result.obs_misfit,
                     **_sparsity(obs)})
+    return report
+
+
+def _flow(view, obs, tol, options, memory, say, started) -> DAReport:
+    """Any incompressible flow between two walls, from its equation text (v4.0.0), judged by the convection rules."""
+    from .flow_da import TOL as FTOL
+    from .flow_da import assimilate_flow
+    from .kolmogorov_da import SensorAdvice
+
+    tol = FTOL if tol is None else float(tol)
+    options = {k: v for k, v in (options or {}).items() if k != "method"}
+    say("assimilate", f"通用流动同化：从方程直接建模型，只用 {obs.variables[0]} 的读数，反推速度和其他没测的量")
+    result = assimilate_flow(view, obs, tol, "filter", {**options, "_progress": say})
+    info, v = result.info, result.info["verdict"]
+    rounds = []
+    for g in info["grids"][:-1]:
+        moved = "算到一半就发散" if not math.isfinite(g["change"]) else f"加密一次速度就变 {g['change']:.2g}"
+        thick = "" if g["thicker"] == 1 else f"（{g['thicker']:g} 倍扩散）"
+        rounds.append(DARound(g["nx"], UNVERIFIED, None, None, math.nan, None,
+                              f"{g['nx']}×{g['ny']} 网格{thick}：{moved}，换一个"))
+    rounds.append(DARound(info["nx"], v["state"], v["predicted"], v["held_out"], result.obs_misfit, None,
+                          f"通用流动同化，{info['nx']}×{info['ny']} 网格，{info['frames']} 帧滤波"))
+    others = [c for c in (*[n for n in result.fields if n not in ("u", "v")], "速度") if c != result.observed]
+    reasons = [f"网格加密一次，预报一个读数间隔后速度变 {info['resolution']:.2g}", *v["reasons"],
+               f"{'、'.join(others)}没有读数，靠方程从 {result.observed} 的读数推出来",
+               "流动方程本身没有单独检查：前提是方程、系数和边界写对了，写错的话只有差得多才会在预报里露出来"]
+    share = info["judge_share"]
+    window = verdict_window("convection", t0=info["judged_from"], t1=info["judged_to"], frames=info["judged_frames"],
+                            total=info["frames"], share=share)
+    report = DAReport(view, tol, v["state"], v["action"], result, rounds=rounds, reasons=reasons, lf_n=int(info["nx"]),
+                      window=window)
+    if v["recommend"] is not None:
+        report.recommendation = SensorAdvice(v["recommend"][0], v["recommend"][1], v["recommend_why"] or "", v["predicted"])
+        say("sensor", report.recommendation.text())
+    report.runtime = time.perf_counter() - started
+    if memory is not None:
+        memory.add({"signature": view.signature(), "tol": tol, "state": report.state, "action": report.action,
+                    "rounds": len(rounds), "method": "flow_filter", "n": int(info["nx"]), "predicted": v["predicted"],
+                    "misfit": result.obs_misfit, **_sparsity(obs)})
     return report
 
 

@@ -7,6 +7,7 @@ and the page must not be a way for others to run things here.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -46,6 +47,7 @@ class RequestError(Exception):
     def __init__(self, message: str, status: HTTPStatus = HTTPStatus.BAD_REQUEST):
         super().__init__(message)
         self.status = status
+        self.public = message  # a job shows it as it is
 
 
 GENERIC_DEMOS = ("advection", "wave", "convection_diffusion", "fisher_kpp")
@@ -821,6 +823,58 @@ class AppState:
         except Busy as exc:
             raise RequestError("正在求解另一道题：等它完成，或者先点“取消”", HTTPStatus.CONFLICT) from exc
 
+    # from data to a report (v4.0.0) -------------------------------------------------
+    def study(self, payload: dict) -> dict:
+        """A description and a CSV text; the job's result is ``{"questions": [...]}`` or ``{"report": html, ...}``."""
+        description, table = str(payload.get("description") or "").strip(), str(payload.get("csv") or "")
+        if not description:
+            raise RequestError("请先用一两句话描述这是什么系统")
+        if not table.strip():
+            raise RequestError("请选一个 CSV 文件，或者把读数粘贴进来")
+        answers = payload.get("answers") or []
+        if not isinstance(answers, list) or len(answers) > 30 or not all(
+                isinstance(a, dict) and isinstance(a.get("question"), str) and isinstance(a.get("answer"), str) for a in answers):
+            raise RequestError("回答的格式不对")
+        pairs = [(a["question"], a["answer"].strip() or "不知道") for a in answers]
+        try:
+            limit = float(payload.get("seconds") or 1800)
+        except (TypeError, ValueError) as exc:
+            raise RequestError("时间上限必须是数字") from exc
+        if not 10 <= limit <= 6 * 3600:
+            raise RequestError("时间上限要在 10 秒到 6 小时之间")
+        brain = self._brain_or_error()
+        try:
+            job = self.jobs.start_inline("study", lambda progress: self._study(brain, description, table, pairs, limit,
+                                                                               progress), limit + 120)
+        except Busy as exc:
+            raise RequestError("正在运行另一个任务：等它完成，或者先点“取消”", HTTPStatus.CONFLICT) from exc
+        return {"job": job.to_dict()}
+
+    def _study(self, brain, description: str, table: str, answers: list, limit: float, progress) -> dict:
+        from .report import field_npz, headline, render
+        from .study import run_study
+
+        if not self._da_lock.acquire(blocking=False):
+            raise RequestError("正在同化另一道题：等它完成再试", HTTPStatus.CONFLICT)
+        before = self.agent.progress, self.agent.brain
+        self.agent.progress, self.agent.brain = progress, brain
+        try:
+            plan = self.agent.study(description, table, answers)
+            if not plan.ready:
+                return {"plan": plan.to_dict(), "questions": [q.to_dict() for q in plan.questions],
+                        "unsupported": plan.unsupported}
+            report = run_study(plan, self.agent, limit)
+            return {"plan": plan.to_dict(), "questions": [], "unsupported": "", "state": report.state,
+                    "headline": headline(report, plan)[0], "report": render(plan, report, answers),
+                    "field": base64.b64encode(field_npz(report)).decode()}
+        except LLMError as exc:
+            raise RequestError(self._llm_message(exc), HTTPStatus.BAD_GATEWAY) from exc
+        except (ValueError, FloatingPointError) as exc:
+            raise RequestError(f"没有算成：{exc}") from exc
+        finally:
+            self.agent.progress, self.agent.brain = before
+            self._da_lock.release()
+
     # sparse-data assimilation ------------------------------------------------------
     def assimilate(self, payload: dict) -> dict:
         """The 稀疏同化 tab: a built-in exam (hidden truth) or the user's problem + CSV, handed to the agent.
@@ -1383,7 +1437,7 @@ def make_handler(state: AppState):
                       "/api/preview": state.preview, "/api/chat": state.chat,
                       "/api/cloud": state.save_cloud, "/api/cloud/sync": state.sync_cloud,
                       "/api/explore": state.explore, "/api/assimilate": state.assimilate,
-                      "/api/assimilate/start": state.assimilate_job}
+                      "/api/assimilate/start": state.assimilate_job, "/api/study": state.study}
             route = routes.get(self.path)
             cancel = _CANCEL.fullmatch(self.path)
             if cancel:

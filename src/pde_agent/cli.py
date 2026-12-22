@@ -1,4 +1,4 @@
-"""Command line: ``pde-agent curriculum | explore | solve | assimilate | ask | learn | bench | eval | stats | skills | app``."""
+"""Command line: ``pde-agent curriculum | explore | solve | study | assimilate | ask | learn | bench | eval | stats | skills | app``."""
 
 from __future__ import annotations
 
@@ -829,6 +829,54 @@ def cmd_ask(args) -> int:
     print(report.summary())
     print(report.cost_text())
     return EXIT_CODES[report.status]
+
+
+def cmd_study(args) -> int:
+    """v4.0.0: a description and a CSV file in, a report out; asks when something needed is not said."""
+    from .identifiability import UNVERIFIED, VERIFIED
+    from .report import save
+    from .study import run_study
+
+    args.learn = True
+    table = Path(args.csv).read_text(encoding="utf-8-sig")
+    try:
+        agent = _agent(args)
+        agent.progress = lambda event: print(f"  {event['text']}", file=sys.stderr, flush=True)
+        answers = []
+        for text in args.answer or []:
+            question, eq, answer = text.partition("=")
+            answers.append((question.strip(), answer.strip()) if eq else ("补充说明", text.strip()))
+        plan = agent.study(args.description, table, answers)
+        rounds = 0
+        while plan.questions and not args.no_ask and sys.stdin.isatty() and rounds < 3:
+            print("有几点要先问清楚：")
+            for q in plan.questions:
+                print(f"  {q.text()}")
+                answers.append((q.question, input("  > ").strip() or "不知道"))
+            plan = agent.study(args.description, table, answers)
+            rounds += 1
+        if plan.unsupported:
+            print(f"这个问题目前算不了：{plan.unsupported}")
+            return 1
+        if plan.questions:
+            print("还没有开始算，要先回答：")
+            for q in plan.questions:
+                print(f"  {q.text()}")
+            print('把答案写进描述，或者加 --answer "问题=答案" 再运行一次。')
+            return 3
+        print(f"题目：{plan.title}\n  方程 {plan.form['equation']}")
+        for line in [*plan.conversions, *(f"假设：{a}" for a in plan.assumptions)]:
+            print(f"  · {line}")
+        if args.plan_only:
+            return 0
+        report = run_study(plan, agent, args.seconds)
+    except (LLMError, RuntimeError, ValueError, FloatingPointError) as exc:
+        print(f"没有算成：{exc}", file=sys.stderr)
+        return 1
+    print(report.text())
+    files = save(args.report, plan, report, answers)
+    print(f"报告：{files[0]}（整个场在 {files[1].name}，题目和判定的原始记录在 {files[2].name}）")
+    return {VERIFIED: 0, UNVERIFIED: 1}.get(report.state, 2)
 
 
 def cmd_learn(args) -> int:
@@ -1780,6 +1828,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("text")
     p.add_argument("--tol", type=float, default=1e-3)
     p.set_defaults(func=cmd_ask)
+
+    p = sub.add_parser("study", help="从数据到结论：一段描述加一份传感器 CSV，直接得到带判定的报告（需要大模型）")
+    p.add_argument("csv", help="传感器读数（第一行是表头；一行一个读数，或者一列一个传感器）")
+    p.add_argument("description", help="用一两句话说明这是什么系统、多大、边界怎样、传感器误差多大")
+    p.add_argument("--report", default="study-report", help="报告放在哪个文件夹（默认 study-report）")
+    p.add_argument("--answer", action="append", metavar="问题=答案", help="回答上一次运行提出的问题，可以写多次")
+    p.add_argument("--no-ask", action="store_true", help="不在终端里提问：有问题就列出来并退出（返回码 3）")
+    p.add_argument("--plan-only", action="store_true", help="只看它把描述理解成什么题目，不计算")
+    p.add_argument("--seconds", type=float, help="计算时间上限（秒）")
+    p.set_defaults(func=cmd_study)
 
     p = sub.add_parser("learn", help="让大模型为某类问题写一个新方法")
     p.add_argument("problem")

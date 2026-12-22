@@ -43,6 +43,7 @@ def page(browser, tmp_path):
     tab.on("pageerror", lambda exc: problems.append(str(exc)))
     tab.on("console", lambda m: problems.append(m.text) if m.type == "error" else None)
     tab.goto(f"http://127.0.0.1:{server.server_address[1]}/#assim")
+    expect(tab.locator("#da-go")).to_be_enabled()  # the page fills its forms when it is ready: a choice made before is lost
     yield tab
     tab.close()
     server.shutdown()

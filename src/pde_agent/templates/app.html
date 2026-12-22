@@ -954,6 +954,10 @@ y2' = -y1</textarea>
       <div class="field" id="da-tol-field"><label for="da-tol">精度要求 <span id="da-tol-note">· 全时空相对 L2</span></label><input type="number" id="da-tol" value="0.1" min="0.001" max="1" step="0.01"></div>
       <div class="field" id="da-budget-field"><label for="da-budget">预算</label>
         <select id="da-budget"><option value="1">1 轮</option><option value="2">2 轮</option><option value="3" selected>3 轮</option><option value="4">4 轮</option><option value="6">6 轮</option></select></div>
+      <div class="field" id="da-more-field"><label for="da-more">自动补测</label>
+        <select id="da-more"><option value="0" selected>不自动补</option><option value="1">最多 1 个</option><option value="2">最多 2 个</option><option value="3">最多 3 个</option><option value="5">最多 5 个</option></select></div>
+      <div class="field" id="da-seconds-field"><label for="da-seconds">计算时间</label>
+        <select id="da-seconds"><option value="" selected>不限</option><option value="60">约 1 分钟</option><option value="300">约 5 分钟</option><option value="900">约 15 分钟</option></select></div>
       <button type="button" class="go" id="da-go" disabled>交给 agent 同化</button>
       <button type="button" class="plain-btn hidden" id="da-cancel">取消</button>
     </div>
@@ -2083,7 +2087,10 @@ function syncDaControls() {
     if (ecc) ecc.textContent = rb ? "偏心（挤在左侧 25%）" : two ? "偏心（挤在左下 1/4）" : "偏心（挤在前 30%）";
   }
   $("da-tol-field").classList.toggle("hidden", inv);
-  $("da-budget-field").classList.toggle("hidden", inv || (isDemo && (eq === "burgers" || eq === "kolmogorov" || DA_GENERIC.includes(eq) || DA_PLANE.includes(eq))));
+  const purse = (isDemo && $("da-more").value !== "0") || $("da-seconds").value !== "";  // v4.0.0: a budget instead of rounds
+  $("da-more-field").classList.toggle("hidden", inv || !isDemo);
+  $("da-seconds-field").classList.toggle("hidden", inv);
+  $("da-budget-field").classList.toggle("hidden", inv || purse || (isDemo && (eq === "burgers" || eq === "kolmogorov" || DA_GENERIC.includes(eq) || DA_PLANE.includes(eq))));
   $("da-go").textContent = inv ? "开始反演 α" : "交给 agent 同化";
 }
 
@@ -3148,7 +3155,8 @@ async function daRun(added = 0, prevSaved = null, restorePending = null) {
   if (da.running) return;
   da.running = true;
   play(false);
-  const body = { source: da.source, tol: $("da-tol").value, budget: Number($("da-budget").value) };
+  const body = { source: da.source, tol: $("da-tol").value, budget: Number($("da-budget").value), seconds: $("da-seconds").value,
+    sensor_budget: da.source === "demo" ? Number($("da-more").value) : 0 };
   if (da.source === "demo") {
     body.demo = { equation: $("da-eq").value, layout: $("da-layout").value, sensors: Number($("da-sensors").value),
       seed: Number($("da-seed").value), model_error: Number($("da-me").value), steady: $("da-steady").checked, told: $("da-told").value,
@@ -3188,6 +3196,8 @@ async function daRun(added = 0, prevSaved = null, restorePending = null) {
         await new Promise((res) => setTimeout(res, 450));
       }
     } else r = started;
+    const own = (r.report && r.report.budget && r.report.budget.added) || [];  // the sensors the agent added on its budget
+    if (own.length) da.added.push(...own);
     r.added = da.added.slice();
     if (!added) da.revealed = false;  // a new experiment starts blind; a re-run after a sensor keeps the reveal
     daShow(r);
@@ -3282,7 +3292,7 @@ function setupStudy() {
 function setupAssim() {
   $("da-tab-demo").addEventListener("click", () => daSource("demo"));
   $("da-tab-data").addEventListener("click", () => daSource("data"));
-  $("da-data-inv").addEventListener("change", syncDaControls);
+  for (const id of ["da-data-inv", "da-more", "da-seconds"]) $(id).addEventListener("change", syncDaControls);
   $("da-fill-sample").addEventListener("click", () => {
     $("da-problem").value = JSON.stringify({ problem: { kind: "heat", domain: [[0, 1]], t_final: 0.5,
       coefficients: { alpha: 0.05 }, initial: "sin(pi*x)", boundary_value: "0" }, lf: { coefficients: { alpha: 0.08 } } }, null, 2);

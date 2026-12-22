@@ -307,7 +307,7 @@ def cmd_assimilate(args) -> int:
 def _assimilate_budget(args, case, problem, obs, lf_spec, options) -> int:
     """v3.8.0: the agent spends a budget of compute seconds and sensors on refining the LF model or adding sensors,
     whichever is expected to cut the error estimate more per share of budget (``da_budget``)."""
-    from .da_budget import Budget, assimilate_on_budget
+    from .da_budget import Budget, _fmt_where, assimilate_on_budget, demo_measure
 
     dedicated = problem.kind in ("heat", "rayleigh_benard")
     try:
@@ -316,26 +316,8 @@ def _assimilate_budget(args, case, problem, obs, lf_spec, options) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     measure = None
-    if case is not None and problem.dim == 1:
-        from .da_eval import with_sensor
-
-        count = [0]
-
-        def measure(o, x):
-            count[0] += 1
-            print(f"  （演示：在 x = {float(x):.3g} 从隐藏真值读一组带噪读数）")
-            return with_sensor(case, o, float(x), added=count[0] - 1)
-    elif case is not None:
-        count = [0]
-
-        def measure(o, p):
-            count[0] += 1
-            print(f"  （演示：在 (x, y) = ({p[0]:.3g}, {p[1]:.3g}) 从隐藏真值读一组带噪读数）")
-            if problem.kind == "kolmogorov":
-                from .da_eval import with_sensor_2d
-
-                return with_sensor_2d(case, o, *p, added=count[0] - 1)
-            return case.with_sensor(o, p, seed=count[0] - 1)
+    if case is not None:
+        measure = demo_measure(case, tell=lambda p: print(f"  （演示：在 {_fmt_where(p)} 从隐藏真值读一组带噪读数）"))
     if case is None and budget.sensors:
         print("  （不是演示题：读不到新传感器，agent 只会按预算排出补测建议）")
     try:

@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import webbrowser
+from dataclasses import replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -995,6 +996,7 @@ class AppState:
                 unknown = _words(payload.get("unknown"), r"[\s,，、;；]+", "未知系数", 3)
                 rivals = _words(payload.get("candidates"), r"[\r\n]+", "候选方程", 6)
             comparison = None
+            purse = self._da_purse(payload, is_demo)
             try:
                 if rivals and problem.dim != 1:
                     raise ValueError("候选方程比较目前只支持一维方程")
@@ -1003,7 +1005,22 @@ class AppState:
 
                     self.agent._emit("equation", f"用同一组读数比较 {len(rivals)} 个候选方程……")
                     comparison = compare_equations(self.agent.equations.complete(problem), obs, rivals).to_dict()
-                if is_demo and problem.kind in SKILL_DEMOS:
+                if purse is not None:
+                    from .da_budget import assimilate_on_budget, demo_measure
+
+                    def run(readings, given):
+                        if is_demo and problem.kind in SKILL_DEMOS:
+                            return self._assimilate_exam_skill(replace(case, obs=readings), tol, given, unknown)
+                        return self.agent.assimilate(problem, readings, tol, budget, lf_coefficients, given,
+                                                     learn=bool(payload.get("learn")) and not is_demo, unknown=unknown or None)
+
+                    done = assimilate_on_budget(problem, obs, tol, purse,
+                                                demo_measure(case, len(payload.get("added") or []))
+                                                if purse.sensors else None,
+                                                lf_coefficients, options, memory=self.agent.da_memory,
+                                                emit=self.agent._emit, runner=run)
+                    report, obs = done.as_report(problem, tol), done.obs
+                elif is_demo and problem.kind in SKILL_DEMOS:
                     report = self._assimilate_exam_skill(case, tol, options, unknown)
                 else:
                     report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options,
@@ -1036,6 +1053,26 @@ class AppState:
         return assimilate_with_agent(case.problem, case.obs, tol, lf_coefficients=case.lf_coefficients, options=options,
                                      memory=self.agent.da_memory, emit=self.agent._emit, registry=registry,
                                      time_order=case.time_order, equations=equations, unknown=unknown or None)
+
+    @staticmethod
+    def _da_purse(payload: dict, is_demo: bool):
+        """v4.0.0: the budget of seconds and sensors the page asks for, or None (the fixed rounds of before)."""
+        from .da_budget import Budget
+
+        try:
+            seconds = float(payload["seconds"]) if payload.get("seconds") not in (None, "", 0) else None
+            sensors = int(payload.get("sensor_budget") or 0)
+        except (TypeError, ValueError) as exc:
+            raise RequestError("计算时间和补测个数必须是数字") from exc
+        if seconds is None and not sensors:
+            return None
+        if seconds is not None and not 1 <= seconds <= 3600:
+            raise RequestError("计算时间在 1 到 3600 秒之间")
+        if not 0 <= sensors <= 8:
+            raise RequestError("自动补测 0 到 8 个")
+        if sensors and not is_demo:
+            raise RequestError("自己的数据读不到新传感器：agent 只能建议位置，不能自动补测")
+        return Budget(seconds, sensors)
 
     @staticmethod
     def _da_tol(payload: dict) -> float | None:

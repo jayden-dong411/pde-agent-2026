@@ -184,6 +184,7 @@ class DAReport:
     scales: dict | None = None  # v3.9.0 (convection): the per-scale verdicts (large-scale circulation, Nu, KE)
     equation: EquationCheck | None = None  # v3.12.0 (1-D): is the stated equation the right one?
     estimate: ParameterFit | None = field(default=None, repr=False)  # v3.12.0: the coefficients found from the readings
+    budget: object | None = field(default=None, repr=False)  # v4.0.0: the ``da_budget.BudgetReport`` it came from
 
     def std(self) -> np.ndarray | None:
         """Posterior std of every point of the field (levels, nodes), or an ensemble's spread, if there is one."""
@@ -210,6 +211,10 @@ class DAReport:
             if r.lf_change is not None:
                 parts.append(f"LF 加密一倍的变化 {r.lf_change:.2g}")
             lines.append(f"  第 {k} 轮：{'，'.join(parts)} → {r.decision}")
+        if self.budget is not None:
+            b, spent = self.budget.budget, self.budget.spent
+            lines.insert(1, f"  预算：计算 {'不限' if b.seconds is None else f'{b.seconds:g} 秒'}，传感器 {b.sensors} 个；"
+                            f"用了 {spent.seconds:.1f} 秒、{spent.sensors} 个传感器")
         if self.estimate is not None:
             lines += [f"  系数 {c.text()}" for c in self.estimate.coefficients]
         lines += [f"  · {r}" for r in self.reasons]
@@ -232,6 +237,7 @@ class DAReport:
                 "memory_hint": self.memory_hint, "window": self.window, "scales": self.scales,
                 "equation": None if self.equation is None else self.equation.to_dict(),
                 "estimate": None if self.estimate is None else self.estimate.to_dict(),
+                "budget": None if self.budget is None else self.budget.to_dict(),
                 "verdict": None if self.verdict is None else {
                     **self.verdict.evidence.to_dict(), "loso": None, "r_star": None, "r_need": None,
                     "reasons": self.verdict.reasons} if hasattr(self.verdict.evidence, "held") else {

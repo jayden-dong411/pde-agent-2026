@@ -41,7 +41,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -134,6 +134,29 @@ class Option:
                 f"每份预算的收益 {self.value:.2f}" + ("" if self.affordable else "（预算付不起）"))
 
 
+def demo_measure(case, already: int = 0, tell: Callable[[object], None] | None = None) -> Callable:
+    """For a demo or an exam: ``measure(obs, where)`` that reads a new noisy sensor from the hidden truth of ``case``
+    (``already``: how many were added before, so that the same position gives the same readings again)."""
+    count = [int(already)]
+
+    def measure(obs, where):
+        k, count[0] = count[0], count[0] + 1
+        if tell is not None:
+            tell(where)
+        if case.problem.dim == 1:
+            from .da_eval import with_sensor
+
+            return with_sensor(case, obs, float(where), added=k)
+        point = (float(where[0]), float(where[1]))
+        if case.problem.kind == "kolmogorov":
+            from .da_eval import with_sensor_2d
+
+            return with_sensor_2d(case, obs, *point, added=k)
+        return case.with_sensor(obs, point, seed=k)
+
+    return measure
+
+
 def _fmt_where(where) -> str:
     if where is None:
         return "?"
@@ -206,10 +229,44 @@ class BudgetReport:
     reasons: list[str] = field(default_factory=list)
     next_step: Option | None = None  # what it would do with more budget (the request, when sensors ran out)
     runtime: float = 0.0
+    posterior: object = field(default=None, repr=False)  # 1-D heat: the verdict's
 
     @property
     def predicted(self) -> float | None:
         return self.rounds[-1].predicted if self.rounds else None
+
+    def as_report(self, problem, tol: float | None = None):
+        """v4.0.0: the same answer as a ``da_agent.DAReport`` (what the page draws), with this budget's rounds and text."""
+        from .da_agent import DAReport, DARound
+        from .verdict_calibration import verdict_window
+
+        view = problem.for_solver()
+        inner = self.result if isinstance(self.result, DAReport) else None
+        rounds = [DARound(r.lf_n, r.state, r.predicted, None, None, None,
+                          f"{r.sensors} 个传感器，{r.seconds:.1f} 秒" + (f"；{r.chosen}" if r.chosen else "")) for r in self.rounds]
+        if inner is not None:
+            report = replace(inner, state=self.state, action=self.action, rounds=rounds, reasons=self.reasons + inner.reasons)
+        elif self.result is None:
+            raise ValueError("预算太少，一轮都没算完：" + "；".join(self.reasons))
+        elif view.kind == "rayleigh_benard":
+            v = self.verdict
+            report = DAReport(view, tol if tol is not None else 0.0, self.state, self.action, self.result, rounds=rounds,
+                              reasons=list(self.reasons), lf_n=self.lf_n, window=v.get("window"), scales=v.get("scales"))
+        else:
+            report = DAReport(view, 0.1 if tol is None else tol, self.state, self.action, self.result, self.verdict,
+                              self.posterior, rounds=rounds, reasons=list(self.reasons), lf_n=self.lf_n,
+                              window=verdict_window("heat", t_final=float(view.t_final)))
+        if self.next_step is not None and self.next_step.kind == "sensor":
+            from .generic_verdict import NextSensor
+
+            o, at = self.next_step, np.atleast_1d(np.asarray(self.next_step.where, dtype=float))
+            report.recommendation = NextSensor(float(at[0]), self.predicted, o.expected, o.why,
+                                               float(at[1]) if at.size > 1 else None)
+        elif self.action != "request_sensor":
+            report.recommendation = None
+        report.runtime = self.runtime
+        report.budget = self
+        return report
 
     def text(self) -> str:
         from .da_agent import ACTION_NAMES
@@ -337,7 +394,8 @@ def _heat(problem, obs, tol, budget: Budget, measure, lf_coefficients, options, 
                 for o in r.options:
                     if o.kind == "sensor":
                         o.affordable = False
-                        o.why += f"；可是把剩下 {left} 个传感器都补上，预计也只到 {reach:.3g} > {SAFETY * tol:.3g}，判不了可信：先不花"
+                        if left > 0:
+                            o.why += f"；可是把剩下 {left} 个传感器都补上，预计也只到 {reach:.3g} > {SAFETY * tol:.3g}，判不了可信：先不花"
         spent.seconds += time.perf_counter() - t1  # looking ahead is part of the bill
         needed = None
         if policy == "rules" and 2 * lf_n <= int(opts["n"]):
@@ -367,8 +425,8 @@ def _heat(problem, obs, tol, budget: Budget, measure, lf_coefficients, options, 
             obs = measure(obs, pick.where)
             added.append(pick.where)
             spent.sensors += 1
-    report = BudgetReport(verdict.state, action, result, verdict, obs, lf_n, budget, spent, rounds, added, reasons, nxt)
-    return report
+    return BudgetReport(verdict.state, action, result, verdict, obs, lf_n, budget, spent, rounds, added, reasons, nxt,
+                        posterior=judged)
 
 
 # --- convection: measured ratios, learned from the memory --------------------------------------------------
@@ -605,5 +663,5 @@ def assimilate_on_budget(problem, obs, tol: float | None = None, budget: Budget 
     return report
 
 
-__all__ = ["POLICIES", "Budget", "BudgetReport", "Option", "assimilate_on_budget", "choose", "learned_ratio", "price",
+__all__ = ["POLICIES", "Budget", "BudgetReport", "Option", "assimilate_on_budget", "choose", "demo_measure", "learned_ratio", "price",
            "refine_lookahead"]

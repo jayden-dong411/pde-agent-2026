@@ -2412,8 +2412,10 @@ function daChecks(r) {
   if (rep.verdict && rep.verdict.generic) {
     const e = rep.verdict;
     return [
-      { name: "误差估计", value: fmt(e.predicted), need: `≤ ${fmt(rep.tol / 2)}（可信）/ ≤ ${fmt(rep.tol)}（候选）`, pass: ok(e.predicted, rep.tol / 2),
-        warn: ok(e.predicted, rep.tol), why: "集合离散度（留出检查偏大时按倍数放大）加上求解器自身的误差" },
+      { name: "误差估计", value: fmt(e.predicted), need: `≤ ${fmt(2 * rep.tol)}（再大就拒答）`, pass: ok(e.predicted, 2 * rep.tol),
+        why: "集合离散度（留出检查偏大时按倍数放大）加上求解器自身的误差" },
+      { name: "误差上限", value: fmt(e.ceiling), need: `≤ ${fmt(rep.tol)}`, pass: ok(e.ceiling, rep.tol),
+        why: "噪声运气不好时误差可能到多大：离散度的 2.5 倍，加上求解器误差" },
       { name: "留出传感器", value: e.held_ratio === null ? "没有可留出的" : `${fmt(e.held_ratio)}σ`, need: `≤ ${fmt(e.held_limit)}σ`, pass: ok(e.held_ratio, e.held_limit),
         why: "轮流去掉一组传感器重做，看漏掉的读数差多少；σ 是集合自己预期的误差加噪声" },
       { name: "留出预测误差", value: e.held_error === null ? "没有可留出的" : fmt(e.held_error), need: `≤ ${fmt(e.held_error_limit)}`, pass: ok(e.held_error, e.held_error_limit),

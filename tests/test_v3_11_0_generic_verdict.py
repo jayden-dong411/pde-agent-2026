@@ -308,8 +308,19 @@ def test_the_agent_uses_a_skill_it_has_learned(tmp_path):
 
 def test_without_a_solver_the_agent_says_what_to_do(tmp_path):
     case = demo_case("fisher_kpp")
+    # v3.12.0: an equation whose text can be read has a solver, so this one keeps its text to itself
+    unknown = PDEProblem.from_dict({**case.problem.to_dict(), "kind": "unheard_of", "equation": ""})
     with pytest.raises(ValueError, match="求解器"):
-        PDEAgent(home=tmp_path).assimilate(case.problem, case.obs)
+        PDEAgent(home=tmp_path).assimilate(unknown, case.obs)
+
+
+def test_luck_may_not_use_up_the_whole_tolerance():
+    """v3.12.0: the numbers of a VERIFIED answer that was off by 0.116: predicted 0.045, yet no room for bad luck."""
+    ev = gv.GenericEvidence(0.1, 90, 9, 0.7555, 0.03794, {"folds": 3, "ratio": 0.841, "error": 0.0375},
+                         {"space": 0.01199, "time": 0.0002, "total": 0.01214})
+    assert ev.predicted < 0.05 and ev.ceiling > 0.1
+    verdict = gv.judge(ev)
+    assert verdict.state == gv.CANDIDATE and any("运气" in r for r in verdict.reasons)
 
 
 # --- the exam -------------------------------------------------------------------------------------------

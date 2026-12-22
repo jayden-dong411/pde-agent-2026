@@ -15,7 +15,7 @@ The predicted error is ``hypot(spread x inflation, numerical)``: the spread is i
 the fit say it is too small, never deflated; the numerical part is twice the change seen when refining (what is left
 for a method of first order; less for a better one).
 
-VERIFIED asks for all of: predicted <= ``SAFETY`` x tol, the left-out sensors within ``HELD_OK`` and
+VERIFIED asks for all of: ``ceiling`` = ``CHANCE`` x the inflated spread + the numerical part <= tol, the left-out sensors within ``HELD_OK`` and
 missed by at most ``FAR`` x tol, the readings fitted
 to the noise within what chance allows for their number, the solver's error a small part of the tolerance, and at
 least two sensors (with one there is nothing to leave out). UNVERIFIED: the readings contradict the model, the solver
@@ -27,6 +27,10 @@ called for by the readings, and that they would have shown one that matters.
 The thresholds were chosen on four equations and checked on two others (``generic_exam``). The first check (240 cases)
 let one answer through that was wrong: two sensors, and without either one the ensemble knew next to nothing, so its
 left-out check could not fail. The limit on that miss was added then, and the check repeated on new cases.
+v3.12.0 drew new cases again and found another one: nothing was broken, but the reading that mattered most, at the edge
+of a gap between the sensors, was off by 3.4 of its standard deviations. Until then VERIFIED asked for predicted <=
+tol / 2, which leaves two standard deviations at most and less with a solver error on top; now it is ``CHANCE`` = 2.5
+with the solver's error, which is no matter of luck, added in full.
 """
 
 from __future__ import annotations
@@ -35,13 +39,14 @@ import math
 from dataclasses import dataclass
 
 from .equation_check import WRONG
-from .identifiability import CANDIDATE, FAR, MISFIT_OK, SAFETY, UNVERIFIED, VERIFIED
+from .identifiability import CANDIDATE, FAR, MISFIT_OK, UNVERIFIED, VERIFIED
 
 FOLDS = 3
 # thresholds chosen on 256 cases of the four ``generic_exam.TUNE_FAMILIES``; no case of the other two was used
 HELD_OK = 1.3  # rms miss at left-out sensors, in units of the expected miss
 NUMERICAL_SHARE = 0.25  # the solver's error may take this share of the tolerance
 NUMERICAL_LEFT = 2.0  # error left / change seen when refining, for a first-order method
+CHANCE = 2.5  # standard deviations of bad luck in the readings that a VERIFIED answer has to survive (v3.12.0)
 FIT_SIGMAS = 3.0  # how many of its own standard deviations the misfit may lie above 1
 
 
@@ -97,12 +102,17 @@ class GenericEvidence:
     def predicted(self) -> float:
         return math.hypot(self.spread * self.inflation, self.coefficients * self.inflation, self.numerical)
 
+    @property
+    def ceiling(self) -> float:
+        """What the error may still be when the noise is unlucky: luck goes with the spread, not with the solver."""
+        return CHANCE * math.hypot(self.spread, self.coefficients) * self.inflation + self.numerical
+
     def to_dict(self) -> dict:
         def number(v):
             return float(v) if v is not None and math.isfinite(v) else None
 
         n = self.numerics or {}
-        return {"generic": True, "predicted": number(self.predicted), "spread": number(self.spread),
+        return {"generic": True, "predicted": number(self.predicted), "ceiling": number(self.ceiling), "spread": number(self.spread),
                 "inflation": number(self.inflation), "held_ratio": number(self.held_ratio), "held_limit": HELD_OK,
                 "held_error": number(self.held_error), "held_error_limit": self.held_error_limit,
                 "folds": (self.held or {}).get("folds"),
@@ -175,8 +185,8 @@ def judge(ev: GenericEvidence) -> GenericVerdict:
         reasons.append(f"误差估计 {ev.predicted:.3g}，远超精度要求 {tol:g}")
     if reasons:
         return GenericVerdict(UNVERIFIED, ev, reasons, contradicted, unconverged)
-    if ev.predicted > SAFETY * tol:
-        reasons.append(f"误差估计 {ev.predicted:.3g}，没有留出余量（要 ≤ {SAFETY * tol:.3g}）")
+    if ev.ceiling > tol:
+        reasons.append(f"误差估计 {ev.predicted:.3g}，运气不好时可能到 {ev.ceiling:.3g}（离散度的 {CHANCE:g} 倍加求解器误差，要 ≤ {tol:g}）")
     if ev.held_ratio is None:
         reasons.append("只有一个传感器，做不了留出检查" if ev.sensors < 2 else "没有做留出检查")
     elif not ev.held_ratio <= HELD_OK:

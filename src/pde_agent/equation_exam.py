@@ -50,12 +50,12 @@ WRONG_KINDS = {  # kind -> (family of the truth, equation the agent is told, wha
     "no_source": ("heated", "u_t = alpha*u_xx", "漏了源项"),
     "clamped_ends": ("neumann", "u_t = D*u_xx + r*u", "把绝热边界写成了固定边界"),
     "sealed_ends": ("robin", "u_t = alpha*u_xx", "把散热边界写成了绝热边界"),
-    "off_heat": ("heat", "", "α 差 1.5–2 倍"),
-    "off_advection": ("advection", "", "c 差 1.5–2 倍"),
-    "off_convection_diffusion": ("convection_diffusion", "", "c 或 D 差 1.5–2 倍"),
-    "off_fisher_kpp": ("fisher_kpp", "", "D 或 r 差 1.5–2 倍"),
-    "off_burgers": ("burgers", "", "ν 差 1.5–2 倍"),
-    "off_wave": ("wave", "", "c 差 1.5–2 倍"),
+    "off_heat": ("heat", "", "热方程的 α 差 1.5–2 倍"),
+    "off_advection": ("advection", "", "对流的 c 差 1.5–2 倍"),
+    "off_convection_diffusion": ("convection_diffusion", "", "对流扩散的 c 或 D 差 1.5–2 倍"),
+    "off_fisher_kpp": ("fisher_kpp", "", "Fisher–KPP 的 D 或 r 差 1.5–2 倍"),
+    "off_burgers": ("burgers", "", "Burgers 的 ν 差 1.5–2 倍"),
+    "off_wave": ("wave", "", "波动的 c 差 1.5–2 倍"),
 }
 
 

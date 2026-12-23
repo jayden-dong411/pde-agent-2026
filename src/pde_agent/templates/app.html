@@ -390,6 +390,11 @@ th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
 .da-controls input[type=number] { width: 110px; }
 #da-stats { grid-template-columns: repeat(auto-fit, minmax(180px, 300px)); }
 .da-controls .go { height: 44px; padding: 0 22px; }
+.da-data textarea#study-text { min-height: 150px; font-family: var(--sans); font-size: 15px; }
+#study-csv { margin-top: 8px; min-height: 104px; }
+.study-ask { display: grid; gap: 14px; max-width: 640px; }
+.study-ask .go { justify-self: start; }
+#study-report { width: 100%; height: min(80vh, 900px); border: 1px solid var(--line); border-radius: var(--r-inner); background: #fff; margin-top: 12px; }
 .da-data { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .da-data textarea { min-height: 150px; font-family: var(--mono); font-size: 12.5px; }
 @media (max-width: 720px) { .da-data { grid-template-columns: 1fr; } }
@@ -524,6 +529,7 @@ label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13
       <a href="#solve" class="current" aria-current="true">求解</a>
       <a href="#chat">数学问答</a>
       <a href="#explore">自我探索</a>
+      <a href="#study">数据到结论</a>
       <a href="#assim">稀疏同化</a>
       <a href="#memory">经验记忆</a>
       <a href="#methods">方程和方法</a>
@@ -863,12 +869,38 @@ y2' = -y1</textarea>
     <div class="stack" id="explore-found"></div>
   </section>
 
+  <section class="card panel" id="study" aria-labelledby="study-title">
+    <div class="section-head">
+      <h2 id="study-title">数据到结论</h2>
+      <span>一段描述加一份传感器 CSV，得到带判定的报告</span>
+    </div>
+    <p class="hint">用平常的话说明这是什么系统、多大、边界怎样、传感器误差多大。大模型把它写成方程，程序核对单位和量纲；拿不准的会先问你，答完才开始算。描述和表格的前几行会发给你在“设置”里选的大模型。</p>
+    <div class="da-data" id="study-form">
+      <div class="field wide"><label for="study-text">描述</label>
+        <textarea id="study-text" class="short" rows="4" placeholder="例如：一根 20 厘米长的铜棒，左端接 100 °C 的水浴，右端放在冰水里，一开始是室温。沿棒装了 6 个热电偶，误差约 0.5 °C。"></textarea></div>
+      <div class="field wide"><label for="study-file">传感器读数（CSV，第一行是列名）</label>
+        <input type="file" id="study-file" accept=".csv,.txt,.tsv,text/csv">
+        <textarea id="study-csv" spellcheck="false" aria-label="CSV 内容" placeholder="position_mm,time_s,temperature_C&#10;20,5,61.2&#10;…"></textarea></div>
+    </div>
+    <div class="da-controls">
+      <button type="button" class="go" id="study-go" disabled>开始</button>
+      <button type="button" class="plain-btn hidden" id="study-cancel">取消</button>
+    </div>
+    <p class="status hidden" id="study-status" role="status"></p>
+    <p class="alert hidden" id="study-error" role="alert"></p>
+    <form class="study-ask hidden" id="study-ask" aria-label="要先问清楚的问题"></form>
+    <div class="hidden" id="study-out">
+      <div class="result-head"><span class="badge" id="study-badge"></span><span class="result-meta" id="study-links"></span></div>
+      <iframe id="study-report" title="同化报告" sandbox="allow-scripts"></iframe>
+    </div>
+  </section>
+
   <section class="card panel" id="assim" aria-labelledby="assim-title">
     <div class="section-head">
       <h2 id="assim-title">稀疏同化</h2>
       <span id="assim-note">低保真粗解 + 稀疏带噪传感器 + 方程 → 细网格时空场，并判断能不能信</span>
     </div>
-    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。有轮数预算，用完就停。</p>
+    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。也可以给它预算：最多自动补测几个传感器、最多算多久，用完就停。</p>
     <details class="more about"><summary><svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4 2l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>每种方程怎么判定、要算多久</summary>
       <div class="inner"><dl>
         <dt>热方程</dt><dd>给出可信 / 候选 / 拒答三种判定。</dd>
@@ -922,6 +954,10 @@ y2' = -y1</textarea>
       <div class="field" id="da-tol-field"><label for="da-tol">精度要求 <span id="da-tol-note">· 全时空相对 L2</span></label><input type="number" id="da-tol" value="0.1" min="0.001" max="1" step="0.01"></div>
       <div class="field" id="da-budget-field"><label for="da-budget">预算</label>
         <select id="da-budget"><option value="1">1 轮</option><option value="2">2 轮</option><option value="3" selected>3 轮</option><option value="4">4 轮</option><option value="6">6 轮</option></select></div>
+      <div class="field" id="da-more-field"><label for="da-more">自动补测</label>
+        <select id="da-more"><option value="0" selected>不自动补</option><option value="1">最多 1 个</option><option value="2">最多 2 个</option><option value="3">最多 3 个</option><option value="5">最多 5 个</option></select></div>
+      <div class="field" id="da-seconds-field"><label for="da-seconds">计算时间</label>
+        <select id="da-seconds"><option value="" selected>不限</option><option value="60">约 1 分钟</option><option value="300">约 5 分钟</option><option value="900">约 15 分钟</option></select></div>
       <button type="button" class="go" id="da-go" disabled>交给 agent 同化</button>
       <button type="button" class="plain-btn hidden" id="da-cancel">取消</button>
     </div>
@@ -2051,7 +2087,10 @@ function syncDaControls() {
     if (ecc) ecc.textContent = rb ? "偏心（挤在左侧 25%）" : two ? "偏心（挤在左下 1/4）" : "偏心（挤在前 30%）";
   }
   $("da-tol-field").classList.toggle("hidden", inv);
-  $("da-budget-field").classList.toggle("hidden", inv || (isDemo && (eq === "burgers" || eq === "kolmogorov" || DA_GENERIC.includes(eq) || DA_PLANE.includes(eq))));
+  const purse = (isDemo && $("da-more").value !== "0") || $("da-seconds").value !== "";  // v4.0.0: a budget instead of rounds
+  $("da-more-field").classList.toggle("hidden", inv || !isDemo);
+  $("da-seconds-field").classList.toggle("hidden", inv);
+  $("da-budget-field").classList.toggle("hidden", inv || purse || (isDemo && (eq === "burgers" || eq === "kolmogorov" || DA_GENERIC.includes(eq) || DA_PLANE.includes(eq))));
   $("da-go").textContent = inv ? "开始反演 α" : "交给 agent 同化";
 }
 
@@ -3116,7 +3155,8 @@ async function daRun(added = 0, prevSaved = null, restorePending = null) {
   if (da.running) return;
   da.running = true;
   play(false);
-  const body = { source: da.source, tol: $("da-tol").value, budget: Number($("da-budget").value) };
+  const body = { source: da.source, tol: $("da-tol").value, budget: Number($("da-budget").value), seconds: $("da-seconds").value,
+    sensor_budget: da.source === "demo" ? Number($("da-more").value) : 0 };
   if (da.source === "demo") {
     body.demo = { equation: $("da-eq").value, layout: $("da-layout").value, sensors: Number($("da-sensors").value),
       seed: Number($("da-seed").value), model_error: Number($("da-me").value), steady: $("da-steady").checked, told: $("da-told").value,
@@ -3156,6 +3196,8 @@ async function daRun(added = 0, prevSaved = null, restorePending = null) {
         await new Promise((res) => setTimeout(res, 450));
       }
     } else r = started;
+    const own = (r.report && r.report.budget && r.report.budget.added) || [];  // the sensors the agent added on its budget
+    if (own.length) da.added.push(...own);
     r.added = da.added.slice();
     if (!added) da.revealed = false;  // a new experiment starts blind; a re-run after a sensor keeps the reveal
     daShow(r);
@@ -3172,10 +3214,85 @@ async function daRun(added = 0, prevSaved = null, restorePending = null) {
   finally { da.running = false; da.jobId = null; $("da-go").disabled = false; $("da-cancel").classList.add("hidden"); $("da-status").classList.add("hidden"); }
 }
 
+// from data to a report ------------------------------------------------------------
+const study = { answers: [], job: null, urls: [] };
+async function studyRun() {
+  for (const id of ["study-error", "study-ask", "study-out"]) $(id).classList.add("hidden");
+  $("study-go").disabled = true;
+  $("study-cancel").disabled = false;
+  $("study-cancel").classList.remove("hidden");
+  $("study-status").textContent = "正在读描述和表格……";
+  $("study-status").classList.remove("hidden");
+  try {
+    const started = await api("/api/study", { description: $("study-text").value, csv: $("study-csv").value, answers: study.answers });
+    study.job = started.job.id;
+    let job = started.job;
+    while (job.state === "running") {
+      await new Promise((r) => setTimeout(r, 450));
+      job = await api(`/api/jobs/${study.job}`);
+      const ev = job.events && job.events[job.events.length - 1];
+      if (ev && ev.text) $("study-status").textContent = `${ev.text}（已用 ${fmt(job.elapsed, 2)} 秒）`;
+    }
+    if (job.state !== "done") throw new Error(job.error || "没有算完");
+    studyShow(job.result);
+  } catch (e) {
+    $("study-error").textContent = e.message;
+    $("study-error").classList.remove("hidden");
+  } finally {
+    study.job = null;
+    $("study-go").disabled = false;
+    $("study-cancel").classList.add("hidden");
+    $("study-status").classList.add("hidden");
+  }
+}
+function studyShow(r) {
+  if (r.unsupported) throw new Error("这个问题目前算不了：" + r.unsupported);
+  if (r.questions.length) {
+    const box = $("study-ask");
+    box.replaceChildren(el("p", {}, "开始算之前，要先问清楚："), ...r.questions.map((q, i) => {
+      const id = `study-q${i}`, list = `${id}-options`;
+      return el("div", { class: "field wide" }, el("label", { for: id }, q.question), q.why ? el("p", { class: "hint" }, q.why) : "",
+        el("input", { type: "text", id, "data-question": q.question, autocomplete: "off", ...(q.options.length ? { list } : {}) }),
+        q.options.length ? el("datalist", { id: list }, ...q.options.map((o) => el("option", { value: o }))) : "");
+    }), el("button", { type: "submit", class: "go" }, "回答并继续"));
+    box.classList.remove("hidden");
+    box.querySelector("input").focus();
+    return;
+  }
+  study.urls.forEach((u) => URL.revokeObjectURL(u));
+  const bytes = Uint8Array.from(atob(r.field), (c) => c.charCodeAt(0));
+  study.urls = [URL.createObjectURL(new Blob([r.report], { type: "text/html" })), URL.createObjectURL(new Blob([bytes]))];
+  $("study-badge").textContent = r.headline;
+  $("study-badge").className = "badge " + (r.state === "verified" ? "ok" : r.state === "candidate" ? "warn" : "bad");
+  $("study-links").replaceChildren(el("a", { href: study.urls[0], download: "report.html" }, "下载报告"), " · ",
+    el("a", { href: study.urls[1], download: "field.npz" }, "下载整个场（npz）"));
+  $("study-report").srcdoc = r.report;
+  $("study-out").classList.remove("hidden");
+}
+function setupStudy() {
+  $("study-file").addEventListener("change", async () => {
+    const file = $("study-file").files[0];
+    if (file) $("study-csv").value = await file.text();
+  });
+  for (const id of ["study-text", "study-csv", "study-file"]) $(id).addEventListener("change", () => { study.answers = []; });
+  $("study-go").addEventListener("click", () => { study.answers = []; studyRun(); });
+  $("study-ask").addEventListener("submit", (e) => {
+    e.preventDefault();
+    for (const input of $("study-ask").querySelectorAll("input")) study.answers.push({ question: input.dataset.question, answer: input.value });
+    studyRun();
+  });
+  $("study-cancel").addEventListener("click", async () => {
+    if (!study.job) return;
+    $("study-cancel").disabled = true;
+    try { await api(`/api/jobs/${study.job}/cancel`, {}); } catch (e) { /* the poll reports it */ }
+  });
+  $("study-go").disabled = false;
+}
+
 function setupAssim() {
   $("da-tab-demo").addEventListener("click", () => daSource("demo"));
   $("da-tab-data").addEventListener("click", () => daSource("data"));
-  $("da-data-inv").addEventListener("change", syncDaControls);
+  for (const id of ["da-data-inv", "da-more", "da-seconds"]) $(id).addEventListener("change", syncDaControls);
   $("da-fill-sample").addEventListener("click", () => {
     $("da-problem").value = JSON.stringify({ problem: { kind: "heat", domain: [[0, 1]], t_final: 0.5,
       coefficients: { alpha: 0.05 }, initial: "sin(pi*x)", boundary_value: "0" }, lf: { coefficients: { alpha: 0.08 } } }, null, 2);
@@ -3306,6 +3423,7 @@ async function init() {
   if (info.examples.length) { $("preset").value = info.examples[0].name; $("preset").dispatchEvent(new Event("change")); }
   else updateEquation();
   setupChat();
+  setupStudy();
   setupAssim();
   loadStats();
   loadExplore();

@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>同化报告</title>
+<style>
+:root {
+  --ink: #15171c; --muted: #4a4f5c; --faint: #5f6576; --line: #e2e5ec; --soft: #f5f7fb; --accent: #1d5fa8;
+  --ok: #17643f; --ok-soft: #e4f1ea; --warn: #7a4d00; --warn-soft: #f8eed9; --bad: #b42318; --bad-soft: #fae8e6;
+  --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: #fff; color: var(--ink); font: 16px/1.7 var(--sans); }
+main { max-width: 860px; margin: 0 auto; padding: 48px 24px 80px; }
+h1 { font-size: 30px; line-height: 1.3; margin: 0 0 6px; text-wrap: balance; }
+h2 { font-size: 20px; margin: 44px 0 12px; }
+p { margin: 0 0 12px; max-width: 42em; }
+.meta { color: var(--faint); font-size: 14px; }
+.verdict { margin: 26px 0 8px; padding: 18px 20px; border-radius: 12px; display: grid; grid-template-columns: 28px 1fr; gap: 14px; }
+.verdict svg { width: 28px; height: 28px; margin-top: 2px; }
+.verdict b { font-size: 20px; line-height: 1.4; display: block; }
+.verdict p { margin: 2px 0 0; color: var(--ink); }
+.verified { background: var(--ok-soft); color: var(--ok); } .candidate { background: var(--warn-soft); color: var(--warn); }
+.unverified { background: var(--bad-soft); color: var(--bad); }
+.bar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; margin: 0 0 12px; font-size: 14px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { font: inherit; border: 0; background: #fff; color: var(--muted); padding: 6px 14px; min-height: 36px; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+.seg button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.time { display: flex; align-items: center; gap: 10px; flex: 1 1 260px; }
+.time input { flex: 1; accent-color: var(--accent); min-width: 120px; }
+.time output { font-variant-numeric: tabular-nums; min-width: 8em; }
+figure { margin: 0 0 22px; position: relative; }
+figure svg, figure canvas { display: block; width: 100%; }
+figcaption { font-size: 14px; color: var(--muted); margin-top: 6px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 14px; color: var(--muted); align-items: center; margin-top: 8px; }
+.legend i { display: inline-block; vertical-align: middle; margin-right: 6px; }
+.ramp { width: 140px; height: 10px; border-radius: 3px; }
+.tip { position: absolute; pointer-events: none; background: #15171c; color: #fff; font-size: 13px; line-height: 1.5; padding: 6px 10px; border-radius: 6px; white-space: nowrap; display: none; font-variant-numeric: tabular-nums; z-index: 2; }
+table { border-collapse: collapse; width: 100%; font-size: 15px; }
+th, td { text-align: left; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; color: var(--muted); white-space: nowrap; width: 8em; }
+td { overflow-wrap: anywhere; }
+code { font-family: var(--mono); font-size: 14px; }
+.scroll { overflow-x: auto; max-height: 340px; }
+.scroll th { width: auto; }
+.scroll td { font-variant-numeric: tabular-nums; }
+ul { margin: 0; padding-left: 1.2em; } li { margin: 4px 0; max-width: 42em; }
+details { margin: 10px 0; } summary { cursor: pointer; color: var(--accent); }
+.note { border-top: 1px solid var(--line); margin-top: 48px; padding-top: 16px; color: var(--faint); font-size: 14px; }
+@media (max-width: 560px) { main { padding: 28px 16px 60px; } h1 { font-size: 25px; } th { white-space: normal; width: 6em; } }
+@media print { main { max-width: none; padding: 0; } .bar .seg, .time input, details { display: none; } h2, figure { break-inside: avoid; } }
+</style>
+</head>
+<body>
+<main id="page"></main>
+<script>
+"use strict";
+const D = /*DATA*/null;
+const BLUE = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0f3f82"];
+const TWO = ["#1757ac", "#338ced", "#9dc8f7", "#efefef", "#f2aaa4", "#e0574c", "#a81f16"];
+const ORANGE = ["#fdeadb", "#f9caa5", "#f3a56b", "#e67f35", "#c26016", "#97470b", "#6b3005"];
+const SVG = "http://www.w3.org/2000/svg";
+const el = (tag, attrs = {}, ...kids) => {
+  const node = tag.startsWith("svg:") ? document.createElementNS(SVG, tag.slice(4)) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) k === "text" ? node.textContent = v : node.setAttribute(k, v);
+  node.append(...kids.filter((k) => k !== null && k !== undefined));
+  return node;
+};
+const num = (v, d = 4) => v === null || v === undefined ? "–" : Number(v.toPrecision(d)).toString();
+const withUnit = (v, u, d) => num(v, d) + (u ? " " + u : "");
+const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+function color(stops, s) {
+  const at = Math.min(Math.max(s, 0), 1) * (stops.length - 1), i = Math.min(Math.floor(at), stops.length - 2), f = at - i;
+  const a = stops[i], b = stops[i + 1];
+  return a.map((v, k) => v + f * (b[k] - v));
+}
+const RAMPS = { blue: BLUE.map(rgb), two: TWO.map(rgb), orange: ORANGE.map(rgb) };
+function unpack(text) {
+  const raw = atob(text), out = new Uint16Array(raw.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = raw.charCodeAt(2 * i) | raw.charCodeAt(2 * i + 1) << 8;
+  return out;
+}
+for (const f of D.fields) { f.q = unpack(f.data); f.s = f.std ? unpack(f.std) : null; f.per = f.x.length * (f.y ? f.y.length : 1); }
+const valueAt = (f, k, std) => std ? f.s[k] / 65535 * f.std_hi : f.lo + f.q[k] / 65535 * ((f.hi - f.lo) || 1);
+function ticks(a, b, want) {
+  const raw = (b - a) / want, mag = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw);
+  const out = [];
+  for (let v = Math.ceil(a / step - 1e-9) * step; v <= b + 1e-9 * step; v += step) out.push(Math.abs(v) < step * 1e-9 ? 0 : v);
+  return out;
+}
+const label = (name, unit) => unit ? `${name}（${unit}）` : name;
+const nearest = (list, v) => list.reduce((best, w, i) => Math.abs(w - v) < Math.abs(list[best] - v) ? i : best, 0);
+
+function frame(width, height, pad, xr, yr, xname, yname) {
+  const svg = el("svg:svg", { viewBox: `0 0 ${width} ${height}`, role: "img" });
+  const px = (v) => pad.l + (v - xr[0]) / (xr[1] - xr[0]) * (width - pad.l - pad.r);
+  const py = (v) => height - pad.b - (v - yr[0]) / (yr[1] - yr[0]) * (height - pad.t - pad.b);
+  const axes = el("svg:g", { "font-size": 13, fill: "#5f6576" });
+  for (const v of ticks(xr[0], xr[1], 6)) axes.append(el("svg:text", { x: px(v), y: height - pad.b + 18, "text-anchor": "middle", text: num(v) }));
+  for (const v of ticks(yr[0], yr[1], Math.max(2, Math.round((height - pad.t - pad.b) / 55)))) {
+    axes.append(el("svg:text", { x: pad.l - 8, y: py(v) + 4, "text-anchor": "end", text: num(v) }));
+  }
+  axes.append(el("svg:text", { x: width - pad.r, y: height - 6, "text-anchor": "end", text: xname }));
+  axes.append(el("svg:text", { x: 2, y: 13, text: yname }));
+  return { svg, px, py, axes, inv: (x) => xr[0] + (x - pad.l) / (width - pad.l - pad.r) * (xr[1] - xr[0]),
+           invY: (y) => yr[0] + (height - pad.b - y) / (height - pad.t - pad.b) * (yr[1] - yr[0]) };
+}
+function image(f, offset, rows, std) {
+  const w = f.x.length, canvas = el("canvas", { width: w, height: rows }), ctx = canvas.getContext("2d"), img = ctx.createImageData(w, rows);
+  const stops = std ? RAMPS.orange : f.signed ? RAMPS.two : RAMPS.blue, q = std ? f.s : f.q;
+  for (let j = 0; j < rows; j++) for (let i = 0; i < w; i++) {
+    const c = color(stops, q[offset + j * w + i] / 65535), at = 4 * ((rows - 1 - j) * w + i);
+    img.data[at] = c[0]; img.data[at + 1] = c[1]; img.data[at + 2] = c[2]; img.data[at + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return canvas.toDataURL();
+}
+function hover(figure, svg, read) {
+  const tip = el("div", { class: "tip" });
+  figure.append(tip);
+  svg.addEventListener("pointermove", (e) => {
+    const box = svg.getBoundingClientRect(), scale = svg.viewBox.baseVal.width / box.width;
+    const text = read((e.clientX - box.left) * scale, (e.clientY - box.top) * scale);
+    tip.style.display = text ? "block" : "none";
+    if (!text) return;
+    tip.replaceChildren(...text.map((t) => el("div", { text: t })));
+    const x = e.clientX - box.left, wide = tip.offsetWidth;
+    tip.style.left = Math.max(0, Math.min(x + 14, box.width - wide)) + "px";
+    tip.style.top = (e.clientY - box.top + 16) + "px";
+  });
+  svg.addEventListener("pointerleave", () => { tip.style.display = "none"; });
+}
+const dot = (x, y) => el("svg:circle", { cx: x, cy: y, r: 3.5, fill: "#15171c", stroke: "#fff", "stroke-width": 1.5 });
+const wanted = (x, y) => el("svg:path", { d: `M${x} ${y - 9}L${x + 9} ${y}L${x} ${y + 9}L${x - 9} ${y}Z`, fill: "#fff", stroke: "#15171c", "stroke-width": 2.5 });
+
+function legend(f, std, flat) {
+  const stops = std ? ORANGE : f.signed ? TWO : BLUE, lo = std ? 0 : f.lo, hi = std ? f.std_hi : f.hi;
+  const row = el("div", { class: "legend" }, el("span", { text: withUnit(lo, f.unit, 3) }),
+    el("i", { class: "ramp", style: `background:linear-gradient(90deg,${stops.join(",")});margin:0` }), el("span", { text: withUnit(hi, f.unit, 3) }));
+  row.append(el("span", {}, el("i", { style: "width:9px;height:9px;border-radius:50%;background:#15171c" }), flat ? "传感器" : "读数的位置和时刻"));
+  if (D.advice && flat) row.append(el("span", {}, el("i", { style: "width:10px;height:10px;border:2px solid #15171c;transform:rotate(45deg)" }), "建议补测的位置"));
+  return row;
+}
+function plane(f, k, std) {  // one time of a 2-D field
+  const [ax, bx] = D.domain[0], [ay, by] = D.domain[1], W = 800, pad = { l: 56, r: 12, t: 24, b: 40 };
+  const H = Math.min(620, Math.max(150, (W - pad.l - pad.r) * (by - ay) / (bx - ax)) + pad.t + pad.b);
+  const g = frame(W, H, pad, [ax, bx], [ay, by], label("x", D.x_unit), label("y", D.x_unit)), fig = el("figure");
+  const xr = f.x.length > 1 ? f.x[1] - f.x[0] : 0;
+  const left = g.px(f.x[0]), right = g.px(Math.min(bx, f.x[f.x.length - 1] + xr)), top = g.py(f.y[f.y.length - 1]), bottom = g.py(f.y[0]);
+  g.svg.append(el("svg:image", { href: image(f, k * f.per, f.y.length, std), x: left, y: top, width: right - left, height: bottom - top, preserveAspectRatio: "none" }), g.axes);
+  for (const s of D.sensors) g.svg.append(dot(g.px(s[0]), g.py(s[1])));
+  if (D.advice) g.svg.append(wanted(g.px(D.advice.x), g.py(D.advice.y)));
+  g.svg.setAttribute("aria-label", `${f.name} 在 t = ${num(f.t[k])} 的分布`);
+  fig.append(g.svg);
+  hover(fig, g.svg, (x, y) => {
+    const vx = g.inv(x), vy = g.invY(y);
+    if (vx < ax || vx > bx || vy < ay || vy > by) return null;
+    const at = k * f.per + nearest(f.y, vy) * f.x.length + nearest(f.x, vx);
+    return [`x = ${num(vx, 3)}，y = ${num(vy, 3)}`, `${f.name} = ${withUnit(valueAt(f, at), f.unit)}`, ...(f.s ? [`标准差 ${withUnit(valueAt(f, at, true), f.unit, 2)}`] : [])];
+  });
+  fig.append(legend(f, std, true));
+  return fig;
+}
+function history(f, std, onPick) {  // a 1-D field over x and t
+  const W = 800, H = 330, pad = { l: 56, r: 12, t: 24, b: 40 }, T = [f.t[0], f.t[f.t.length - 1]], X = D.domain[0];
+  const g = frame(W, H, pad, X, T, label("x", D.x_unit), label("t", D.t_unit)), fig = el("figure");
+  g.svg.append(el("svg:image", { href: image(f, 0, f.t.length, std), x: g.px(f.x[0]), y: g.py(T[1]), width: g.px(f.x[f.x.length - 1]) - g.px(f.x[0]), height: g.py(T[0]) - g.py(T[1]), preserveAspectRatio: "none" }), g.axes);
+  const step = Math.max(1, Math.ceil(D.points.length / 1500));
+  for (let i = 0; i < D.points.length; i += step) g.svg.append(el("svg:circle", { cx: g.px(D.points[i][0]), cy: g.py(D.points[i][1]), r: 2.2, fill: "#15171c", stroke: "#fff", "stroke-width": .8 }));
+  const line = el("svg:line", { x1: pad.l, x2: W - pad.r, stroke: "#15171c", "stroke-width": 1.5, "stroke-dasharray": "5 4" });
+  g.svg.append(line);
+  g.svg.setAttribute("aria-label", `${f.name} 随位置和时间的变化`);
+  fig.append(g.svg);
+  hover(fig, g.svg, (x, y) => {
+    const vx = g.inv(x), vt = g.invY(y);
+    if (vx < X[0] || vx > X[1] || vt < T[0] || vt > T[1]) return null;
+    const at = nearest(f.t, vt) * f.per + nearest(f.x, vx);
+    return [`x = ${num(vx, 3)}，t = ${num(vt, 3)}`, `${f.name} = ${withUnit(valueAt(f, at), f.unit)}`, ...(f.s ? [`标准差 ${withUnit(valueAt(f, at, true), f.unit, 2)}`] : [])];
+  });
+  g.svg.addEventListener("click", (e) => { const box = g.svg.getBoundingClientRect(); onPick(nearest(f.t, g.invY((e.clientY - box.top) * H / box.height))); });
+  fig.append(legend(f, std, false));
+  return { fig, mark: (k) => { line.setAttribute("y1", g.py(f.t[k])); line.setAttribute("y2", g.py(f.t[k])); } };
+}
+function profile(f, k) {  // one time of a 1-D field with its band
+  const W = 800, H = 300, pad = { l: 56, r: 12, t: 24, b: 40 }, n = f.x.length, v = [], s = [];
+  for (let i = 0; i < n; i++) { v.push(valueAt(f, k * n + i)); s.push(f.s ? 2 * valueAt(f, k * n + i, true) : 0); }
+  let lo = f.lo - .05 * (f.hi - f.lo), hi = f.hi + .05 * (f.hi - f.lo);
+  const gap = f.t.length > 1 ? (f.t[f.t.length - 1] - f.t[0]) / f.t.length : 1;
+  const close = D.points.filter((p) => Math.abs(p[1] - f.t[k]) <= .75 * gap);
+  for (let i = 0; i < n; i++) { lo = Math.min(lo, v[i] - s[i]); hi = Math.max(hi, v[i] + s[i]); }
+  for (const p of close) { lo = Math.min(lo, p[2]); hi = Math.max(hi, p[2]); }
+  if (!(hi > lo)) { lo -= 1; hi += 1; }
+  const g = frame(W, H, pad, D.domain[0], [lo, hi], label("x", D.x_unit), label(f.name, f.unit)), fig = el("figure");
+  for (const t of ticks(lo, hi, 4)) g.svg.append(el("svg:line", { x1: pad.l, x2: W - pad.r, y1: g.py(t), y2: g.py(t), stroke: "#e2e5ec" }));
+  const path = (h) => f.x.map((x, i) => `${i ? "L" : "M"}${g.px(x).toFixed(1)} ${g.py(h(i)).toFixed(1)}`).join("");
+  if (f.s) g.svg.append(el("svg:path", { d: path((i) => v[i] + s[i]) + f.x.map((_, j) => { const i = n - 1 - j; return `L${g.px(f.x[i]).toFixed(1)} ${g.py(v[i] - s[i]).toFixed(1)}`; }).join("") + "Z", fill: "#cce3fd" }));
+  g.svg.append(el("svg:path", { d: path((i) => v[i]), fill: "none", stroke: "#1b64be", "stroke-width": 2, "stroke-linejoin": "round" }), g.axes);
+  for (const p of close) g.svg.append(dot(g.px(p[0]), g.py(p[2])));
+  if (D.advice) g.svg.append(wanted(g.px(D.advice.x), H - pad.b));
+  const cross = el("svg:line", { y1: pad.t, y2: H - pad.b, stroke: "#5f6576", visibility: "hidden" });
+  g.svg.append(cross);
+  g.svg.setAttribute("aria-label", `${f.name} 在 t = ${num(f.t[k])} 沿 x 的分布`);
+  fig.append(g.svg);
+  hover(fig, g.svg, (x) => {
+    const vx = g.inv(x), inside = vx >= D.domain[0][0] && vx <= D.domain[0][1];
+    cross.setAttribute("visibility", inside ? "visible" : "hidden");
+    if (!inside) return null;
+    const i = nearest(f.x, vx); cross.setAttribute("x1", g.px(f.x[i])); cross.setAttribute("x2", g.px(f.x[i]));
+    return [`x = ${num(f.x[i], 3)}`, `${f.name} = ${withUnit(v[i], f.unit)}` + (f.s ? ` ± ${num(s[i], 2)}` : "")];
+  });
+  g.svg.addEventListener("pointerleave", () => cross.setAttribute("visibility", "hidden"));
+  fig.append(el("div", { class: "legend" }, el("span", {}, el("i", { style: "width:18px;height:2px;background:#1b64be" }), "重构的场"),
+    f.s ? el("span", {}, el("i", { style: "width:18px;height:10px;background:#cce3fd" }), "± 2 倍标准差") : null,
+    el("span", {}, el("i", { style: "width:9px;height:9px;border-radius:50%;background:#15171c" }), "这个时刻附近的读数"),
+    D.advice ? el("span", {}, el("i", { style: "width:10px;height:10px;border:2px solid #15171c;transform:rotate(45deg)" }), "建议补测的位置") : null));
+  return fig;
+}
+function values(f, k) {  // the numbers behind the picture
+  const box = el("details", {}, el("summary", { text: "看数字" })), cols = 9, xs = f.x.length;
+  const pick = (n, m) => Array.from({ length: Math.min(n, m) }, (_, i) => Math.round(i * (n - 1) / Math.max(1, Math.min(n, m) - 1)));
+  const xi = pick(xs, cols), rows = f.y ? pick(f.y.length, 9).reverse() : pick(f.t.length, 9);
+  const table = el("table", {}, el("tr", {}, el("th", { text: (f.y ? "y" : "t") + " \\ x" }), ...xi.map((i) => el("th", { text: num(f.x[i], 3) }))));
+  for (const j of rows) table.append(el("tr", {}, el("th", { text: num((f.y || f.t)[j], 3) }), ...xi.map((i) => el("td", { text: num(valueAt(f, (f.y ? k * f.per : 0) + j * xs + i), 3) }))));
+  box.append(el("div", { class: "scroll" }, table));
+  return box;
+}
+
+function explorer() {
+  const box = el("div"), bar = el("div", { class: "bar" }), view = el("div");
+  let f = D.fields.find((g) => g.name === D.observed) || D.fields[0], std = false, k = f.t.length - 1;
+  const names = el("span", { class: "seg", role: "group", "aria-label": "看哪个量" }), what = el("span", { class: "seg", role: "group", "aria-label": "看数值还是不确定度" });
+  const slider = el("input", { type: "range", min: 0, max: f.t.length - 1, value: k, "aria-label": "时刻" }), out = el("output");
+  const same = D.fields.every((g) => g.t.length === f.t.length);
+  let past = null;
+  const button = (text, on, go) => { const b = el("button", { type: "button", text, "aria-pressed": on }); b.addEventListener("click", go); return b; };
+  function controls() {
+    names.replaceChildren(...D.fields.map((g) => button(g.meaning ? `${g.name} ${g.meaning}` : g.name, g === f, () => { f = g; if (!same) k = g.t.length - 1; slider.max = g.t.length - 1; draw(); })));
+    what.replaceChildren(button("数值", !std, () => { std = false; draw(); }), button("不确定度", std, () => { std = true; draw(); }));
+    bar.replaceChildren(...(D.fields.length > 1 ? [names] : []), ...(D.fields.some((g) => g.s) ? [what] : []), el("label", { class: "time" }, "时刻", slider, out));
+  }
+  function moment() {
+    out.textContent = "t = " + withUnit(f.t[k], D.t_unit);
+    slider.value = k;
+    if (f.y) return view.replaceChildren(plane(f, k, std && !!f.s), values(f, k));
+    past.mark(k);
+    view.replaceChildren(past.fig, profile(f, k), values(f, k));
+  }
+  function draw() { controls(); if (!f.y) past = history(f, std && !!f.s, (j) => { k = j; moment(); }); moment(); }
+  slider.addEventListener("input", () => { k = Number(slider.value); moment(); });
+  draw();
+  box.append(bar, view);
+  return box;
+}
+
+const ICON = { verified: "M5 14.5 11 20 23 8", candidate: "M14 6v10M14 21v.5", unverified: "M8 8 20 20M20 8 8 20" };
+const list = (items) => el("ul", {}, ...items.map((t) => el("li", { text: t })));
+const row = (name, value) => value ? el("tr", {}, el("th", { text: name }), value instanceof Node ? el("td", {}, value) : el("td", { text: value })) : null;
+const page = document.getElementById("page");
+document.title = D.title + " · 同化报告";
+const span = (i) => `${num(D.domain[i][0])} 到 ${withUnit(D.domain[i][1], D.x_unit)}`;
+page.append(
+  el("h1", { text: D.title }),
+  el("div", { class: "meta", text: `${D.sensors.length} 个传感器，${D.readings} 个 ${D.observed} 的读数。${D.origin}。` }),
+  el("div", { class: "verdict " + D.state }, el("svg:svg", { viewBox: "0 0 28 28", "aria-hidden": "true" }, el("svg:circle", { cx: 14, cy: 14, r: 13, fill: "none", stroke: "currentColor", "stroke-width": 2 }), el("svg:path", { d: ICON[D.state] || ICON.candidate, fill: "none", stroke: "currentColor", "stroke-width": 2.5, "stroke-linecap": "round" })),
+    el("div", {}, el("b", { text: D.headline }), el("p", { text: D.meaning }), D.window ? el("p", { text: "判定的时间范围：" + D.window }) : null)));
+if (D.advice) {
+  const where = D.advice.y === null ? `x = ${withUnit(D.advice.x, D.x_unit)}` : `(x, y) = (${num(D.advice.x)}, ${num(D.advice.y)})${D.x_unit ? " " + D.x_unit : ""}`;
+  const helps = D.advice.after ? `，预计误差估计从 ${num(D.advice.before, 2)} 降到 ${num(D.advice.after, 2)}` : "";
+  page.append(el("h2", { text: "下一步" }), el("p", { text: `最值得补的传感器在 ${where}${helps}。${D.advice.why ? "理由：" + D.advice.why + "。" : ""}` }));
+}
+page.append(el("h2", { text: "重构出来的场" }), explorer());
+if (D.estimates.length) page.append(el("h2", { text: "由读数定出来的系数" }), list(D.estimates));
+page.append(el("h2", { text: "为什么这样判" }), list(D.reasons));
+page.append(el("h2", { text: "算的是什么" }), el("table", {},
+  row("你的描述", D.description), ...D.answers.map((a) => row("问：" + a.question, a.answer)),
+  row("方程", el("code", { text: D.equation })),
+  row("系数", D.coefficients.map((c) => `${c.name} = ${num(c.value, 6)}` + (c.unknown ? "（未知，由读数估计；这是估计结果或初猜）" : c.stated ? `（你给的是 ${c.stated}）` : "")).join("；")),
+  row("区域", `x 从 ${span(0)}` + (D.domain[1] ? `，y 从 ${span(1)}` : "")), row("时间", `0 到 ${withUnit(D.t_final, D.t_unit)}`),
+  row("边界", D.boundary), row("初始猜测", D.initial), row("读数噪声", `标准差 ${withUnit(D.noise, (D.fields.find((f) => f.name === D.observed) || {}).unit, 3)}`),
+  row("换算", D.conversions.length ? list(D.conversions) : ""), row("假设", D.assumptions.length ? list(D.assumptions) : "")));
+page.append(el("h2", { text: "怎么读这份报告" }), list([
+  "判定只用读数和方程，没有拿真值核对过。「可信」表示留出的传感器、不确定度、求解器误差这几项检查都通过，不是保证。",
+  "方程、系数和假设由大模型根据你的描述填写，单位换算和量纲由程序核对。上面这张表如果有一项不对，结论就不成立。",
+  "误差估计是整个场的相对误差（均方根），个别位置可以更大：看图里的不确定度。"]));
+page.append(el("div", { class: "note", text: `pde-agent ${D.version}，${D.made}，计算用时 ${num(D.runtime, 3)} 秒。` }));
+</script>
+</body>
+</html>

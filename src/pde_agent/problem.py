@@ -25,7 +25,8 @@ import sympy as sp
 
 X, Y, T = sp.symbols("x y t", real=True)
 
-BOUNDARY_KINDS = ("dirichlet", "periodic", "channel",  # channel: periodic in x, walls in y (v3.2.0)
+BOUNDARY_KINDS = ("dirichlet", "periodic", "channel",  # channel: periodic in x, walls in y (v3.2.0, "box")
+                  "box",  # 2-D: conditions on the sides, see PDEProblem.walls (v4.0.0)
                   "neumann", "robin")  # 1-D only: u_n = g, u_n + k u = g with u_n along the outward normal (v3.12.0)
 
 # sympify is an eval, so expressions are restricted to arithmetic on numbers
@@ -95,6 +96,18 @@ def lambdify_field(expr: sp.Expr) -> Field:
         return np.broadcast_to(np.asarray(raw(x, y, t), dtype=float), shape).copy()
 
     return evaluate
+
+
+def wall_condition(text: str, coefficients: dict[str, float] | None = None) -> tuple[str, float]:
+    """A condition on a wall (v4.0.0): ``"1"`` or ``"value 1"`` holds the field at a value, ``"flux 0"`` holds its
+    derivative along +y (0 = insulated)."""
+    word, _, tail = str(text).strip().partition(" ")
+    kind, body = (word, tail) if word in ("value", "flux") else ("value", str(text))
+    expr = parse_expr(body, coefficients)
+    value = None if expr.free_symbols else float(expr)
+    if value is None or not math.isfinite(value):
+        raise ValueError(f"a wall condition must be a constant: {text!r}")
+    return kind, value
 
 
 def _as_values(data: Any, what: str) -> tuple[float, ...]:
@@ -181,6 +194,12 @@ class PDEProblem:
     ``neumann`` (-u_x at the left end, u_x at the right end), of u_n + k u for ``robin`` with ``robin = (k at the
     left end, k at the right end)``.
 
+    ``box`` (2-D, v4.0.0): ``walls`` gives the conditions on the sides, ``{"x": (left, right), "y": (bottom, top)}``; a
+    direction it does not name is periodic.
+
+    ``channel`` (2-D): periodic in x, walls at the bottom and the top; ``walls`` gives every field's condition on them
+    (``wall_condition``). A velocity ``u``, ``v`` does not slip.
+
     With several ``components`` in 2-D (v3.13.0) ``equation`` and ``initial`` hold one part per component, separated by
     semicolons.
 
@@ -206,6 +225,7 @@ class PDEProblem:
     initial_x: tuple[float, ...] | None = None
     components: tuple[str, ...] | None = None  # a multi-field problem's unknowns, e.g. ("b", "u", "v", "p")
     robin: tuple[float, float] | None = None  # k of u_n + k u = g at the two ends (boundary "robin")
+    walls: dict[str, tuple[str, str]] | None = None  # channel: field -> (bottom, top); box: axis -> its two ends
     _exprs: dict[str, sp.Expr] = field(default_factory=dict, init=False, repr=False, compare=False)
     _fields: dict[str, Field] = field(default_factory=dict, init=False, repr=False, compare=False)
     _view: PDEProblem | None = field(default=None, init=False, repr=False, compare=False)
@@ -236,6 +256,10 @@ class PDEProblem:
                 raise ValueError("the robin factors k must be finite and not negative (a negative one feeds the solution)")
         elif self.robin is not None:
             raise ValueError("robin factors go with a robin boundary only")
+        if self.walls is not None:
+            self._check_walls()
+        elif self.boundary == "box":
+            raise ValueError('a box needs walls: {"x": [left, right], "y": [bottom, top]} (leave out a periodic direction)')
         if self.components is not None:
             if isinstance(self.components, str):
                 raise ValueError("components must be a sequence of field names, not a string")
@@ -288,6 +312,24 @@ class PDEProblem:
         exact = self._exprs.get("exact")
         if exact is not None and self.t_final is None and T in exact.free_symbols:
             raise ValueError("a steady problem cannot have a time-dependent exact solution")
+
+    def _check_walls(self) -> None:
+        if self.boundary not in ("channel", "box") or self.dim != 2:
+            raise ValueError("walls go with a 2-D channel (periodic in x, walls at the bottom and the top) or box only")
+        if not isinstance(self.walls, dict):
+            raise ValueError("walls must map a field to its conditions at the bottom and at the top")
+        clean = {}
+        for name, pair in self.walls.items():
+            if name not in (("x", "y") if self.boundary == "box" else self.components or ("u",)):
+                raise ValueError(f"walls name an unknown field {name!r}")
+            if isinstance(pair, str) or len(pair) != 2:
+                raise ValueError(f"walls[{name!r}] needs two conditions: [bottom, top]")
+            clean[name] = tuple(str(c).strip() for c in pair)
+            for text in clean[name]:
+                wall_condition(text, {k: float(v) for k, v in (self.coefficients or {}).items()})
+        if self.boundary == "box" and not clean:
+            raise ValueError('a box needs walls on at least one axis; without any it is boundary = "periodic"')
+        self.walls = clean
 
     def _plane_initial(self) -> None:
         """2-D array data (v3.13.0): ``values[y][x]``, or ``values[component][y][x]``, on equally spaced nodes that
@@ -483,6 +525,10 @@ class PDEProblem:
             data.pop("robin")
         else:
             data["robin"] = list(self.robin)
+        if self.walls is None:
+            data.pop("walls")
+        else:
+            data["walls"] = {name: list(pair) for name, pair in self.walls.items()}
         return data
 
     @classmethod

@@ -7,12 +7,14 @@ and the page must not be a way for others to run things here.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
 import re
 import threading
 import webbrowser
+from dataclasses import replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -46,6 +48,7 @@ class RequestError(Exception):
     def __init__(self, message: str, status: HTTPStatus = HTTPStatus.BAD_REQUEST):
         super().__init__(message)
         self.status = status
+        self.public = message  # a job shows it as it is
 
 
 GENERIC_DEMOS = ("advection", "wave", "convection_diffusion", "fisher_kpp")
@@ -821,6 +824,58 @@ class AppState:
         except Busy as exc:
             raise RequestError("正在求解另一道题：等它完成，或者先点“取消”", HTTPStatus.CONFLICT) from exc
 
+    # from data to a report (v4.0.0) -------------------------------------------------
+    def study(self, payload: dict) -> dict:
+        """A description and a CSV text; the job's result is ``{"questions": [...]}`` or ``{"report": html, ...}``."""
+        description, table = str(payload.get("description") or "").strip(), str(payload.get("csv") or "")
+        if not description:
+            raise RequestError("请先用一两句话描述这是什么系统")
+        if not table.strip():
+            raise RequestError("请选一个 CSV 文件，或者把读数粘贴进来")
+        answers = payload.get("answers") or []
+        if not isinstance(answers, list) or len(answers) > 30 or not all(
+                isinstance(a, dict) and isinstance(a.get("question"), str) and isinstance(a.get("answer"), str) for a in answers):
+            raise RequestError("回答的格式不对")
+        pairs = [(a["question"], a["answer"].strip() or "不知道") for a in answers]
+        try:
+            limit = float(payload.get("seconds") or 1800)
+        except (TypeError, ValueError) as exc:
+            raise RequestError("时间上限必须是数字") from exc
+        if not 10 <= limit <= 6 * 3600:
+            raise RequestError("时间上限要在 10 秒到 6 小时之间")
+        brain = self._brain_or_error()
+        try:
+            job = self.jobs.start_inline("study", lambda progress: self._study(brain, description, table, pairs, limit,
+                                                                               progress), limit + 120)
+        except Busy as exc:
+            raise RequestError("正在运行另一个任务：等它完成，或者先点“取消”", HTTPStatus.CONFLICT) from exc
+        return {"job": job.to_dict()}
+
+    def _study(self, brain, description: str, table: str, answers: list, limit: float, progress) -> dict:
+        from .report import field_npz, headline, render
+        from .study import run_study
+
+        if not self._da_lock.acquire(blocking=False):
+            raise RequestError("正在同化另一道题：等它完成再试", HTTPStatus.CONFLICT)
+        before = self.agent.progress, self.agent.brain
+        self.agent.progress, self.agent.brain = progress, brain
+        try:
+            plan = self.agent.study(description, table, answers)
+            if not plan.ready:
+                return {"plan": plan.to_dict(), "questions": [q.to_dict() for q in plan.questions],
+                        "unsupported": plan.unsupported}
+            report = run_study(plan, self.agent, limit)
+            return {"plan": plan.to_dict(), "questions": [], "unsupported": "", "state": report.state,
+                    "headline": headline(report, plan)[0], "report": render(plan, report, answers),
+                    "field": base64.b64encode(field_npz(report)).decode()}
+        except LLMError as exc:
+            raise RequestError(self._llm_message(exc), HTTPStatus.BAD_GATEWAY) from exc
+        except (ValueError, FloatingPointError) as exc:
+            raise RequestError(f"没有算成：{exc}") from exc
+        finally:
+            self.agent.progress, self.agent.brain = before
+            self._da_lock.release()
+
     # sparse-data assimilation ------------------------------------------------------
     def assimilate(self, payload: dict) -> dict:
         """The 稀疏同化 tab: a built-in exam (hidden truth) or the user's problem + CSV, handed to the agent.
@@ -941,6 +996,7 @@ class AppState:
                 unknown = _words(payload.get("unknown"), r"[\s,，、;；]+", "未知系数", 3)
                 rivals = _words(payload.get("candidates"), r"[\r\n]+", "候选方程", 6)
             comparison = None
+            purse = self._da_purse(payload, is_demo)
             try:
                 if rivals and problem.dim != 1:
                     raise ValueError("候选方程比较目前只支持一维方程")
@@ -949,7 +1005,22 @@ class AppState:
 
                     self.agent._emit("equation", f"用同一组读数比较 {len(rivals)} 个候选方程……")
                     comparison = compare_equations(self.agent.equations.complete(problem), obs, rivals).to_dict()
-                if is_demo and problem.kind in SKILL_DEMOS:
+                if purse is not None:
+                    from .da_budget import assimilate_on_budget, demo_measure
+
+                    def run(readings, given):
+                        if is_demo and problem.kind in SKILL_DEMOS:
+                            return self._assimilate_exam_skill(replace(case, obs=readings), tol, given, unknown)
+                        return self.agent.assimilate(problem, readings, tol, budget, lf_coefficients, given,
+                                                     learn=bool(payload.get("learn")) and not is_demo, unknown=unknown or None)
+
+                    done = assimilate_on_budget(problem, obs, tol, purse,
+                                                demo_measure(case, len(payload.get("added") or []))
+                                                if purse.sensors else None,
+                                                lf_coefficients, options, memory=self.agent.da_memory,
+                                                emit=self.agent._emit, runner=run)
+                    report, obs = done.as_report(problem, tol), done.obs
+                elif is_demo and problem.kind in SKILL_DEMOS:
                     report = self._assimilate_exam_skill(case, tol, options, unknown)
                 else:
                     report = self.agent.assimilate(problem, obs, tol, budget, lf_coefficients, options,
@@ -982,6 +1053,26 @@ class AppState:
         return assimilate_with_agent(case.problem, case.obs, tol, lf_coefficients=case.lf_coefficients, options=options,
                                      memory=self.agent.da_memory, emit=self.agent._emit, registry=registry,
                                      time_order=case.time_order, equations=equations, unknown=unknown or None)
+
+    @staticmethod
+    def _da_purse(payload: dict, is_demo: bool):
+        """v4.0.0: the budget of seconds and sensors the page asks for, or None (the fixed rounds of before)."""
+        from .da_budget import Budget
+
+        try:
+            seconds = float(payload["seconds"]) if payload.get("seconds") not in (None, "", 0) else None
+            sensors = int(payload.get("sensor_budget") or 0)
+        except (TypeError, ValueError) as exc:
+            raise RequestError("计算时间和补测个数必须是数字") from exc
+        if seconds is None and not sensors:
+            return None
+        if seconds is not None and not 1 <= seconds <= 3600:
+            raise RequestError("计算时间在 1 到 3600 秒之间")
+        if not 0 <= sensors <= 8:
+            raise RequestError("自动补测 0 到 8 个")
+        if sensors and not is_demo:
+            raise RequestError("自己的数据读不到新传感器：agent 只能建议位置，不能自动补测")
+        return Budget(seconds, sensors)
 
     @staticmethod
     def _da_tol(payload: dict) -> float | None:
@@ -1383,7 +1474,7 @@ def make_handler(state: AppState):
                       "/api/preview": state.preview, "/api/chat": state.chat,
                       "/api/cloud": state.save_cloud, "/api/cloud/sync": state.sync_cloud,
                       "/api/explore": state.explore, "/api/assimilate": state.assimilate,
-                      "/api/assimilate/start": state.assimilate_job}
+                      "/api/assimilate/start": state.assimilate_job, "/api/study": state.study}
             route = routes.get(self.path)
             cancel = _CANCEL.fullmatch(self.path)
             if cancel:

@@ -75,7 +75,7 @@ class SensorAdvice:
     predicted_after: float | None = None
 
     def text(self) -> str:
-        return f"建议补测：在 (x, y) = ({self.x:.2f}, {self.y:.2f}) 加一个传感器（{self.why}）"
+        return f"建议补测：在 (x, y) = ({self.x:.4g}, {self.y:.4g}) 加一个传感器（{self.why}）"
 
 
 @dataclass

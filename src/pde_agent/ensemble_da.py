@@ -280,10 +280,13 @@ class _Smoother:
         # a solver that still moves on a finer grid cannot be fitted closer than that
         self.numerical = ctx.choice.change * float(np.sqrt(np.mean(ctx.choice.background**2)))
         self.retried = 0
+        self.floor = None  # members whose initial data went below zero run away: hold them at zero (see ``forward``)
+        self.positive = bool(np.min(self.background) >= 0 and np.all(ctx.obs.values > -5 * np.maximum(ctx.obs.sigma(), 1e-300)))
         self.say = opts.get("_progress") or (lambda stage, text: None)
 
     def initial(self, Z: np.ndarray) -> np.ndarray:
-        return self.background + (Z * self.size) @ self.basis
+        start = self.background + (Z * self.size) @ self.basis
+        return start if self.floor is None else np.maximum(start, self.floor)
 
     def sigma(self, obs: ObservationSet) -> np.ndarray:
         return np.hypot(sigma_readings(obs, self.ctx.scale, self.ctx.opts), self.numerical)
@@ -306,6 +309,10 @@ class _Smoother:
                     why = str(answer)
                 else:
                     fields[i] = answer
+            if failed and self.positive and self.floor is None:
+                # a density is never negative, and a front runs away from the least negative value (v4.0.0): all of them again
+                self.floor, fields, todo = 0.0, [None] * len(Z), list(range(len(Z)))
+                continue
             if not failed:
                 return Z.reshape(shape), np.stack(fields).reshape(shape[:2] + fields[0].shape)
             if attempt == RETRIES:

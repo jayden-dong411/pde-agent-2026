@@ -1,4 +1,4 @@
-"""Command line: ``pde-agent curriculum | explore | solve | assimilate | ask | learn | bench | eval | stats | skills | app``."""
+"""Command line: ``pde-agent curriculum | explore | solve | study | assimilate | ask | learn | bench | eval | stats | skills | app``."""
 
 from __future__ import annotations
 
@@ -307,46 +307,34 @@ def cmd_assimilate(args) -> int:
 def _assimilate_budget(args, case, problem, obs, lf_spec, options) -> int:
     """v3.8.0: the agent spends a budget of compute seconds and sensors on refining the LF model or adding sensors,
     whichever is expected to cut the error estimate more per share of budget (``da_budget``)."""
-    from .da_budget import Budget, assimilate_on_budget
+    from .da_budget import Budget, _fmt_where, demo_measure
 
-    if problem.kind not in ("heat", "rayleigh_benard"):
-        print("预算调度目前只用于一维热方程和 rayleigh_benard（Kolmogorov 没有 LF 加密可比，Burgers 没有判定）", file=sys.stderr)
-        return 2
+    dedicated = problem.kind in ("heat", "rayleigh_benard")
     try:
         budget = Budget(args.seconds, args.sensor_budget or 0, args.goal)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
     measure = None
-    if case is not None and problem.kind == "heat":
-        from .da_eval import with_sensor
-
-        count = [0]
-
-        def measure(o, x):
-            count[0] += 1
-            print(f"  （演示：在 x = {float(x):.3g} 从隐藏真值读一组带噪读数）")
-            return with_sensor(case, o, float(x), added=count[0] - 1)
-    elif case is not None:
-        count = [0]
-
-        def measure(o, p):
-            count[0] += 1
-            print(f"  （演示：在 (x, y) = ({p[0]:.3g}, {p[1]:.3g}) 从隐藏真值读一组浮力）")
-            return case.with_sensor(o, p, seed=count[0] - 1)
+    if case is not None:
+        measure = demo_measure(case, tell=lambda p: print(f"  （演示：在 {_fmt_where(p)} 从隐藏真值读一组带噪读数）"))
     if case is None and budget.sensors:
         print("  （不是演示题：读不到新传感器，agent 只会按预算排出补测建议）")
     try:
-        report = assimilate_on_budget(problem, obs, args.tol, budget, measure, lf_spec.get("coefficients"), options,
-                                      memory=_agent(args).da_memory, emit=lambda stage, text: print(f"  · {text}"))
+        agent = _agent(args)
+        agent.progress = lambda event: print(f"  · {event['text']}")
+        if case is not None and not dedicated:
+            _lend_exam_skill(agent, case, problem)
+        report = agent.assimilate_on_budget(problem, obs, args.tol, budget, measure, lf_spec.get("coefficients"), options)
     except (ValueError, FloatingPointError) as exc:
         print(f"同化失败：{exc}", file=sys.stderr)
         return 1
     print(report.text())
     row = report.to_dict()
     if case is not None:
-        key = "velocity_judged" if problem.kind == "rayleigh_benard" else "space_time"
-        row["true_error"] = case.score(report.result)[key]
+        answer = case.score(report.result if dedicated else report.result.result)
+        key = "velocity_judged" if problem.kind == "rayleigh_benard" else next(iter(answer)) if "space_time" not in answer else "space_time"
+        row["true_error"] = answer[key]
         print(f"  （隐藏真值打分：{'判定帧速度' if problem.kind == 'rayleigh_benard' else '全时空'}相对误差 {row['true_error']:.3g}）")
     if args.json:
         Path(args.json).write_text(json.dumps(row, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
@@ -831,6 +819,54 @@ def cmd_ask(args) -> int:
     return EXIT_CODES[report.status]
 
 
+def cmd_study(args) -> int:
+    """v4.0.0: a description and a CSV file in, a report out; asks when something needed is not said."""
+    from .identifiability import UNVERIFIED, VERIFIED
+    from .report import save
+    from .study import run_study
+
+    args.learn = True
+    table = Path(args.csv).read_text(encoding="utf-8-sig")
+    try:
+        agent = _agent(args)
+        agent.progress = lambda event: print(f"  {event['text']}", file=sys.stderr, flush=True)
+        answers = []
+        for text in args.answer or []:
+            question, eq, answer = text.partition("=")
+            answers.append((question.strip(), answer.strip()) if eq else ("补充说明", text.strip()))
+        plan = agent.study(args.description, table, answers)
+        rounds = 0
+        while plan.questions and not args.no_ask and sys.stdin.isatty() and rounds < 3:
+            print("有几点要先问清楚：")
+            for q in plan.questions:
+                print(f"  {q.text()}")
+                answers.append((q.question, input("  > ").strip() or "不知道"))
+            plan = agent.study(args.description, table, answers)
+            rounds += 1
+        if plan.unsupported:
+            print(f"这个问题目前算不了：{plan.unsupported}")
+            return 1
+        if plan.questions:
+            print("还没有开始算，要先回答：")
+            for q in plan.questions:
+                print(f"  {q.text()}")
+            print('把答案写进描述，或者加 --answer "问题=答案" 再运行一次。')
+            return 3
+        print(f"题目：{plan.title}\n  方程 {plan.form['equation']}")
+        for line in [*plan.conversions, *(f"假设：{a}" for a in plan.assumptions)]:
+            print(f"  · {line}")
+        if args.plan_only:
+            return 0
+        report = run_study(plan, agent, args.seconds)
+    except (LLMError, RuntimeError, ValueError, FloatingPointError) as exc:
+        print(f"没有算成：{exc}", file=sys.stderr)
+        return 1
+    print(report.text())
+    files = save(args.report, plan, report, answers)
+    print(f"报告：{files[0]}（整个场在 {files[1].name}，题目和判定的原始记录在 {files[2].name}）")
+    return {VERIFIED: 0, UNVERIFIED: 1}.get(report.state, 2)
+
+
 def cmd_learn(args) -> int:
     args.learn = True
     data = json.loads(Path(args.problem).read_text(encoding="utf-8"))
@@ -1258,6 +1294,92 @@ def cmd_eval_da_equations(args) -> int:
     return 1 if args.gate and s["failures"] else 0
 
 
+def cmd_eval_study(args) -> int:
+    """v4.0.0: 20 Chinese descriptions read by a language model; with ``--flow`` flows from a sentence and a CSV to the verdict."""
+    from .study_fixtures import ReferenceBrain, run_study_eval, run_whole_eval, summary
+
+    llm = None
+    if not args.reference:
+        import os
+
+        home, variable = Path(args.home) if args.home else default_home(), PROVIDERS[args.llm][1]
+        key = Settings(home).key(args.llm) or os.environ.get(variable)
+        if not key:
+            print(f"要用大模型读描述，可是没有 API key：在网页的“设置”里填，或者设置 {variable}。"
+                  "（加 --reference 用标准答案代替大模型，只检查后面的步骤）", file=sys.stderr)
+            return 2
+        args.learn = True
+        brain = _brain(args)
+        llm = {"provider": args.llm, "model": args.model, "api_key": key}
+    else:
+        brain = ReferenceBrain()
+    if args.flow:
+        return _eval_study_flow(args, llm)
+    names = {"right": "建模正确", "asked": "问对了", "asked_needlessly": "多问了", "wrong": "建错了", "failed": "没建成"}
+
+    def show(row):
+        print(f"  {row['name']:<22}{names[row['outcome']]}" + (f"：{row['detail']}" if row["detail"] else "")
+              + ("".join(f"\n      问：{q}" for q in row["questions"])), flush=True)
+
+    print("20 段中文描述加 CSV：方程、边界、单位要建对，缺了东西要问" + ("（标准答案，不经过大模型）" if args.reference else ""))
+    rows = run_study_eval(brain, show)
+    s = summary(rows)
+    print(f"通过 {s['passed']}/{s['cases']} = {s['rate']:.0%}：建模正确 {s['right']}，该问的问对了 {s['asked']}，多问了 {s['asked_needlessly']}，"
+          f"建错了 {s['wrong']}（其中该问没问 {s['missed_questions']}），没建成 {s['failed']}")
+    whole = []
+    if args.simulated:
+        print(f"用按方程生成的带噪读数走完全程（每道 {args.simulated} 组，题目用标准答案）：")
+        whole = run_whole_eval(args.simulated)
+        for name in dict.fromkeys(r["name"] for r in whole):
+            mine = [r for r in whole if r["name"] == name]
+            count = {k: sum(r["state"] == k for r in mine) for k in ("verified", "candidate", "unverified", "failed")}
+            errors = [r["error"] for r in mine if r["error"] is not None]
+            print(f"  {name:<22}可信 {count['verified']}，候选 {count['candidate']}，拒答 {count['unverified']}，没算完 {count['failed']}，"
+                  f"假可信 {sum(r['false'] for r in mine)}，误差最大 {_fmt(max(errors) if errors else None, '.3f')}（容差 {mine[0]['tol'] or 0.1:g}）")
+        sure = sum(r["state"] == "verified" for r in whole)
+        print(f"  合计可信 {sure}/{len(whole)}，假可信 {sum(r['false'] for r in whole)}")
+    if args.json:
+        Path(args.json).write_text(json.dumps({"rows": rows, "summary": s, "whole": whole, "llm": None if llm is None else args.llm}, ensure_ascii=False,
+                                              indent=2), encoding="utf-8")
+    if args.gate and s["rate"] < 0.9:
+        print("没通过：要 ≥ 90%", file=sys.stderr)
+        return 1
+    if args.gate and any(r["false"] or r["state"] == "failed" for r in whole):
+        print("没通过：有假可信或没算完的题", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _eval_study_flow(args, llm) -> int:
+    from .flow_exam import RATIO, run_flow_exam
+
+    states = {"verified": "可信", "candidate": "候选", "unverified": "拒答", "failed": "没算完"}
+
+    def show(row, done, total):
+        other = row["dedicated"]
+        print(f"  {done}/{total} {row['name']}：{states[row['state']]}，速度误差 {_fmt(row['velocity'], '.3f')}，估计 {_fmt(row['predicted'], '.3f')}"
+              + "".join(f"，{k} 误差 {v:.3f}" for k, v in row["others"].items())
+              + (f"；专用算法 {_fmt(other['velocity'], '.3f')}（{states[other['state']]}）" if other else "")
+              + f"，{row['seconds']:.0f} 秒" + (f"；{row['error']}" if row["error"] else ""), flush=True)
+
+    print("一句话加一份 CSV，走完全程；全场数据到打分时才打开。" + ("数据：The Well（数值模拟，不是实测）" if args.data else "数据：自己的求解器在更细的网格上生成")
+          + ("；描述由大模型读" if llm else "；描述用标准答案代替大模型"))
+    report = run_flow_exam(args.data, llm, progress=show, short=args.short, reports=args.reports)
+    s = report["summary"]
+    print(f"  {'题目':<14}{'可信':>6}{'候选':>6}{'拒答':>6}{'假可信':>7}{'速度误差':>9}{'专用算法':>9}{'每题(秒)':>9}")
+    for name, g in s["groups"].items():
+        print(f"  {name:<16}{g['verified']:>6}/{g['cases']}{g['candidate']:>6}{g['unverified']:>8}{g['false']:>9}{_fmt(g['velocity'], '.3f'):>12}"
+              f"{_fmt(g['dedicated'], '.3f'):>12}{g['seconds']:>11.0f}")
+    if s["ratio"] is not None:
+        print(f"Ra 1e6：速度误差的中位数是专用算法的 {s['ratio']:.2f} 倍（{s['compared']} 道同样的读数；要 ≤ {RATIO:g}）")
+    print(f"用时 {report['runtime']:.0f} 秒")
+    for why in s["failures"]:
+        print(f"没通过：{why}", file=sys.stderr)
+    if args.json:
+        Path(args.json).write_text(json.dumps(report, ensure_ascii=False, indent=2, default=float), encoding="utf-8")
+    return 1 if args.gate and s["failures"] else 0
+
+
 def cmd_eval_da_plane(args) -> int:
     """v3.13.0: any 2-D equation: right cases against the baselines, wrong equations."""
     from .plane_exam import NAMES, WRONG, run_plane_exam
@@ -1469,6 +1591,8 @@ def cmd_eval_da(args) -> int:
 
 
 def cmd_eval(args) -> int:
+    if getattr(args, "study", False):
+        return cmd_eval_study(args)
     if getattr(args, "da", False):
         return cmd_eval_da(args)
     from .evaluation import (ARMS, GROUPS, all_cases, dedupe, environment, gate_failures, memory_gain, run_eval,
@@ -1760,7 +1884,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="Burgers 演示题：告诉同化器的黏性相对真值的误差（如 0.3），模拟模型不准")
     p.set_defaults(func=cmd_assimilate)
 
-    p = sub.add_parser("invert", help="从稀疏读数反演热扩散系数 α，给 95% 区间，并判断能不能辨识")
+    p = sub.add_parser("invert", help="从稀疏读数反演热扩散系数 α，给 95%% 区间，并判断能不能辨识")
     p.add_argument("problem", nargs="?", help="题目 JSON（coefficients.alpha 是猜测值，initial 是背景初值）")
     p.add_argument("--obs", help="传感器读数：CSV（表头 x,t,value[,sigma]）或 JSON")
     p.add_argument("--noise", type=float, help="读数的噪声标准差（文件里没有 sigma 列时用）")
@@ -1780,6 +1904,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("text")
     p.add_argument("--tol", type=float, default=1e-3)
     p.set_defaults(func=cmd_ask)
+
+    p = sub.add_parser("study", help="从数据到结论：一段描述加一份传感器 CSV，直接得到带判定的报告（需要大模型）")
+    p.add_argument("csv", help="传感器读数（第一行是表头；一行一个读数，或者一列一个传感器）")
+    p.add_argument("description", help="用一两句话说明这是什么系统、多大、边界怎样、传感器误差多大")
+    p.add_argument("--report", default="study-report", help="报告放在哪个文件夹（默认 study-report）")
+    p.add_argument("--answer", action="append", metavar="问题=答案", help="回答上一次运行提出的问题，可以写多次")
+    p.add_argument("--no-ask", action="store_true", help="不在终端里提问：有问题就列出来并退出（返回码 3）")
+    p.add_argument("--plan-only", action="store_true", help="只看它把描述理解成什么题目，不计算")
+    p.add_argument("--seconds", type=float, help="计算时间上限（秒）")
+    p.set_defaults(func=cmd_study)
 
     p = sub.add_parser("learn", help="让大模型为某类问题写一个新方法")
     p.add_argument("problem")
@@ -1804,6 +1938,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seed", type=int, help="按这个随机种子打乱测试题顺序（只影响“在线”组的结果）")
     p.add_argument("--gate", action="store_true", help="出现假成功时返回非零退出码（给 CI 用）")
     p.add_argument("--da", action="store_true", help="改跑稀疏数据同化评测：可信判定的假可信率、欠观测拒答、补测建议")
+    p.add_argument("--study", action="store_true",
+                   help="改跑“从数据到结论”的评测（v4.0.0）：20 段中文描述加 CSV，由大模型建模（需要 API key）")
+    p.add_argument("--flow", action="store_true",
+                   help="和 --study 一起：对流从一句话加 CSV 走到判定，和专用算法比（--data：The Well 目录，不给就用合成数据）")
+    p.add_argument("--reference", action="store_true", help="和 --study 一起：用标准答案代替大模型，不需要 key")
+    p.add_argument("--simulated", type=_positive_int, metavar="N",
+                   help="和 --study 一起：再用按方程生成的读数走完全程，每道题 N 组")
+    p.add_argument("--short", action="store_true", help="和 --study --flow 一起：只跑两道（CI 用）")
+    p.add_argument("--reports", help="和 --study --flow 一起：每道题的网页报告写到这个目录")
     p.add_argument("--inversion", action="store_true", help="和 --da 一起：α 反演的 95%% 区间覆盖率、近稳态报告")
     p.add_argument("--equations", action="store_true",
                    help="和 --da 一起（v3.12.0）：未知系数的区间覆盖率、写错的方程能不能指出（--cases：每种方程抽多少题，默认 40）")

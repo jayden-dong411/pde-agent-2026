@@ -215,11 +215,14 @@ class TextOperator:
     that occurs (``derivatives`` maps its name to the axes it differentiates by,
     e.g. ``"Dqxx": "xx"``) and one for each coefficient, by name. ``apply``
     puts a concrete ``u`` and the coefficient values in their place.
+
+    ``standing`` (v4.0.0): the terms without ``u``, which are not in ``L``: the equation is ``L(u) = f + standing``.
     """
 
     expr: sp.Expr
     derivatives: dict[str, str]
     time_order: int
+    standing: sp.Expr = sp.Integer(0)
 
     def apply(self, u: sp.Expr, coefficients: dict[str, float]) -> sp.Expr:
         """``L(u)`` for a given ``u``; every coefficient the text uses must be in ``coefficients``."""
@@ -303,9 +306,40 @@ def _read_operator(text: str, names: set[str]) -> TextOperator:
     if len(solutions) != 1 or source in solutions[0].free_symbols:
         raise ValueError("f must appear once, to the first power")
     operator = solutions[0]
-    operator -= operator.xreplace({_inner(name): sp.Integer(0) for name in ("u", *derivatives)})
+    apart = operator.xreplace({_inner(name): sp.Integer(0) for name in ("u", *derivatives)})
+    operator -= apart
     time_order = max((axes.count("t") for axes in derivatives.values()), default=0)
-    return TextOperator(operator, derivatives, time_order)
+    return TextOperator(operator, derivatives, time_order, sp.expand(-apart))
+
+
+def standing_part(problem: PDEProblem) -> sp.Expr:
+    """The terms without ``u`` of the problem's own text, with the coefficients' values (``u_t = a*u_xx + q``: q). 0 when there
+    are none, the text cannot be read, or they only repeat ``source``."""
+    if not problem.equation.strip() or problem.components is not None:
+        return sp.Integer(0)
+    try:
+        part = operator_from_text(problem.equation, tuple(problem.coefficients)).standing
+    except ValueError:
+        return sp.Integer(0)
+    part = part.xreplace({s: sp.Float(problem.coefficients[s.name]) for s in part.free_symbols if s.name in problem.coefficients})
+    return sp.Integer(0) if part == 0 or repeats(part, problem) else part
+
+
+def repeats(part: sp.Expr, problem: PDEProblem) -> bool:
+    """Is ``part`` the problem's ``source`` once more (a text that spells the source out)?"""
+    source = problem.expr("source")
+    return source is not None and source != 0 and sp.simplify(part - source) == 0
+
+
+def with_standing_source(problem: PDEProblem) -> PDEProblem:
+    """The terms without ``u`` moved into ``source``, where the grid solvers look for them. They were dropped without a word
+    before v4.0.0."""
+    if not isinstance(problem, PDEProblem):  # ordinary equations are written out whole
+        return problem
+    part = standing_part(problem)
+    if part == 0 or problem.has_exact():
+        return problem
+    return PDEProblem.from_dict({**problem.to_dict(), "source": f"({problem.source or '0'}) + ({part})"})
 
 
 def _real(value) -> float:

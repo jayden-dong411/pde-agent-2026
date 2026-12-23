@@ -29,6 +29,9 @@ Expected errors:
 Costs: the seconds of the round just run, times the expected growth for a refinement (measured per kind);
 a sensor uses one sensor of the budget plus one more round at the same grid.
 
+Every other equation (v4.0.0): the generic routes pick their own grid while they run, so there is one option, a sensor where
+the route itself advises it, with the error it expects from it. Seconds are watched between rounds; a flow stops within one.
+
 Without ``measure`` (the sensors cannot be read here) the sensor option is still priced: when it is the best
 next step the agent stops and recommends it, with the error it expects; that is the request a person acts on.
 """
@@ -38,7 +41,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -131,6 +134,29 @@ class Option:
                 f"每份预算的收益 {self.value:.2f}" + ("" if self.affordable else "（预算付不起）"))
 
 
+def demo_measure(case, already: int = 0, tell: Callable[[object], None] | None = None) -> Callable:
+    """For a demo or an exam: ``measure(obs, where)`` that reads a new noisy sensor from the hidden truth of ``case``
+    (``already``: how many were added before, so that the same position gives the same readings again)."""
+    count = [int(already)]
+
+    def measure(obs, where):
+        k, count[0] = count[0], count[0] + 1
+        if tell is not None:
+            tell(where)
+        if case.problem.dim == 1:
+            from .da_eval import with_sensor
+
+            return with_sensor(case, obs, float(where), added=k)
+        point = (float(where[0]), float(where[1]))
+        if case.problem.kind == "kolmogorov":
+            from .da_eval import with_sensor_2d
+
+            return with_sensor_2d(case, obs, *point, added=k)
+        return case.with_sensor(obs, point, seed=k)
+
+    return measure
+
+
 def _fmt_where(where) -> str:
     if where is None:
         return "?"
@@ -203,10 +229,44 @@ class BudgetReport:
     reasons: list[str] = field(default_factory=list)
     next_step: Option | None = None  # what it would do with more budget (the request, when sensors ran out)
     runtime: float = 0.0
+    posterior: object = field(default=None, repr=False)  # 1-D heat: the verdict's
 
     @property
     def predicted(self) -> float | None:
         return self.rounds[-1].predicted if self.rounds else None
+
+    def as_report(self, problem, tol: float | None = None):
+        """v4.0.0: the same answer as a ``da_agent.DAReport`` (what the page draws), with this budget's rounds and text."""
+        from .da_agent import DAReport, DARound
+        from .verdict_calibration import verdict_window
+
+        view = problem.for_solver()
+        inner = self.result if isinstance(self.result, DAReport) else None
+        rounds = [DARound(r.lf_n, r.state, r.predicted, None, None, None,
+                          f"{r.sensors} 个传感器，{r.seconds:.1f} 秒" + (f"；{r.chosen}" if r.chosen else "")) for r in self.rounds]
+        if inner is not None:
+            report = replace(inner, state=self.state, action=self.action, rounds=rounds, reasons=self.reasons + inner.reasons)
+        elif self.result is None:
+            raise ValueError("预算太少，一轮都没算完：" + "；".join(self.reasons))
+        elif view.kind == "rayleigh_benard":
+            v = self.verdict
+            report = DAReport(view, tol if tol is not None else 0.0, self.state, self.action, self.result, rounds=rounds,
+                              reasons=list(self.reasons), lf_n=self.lf_n, window=v.get("window"), scales=v.get("scales"))
+        else:
+            report = DAReport(view, 0.1 if tol is None else tol, self.state, self.action, self.result, self.verdict,
+                              self.posterior, rounds=rounds, reasons=list(self.reasons), lf_n=self.lf_n,
+                              window=verdict_window("heat", t_final=float(view.t_final)))
+        if self.next_step is not None and self.next_step.kind == "sensor":
+            from .generic_verdict import NextSensor
+
+            o, at = self.next_step, np.atleast_1d(np.asarray(self.next_step.where, dtype=float))
+            report.recommendation = NextSensor(float(at[0]), self.predicted, o.expected, o.why,
+                                               float(at[1]) if at.size > 1 else None)
+        elif self.action != "request_sensor":
+            report.recommendation = None
+        report.runtime = self.runtime
+        report.budget = self
+        return report
 
     def text(self) -> str:
         from .da_agent import ACTION_NAMES
@@ -334,7 +394,8 @@ def _heat(problem, obs, tol, budget: Budget, measure, lf_coefficients, options, 
                 for o in r.options:
                     if o.kind == "sensor":
                         o.affordable = False
-                        o.why += f"；可是把剩下 {left} 个传感器都补上，预计也只到 {reach:.3g} > {SAFETY * tol:.3g}，判不了可信：先不花"
+                        if left > 0:
+                            o.why += f"；可是把剩下 {left} 个传感器都补上，预计也只到 {reach:.3g} > {SAFETY * tol:.3g}，判不了可信：先不花"
         spent.seconds += time.perf_counter() - t1  # looking ahead is part of the bill
         needed = None
         if policy == "rules" and 2 * lf_n <= int(opts["n"]):
@@ -364,8 +425,8 @@ def _heat(problem, obs, tol, budget: Budget, measure, lf_coefficients, options, 
             obs = measure(obs, pick.where)
             added.append(pick.where)
             spent.sensors += 1
-    report = BudgetReport(verdict.state, action, result, verdict, obs, lf_n, budget, spent, rounds, added, reasons, nxt)
-    return report
+    return BudgetReport(verdict.state, action, result, verdict, obs, lf_n, budget, spent, rounds, added, reasons, nxt,
+                        posterior=judged)
 
 
 # --- convection: measured ratios, learned from the memory --------------------------------------------------
@@ -476,6 +537,72 @@ def _convection(problem, obs, tol, budget: Budget, measure, options, start_lf_n,
     return BudgetReport(state, action, result, verdict, obs, lf_n, budget, spent, rounds, added, reasons, nxt)
 
 
+def _any(problem, obs, tol, budget: Budget, measure, options, say, runner) -> BudgetReport:
+    """Every other equation (v4.0.0). The generic routes choose their own grid, so the choice left is whether another sensor is
+    worth it: its expected error comes from the route's own advice, its cost from the round just done."""
+    from .da_agent import DONE, MODEL_MISMATCH, NO_VERDICT, OUT_OF_BUDGET, REQUEST_SENSOR
+
+    spent, rounds, added, reasons = Spent(), [], [], []
+    report = best = nxt = None
+    while True:
+        say("assimilate", f"第 {len(rounds) + 1} 轮：{len(obs.sensors())} 个传感器")
+        left = None if budget.seconds is None else float(budget.seconds) - spent.seconds
+        started = time.perf_counter()
+        try:
+            report = runner(obs, left)
+        except (ValueError, FloatingPointError) as exc:
+            if best is None:
+                raise
+            spent.seconds += time.perf_counter() - started
+            reasons.append(f"补测以后这一轮没算完：{exc}")
+            action = OUT_OF_BUDGET
+            break
+        seconds = time.perf_counter() - started
+        spent.seconds += seconds
+        predicted = next((r.predicted for r in reversed(report.rounds) if r.predicted is not None), None)
+        r = BudgetRound(int(report.lf_n), int(len(obs.sensors())), report.state, predicted, seconds)
+        rounds.append(r)
+        rank = {VERIFIED: 0, CANDIDATE: 1, UNVERIFIED: 2}[report.state], math.inf if predicted is None else predicted
+        if best is None or rank < best[0]:
+            best = rank, report, obs
+        action = report.action
+        if report.state == VERIFIED or action in (DONE, MODEL_MISMATCH):
+            if action == MODEL_MISMATCH:
+                reasons.append("读数和方程对不上：补测不该花预算")
+            break
+        rec = report.recommendation
+        if action == NO_VERDICT:
+            reasons.append("这种算法没有误差估计，没法衡量补测值不值")
+            break
+        if rec is None:
+            reasons.append("没有值得补的位置了：停在这里")
+            break
+        where = float(rec.x) if getattr(rec, "y", None) is None else (float(rec.x), float(rec.y))
+        now = predicted if predicted is not None else 2.0 * tol
+        after = getattr(rec, "predicted_after", None)
+        expected = float(after) if after else now * CONVECTION_PRIORS["sensor"]
+        why = "同化算法自己估计的收益" if after else "以往实测：补一个传感器平均降到这个比例"
+        r.options = price([Option("sensor", expected, seconds, 1, where, why)], now, budget, spent)
+        nxt = r.options[0]
+        pick = choose(r.options)
+        if pick is None or measure is None:
+            action = REQUEST_SENSOR if nxt.gain >= MIN_GAIN else OUT_OF_BUDGET
+            reasons.append("补测预计帮不上多少忙了：停在这里" if nxt.gain < MIN_GAIN else
+                           "这里读不到新传感器：请按建议补测" if nxt.affordable else "预算付不起下一步")
+            nxt = nxt if nxt.gain >= MIN_GAIN else None
+            break
+        r.chosen, nxt = pick.text(), None
+        say("decide", r.chosen)
+        obs = measure(obs, where)
+        added.append(where)
+        spent.sensors += 1
+    if best[1] is not report:
+        reasons.insert(0, f"最后一轮的判定反而更差，交回 {len(best[2].sensors())} 个传感器那一轮的答案")
+    report = best[1]
+    return BudgetReport(report.state, action, report, report.verdict, obs, int(report.lf_n), budget, spent, rounds, added,
+                        reasons, nxt)
+
+
 def _actions_for_memory(report: BudgetReport) -> list[dict]:
     """The executed actions with the predicted error before and after (what the next run learns from)."""
     out = []
@@ -490,10 +617,14 @@ def _actions_for_memory(report: BudgetReport) -> list[dict]:
 def assimilate_on_budget(problem, obs, tol: float | None = None, budget: Budget | None = None,
                          measure: Callable | None = None, lf_coefficients: dict | None = None,
                          options: dict | None = None, start_lf_n: int | None = None, memory=None,
-                         emit: Callable[[str, str], None] | None = None, policy: str = "schedule") -> BudgetReport:
+                         emit: Callable[[str, str], None] | None = None, policy: str = "schedule",
+                         runner: Callable | None = None) -> BudgetReport:
     """Assimilate and judge, then spend the budget on whichever of refining the LF grid and adding a sensor is
     expected to cut the predicted error most per share of budget (see the module notes). ``measure(obs, where)``
-    returns the readings with one more sensor at ``where``; without it the agent can only recommend sensors."""
+    returns the readings with one more sensor at ``where``; without it the agent can only recommend sensors.
+
+    v4.0.0: any equation the agent takes. ``result`` is then the best round's ``da_agent.DAReport``. ``runner(obs, options)``
+    replaces the assimilation itself (the agent passes its own, with its solvers and equations)."""
     from .identifiability import TOL
 
     started = time.perf_counter()
@@ -508,8 +639,21 @@ def assimilate_on_budget(problem, obs, tol: float | None = None, budget: Budget 
     elif view.kind == "rayleigh_benard":
         report = _convection(view, obs, tol, budget, measure, options, start_lf_n, memory, say, policy)
     else:
-        raise ValueError("budget scheduling covers 1-D heat and rayleigh_benard (Kolmogorov has no LF refinement "
-                         "to weigh; Burgers has no verdict)")
+        from .da_agent import assimilate_with_agent
+        from .flows import is_flow
+
+        if policy != "schedule":
+            raise ValueError("the baseline policies are for the heat equation and rayleigh_benard")
+
+        def run(readings, left):
+            given = dict(options or {})
+            if left is not None and is_flow(view):
+                given["time_budget"] = max(1.0, left)
+            if runner is not None:
+                return runner(readings, given)
+            return assimilate_with_agent(view, readings, tol, lf_coefficients=lf_coefficients, options=given, emit=emit)
+
+        report = _any(view, obs, 0.1 if tol is None else float(tol), budget, measure, options, say, run)
     report.runtime = time.perf_counter() - started
     if memory is not None:
         memory.add({"signature": view.signature(), "tol": tol, "lf_n": report.lf_n, "state": report.state,
@@ -519,5 +663,5 @@ def assimilate_on_budget(problem, obs, tol: float | None = None, budget: Budget 
     return report
 
 
-__all__ = ["POLICIES", "Budget", "BudgetReport", "Option", "assimilate_on_budget", "choose", "learned_ratio", "price",
+__all__ = ["POLICIES", "Budget", "BudgetReport", "Option", "assimilate_on_budget", "choose", "demo_measure", "learned_ratio", "price",
            "refine_lookahead"]

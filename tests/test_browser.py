@@ -161,3 +161,52 @@ def test_the_run_button_waits_until_the_page_is_ready(browser, tmp_path):
         tab.close()
         server.shutdown()
         server.server_close()
+
+
+def test_from_a_description_to_a_report(browser, tmp_path):
+    """v4.0.0: a question first, then the report with its files."""
+    from pde_agent.study_fixtures import ReferenceBrain, fixtures, simulate
+
+    state = AppState(PDEAgent(home=tmp_path), "deepseek")
+    state._brain_or_error = ReferenceBrain  # no key here
+    server = make_server(state, port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    tab, problems = browser.new_page(viewport={"width": 1280, "height": 900}), []
+    tab.on("pageerror", lambda exc: problems.append(str(exc)))
+    try:
+        tab.goto(f"http://127.0.0.1:{server.server_address[1]}/#study")
+        expect(tab.locator("#study-go")).to_be_enabled()
+        by_name = {f.name: f for f in fixtures()}
+        asks = by_name["unit-unclear"]
+        tab.fill("#study-text", asks.text)
+        tab.fill("#study-csv", asks.csv)
+        tab.click("#study-go")
+        expect(tab.locator("#study-ask")).to_contain_text("秒还是分钟", timeout=60_000)
+        wire = by_name["heated-wire"]
+        plan, _ = simulate(wire, 0)
+        lines = wire.csv.splitlines()
+        tab.fill("#study-text", wire.text)
+        tab.fill("#study-csv", "\n".join([lines[0], *(",".join([*row.split(",")[:-1], f"{v:.6g}"]) for row, v in zip(lines[1:], plan.obs.values))]))
+        tab.click("#study-go")
+        expect(tab.locator("#study-out")).to_be_visible(timeout=60_000)
+        expect(tab.locator("#study-badge")).to_contain_text("可信")
+        expect(tab.locator("#study-links a")).not_to_have_count(0)
+        expect(tab.locator("#study-out iframe").content_frame.locator("body")).to_contain_text("发热导线")
+    finally:
+        tab.close()
+        server.shutdown()
+        server.server_close()
+    assert not problems, problems
+
+
+def test_the_agent_adds_sensors_on_a_budget(page):
+    """v4.0.0: it spends the sensors it may add, and the page keeps them for the next run."""
+    page.select_option("#da-eq", "heat")
+    page.select_option("#da-layout", "eccentric")
+    page.fill("#da-sensors", "3")
+    page.fill("#da-seed", "1")
+    page.select_option("#da-more", "2")
+    expect(page.locator("#da-budget-field")).to_be_hidden()
+    _run(page)
+    expect(page.locator("#da-badge")).to_contain_text("可信")
+    assert page.evaluate("da.added.length") >= 1

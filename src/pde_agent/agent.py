@@ -35,7 +35,7 @@ from typing import Callable
 
 from .contract import CONTRACT_CHECKS, result_contract
 from .crosscheck import Check, CrossCheck, cross_check
-from .equations import builtin_equations, operator_from_text
+from .equations import builtin_equations, operator_from_text, with_standing_source
 from .features import Prediction, ProblemFeatures, calibrate, extract, predict
 from .llm import LLMError
 from .memory import COST_MODEL, ExperienceStore
@@ -293,7 +293,7 @@ class PDEAgent:
         return report
 
     def _solve(self, problem: PDEProblem, tol: float, options: dict | None, learn: bool, started: float) -> SolveReport:
-        problem = self.equations.complete(problem)
+        problem = with_standing_source(self.equations.complete(problem))
         report = SolveReport(problem=problem, tol=tol, error_kind="exact" if problem.has_exact() else "estimated")
         eq = self.equations.get(problem.kind)
         time_order = eq.time_order if eq else int(problem.time_dependent)
@@ -402,15 +402,35 @@ class PDEAgent:
         return problem
 
     def assimilate_on_budget(self, problem: PDEProblem, obs, tol: float | None = None, budget=None, measure=None,
-                             lf_coefficients: dict | None = None, options: dict | None = None):
+                             lf_coefficients: dict | None = None, options: dict | None = None, learn: bool = False,
+                             unknown=None):
         """v3.8.0: assimilation on a budget of compute seconds and sensors (``da_budget.Budget``): every round the
         agent refines the LF model or adds a sensor, whichever is expected to cut the error estimate more per
         share of budget. ``measure(obs, where)`` reads a new sensor (without it the agent only recommends).
         Returns a ``da_budget.BudgetReport``; what each action bought is remembered for next time."""
         from .da_budget import assimilate_on_budget
 
+        def run(readings, given):  # v4.0.0: every other equation, with this agent's solvers
+            return self.assimilate(problem, readings, tol, lf_coefficients=lf_coefficients, options=given, learn=learn,
+                                   unknown=unknown)
+
         return assimilate_on_budget(problem, obs, tol, budget, measure, lf_coefficients, options, memory=self.da_memory,
-                                    emit=lambda stage, text: self._emit(stage, text))
+                                    emit=lambda stage, text: self._emit(stage, text), runner=run)
+
+    def study(self, description: str, table: str, answers=()):
+        """v4.0.0: from a description and the text of a CSV file to a ``study.StudyPlan``: the problem it stands for, or the
+        questions that have to be answered first (call again with ``answers`` = [(question, answer), ...]). Run a plan that is
+        ``ready`` with ``study.run_study(plan, agent)``. Needs a language model."""
+        from .study import Table, plan_study
+
+        if self.brain is None:
+            raise RuntimeError("读懂描述需要大模型：设置 ANTHROPIC_API_KEY 或 DEEPSEEK_API_KEY")
+        read = Table.read(table)
+        self._emit("study", "请大模型读描述和表头：方程、边界、单位、每一列是什么")
+        plan = plan_study(self.brain, description, read, answers)
+        self._emit("study", f"有 {len(plan.questions)} 个问题要先问清楚" if plan.questions else
+                   "这个问题超出了能算的范围" if plan.unsupported else "题目定下来了，单位和量纲核对过")
+        return plan
 
     def ask(self, text: str, tol: float = 1e-3) -> SolveReport:
         """Solve a problem described in natural language (needs a language model)."""

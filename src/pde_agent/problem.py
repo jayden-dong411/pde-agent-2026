@@ -327,6 +327,8 @@ class PDEProblem:
             clean[name] = tuple(str(c).strip() for c in pair)
             for text in clean[name]:
                 wall_condition(text, {k: float(v) for k, v in (self.coefficients or {}).items()})
+        if self.boundary == "box" and not clean:
+            raise ValueError('a box needs walls on at least one axis; without any it is boundary = "periodic"')
         self.walls = clean
 
     def _plane_initial(self) -> None:

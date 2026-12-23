@@ -1300,14 +1300,17 @@ def cmd_eval_study(args) -> int:
 
     llm = None
     if not args.reference:
-        args.learn = True
-        try:
-            brain = _brain(args)
-        except (LLMError, RuntimeError, ValueError) as exc:
-            print(f"要用大模型读描述：{exc}\n（加 --reference 用标准答案代替大模型，只检查后面的步骤）", file=sys.stderr)
+        import os
+
+        home, variable = Path(args.home) if args.home else default_home(), PROVIDERS[args.llm][1]
+        key = Settings(home).key(args.llm) or os.environ.get(variable)
+        if not key:
+            print(f"要用大模型读描述，可是没有 API key：在网页的“设置”里填，或者设置 {variable}。"
+                  "（加 --reference 用标准答案代替大模型，只检查后面的步骤）", file=sys.stderr)
             return 2
-        home = Path(args.home) if args.home else default_home()
-        llm = {"provider": args.llm, "model": args.model, "api_key": Settings(home).key(args.llm) or None}
+        args.learn = True
+        brain = _brain(args)
+        llm = {"provider": args.llm, "model": args.model, "api_key": key}
     else:
         brain = ReferenceBrain()
     if args.flow:

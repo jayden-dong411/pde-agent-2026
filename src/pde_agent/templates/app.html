@@ -900,7 +900,7 @@ y2' = -y1</textarea>
       <h2 id="assim-title">稀疏同化</h2>
       <span id="assim-note">低保真粗解 + 稀疏带噪传感器 + 方程 → 细网格时空场，并判断能不能信</span>
     </div>
-    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。有轮数预算，用完就停。</p>
+    <p class="hint">agent 先同化并判定。答案不可信时，它自己判断原因：低保真模型太粗就加密再算；低保真已经收敛，就说明传感器给的信息不够，并指出下一个传感器放在哪。也可以给它预算：最多自动补测几个传感器、最多算多久，用完就停。</p>
     <details class="more about"><summary><svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4 2l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>每种方程怎么判定、要算多久</summary>
       <div class="inner"><dl>
         <dt>热方程</dt><dd>给出可信 / 候选 / 拒答三种判定。</dd>

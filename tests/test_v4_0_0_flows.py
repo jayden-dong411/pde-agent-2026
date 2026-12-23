@@ -9,7 +9,7 @@ from pde_agent import flow_exam
 from pde_agent.boussinesq import Channel
 from pde_agent.convection_da import CONSISTENCY_OK
 from pde_agent.flow_da import AssimilationFailed, assimilate_flow, judge
-from pde_agent.flows import FlowModel, FlowState, is_flow, read_flow
+from pde_agent.flows import FlowModel, FlowState, is_flow
 from pde_agent.observation import ObservationSet
 from pde_agent.problem import PDEProblem
 

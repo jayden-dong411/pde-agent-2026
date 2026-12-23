@@ -53,6 +53,8 @@ jobs:
       - run: pde-agent eval --da --equations --cases 5 --gate --json eval-equations.json
       # any 2-D equation: a short draw (the full one, --cases 40, is run by hand)
       - run: pde-agent eval --da --plane --cases 3 --gate --json eval-plane.json
+      # from a description to a report, without a language model: the reference forms, then readings that obey the equations
+      - run: pde-agent eval --study --reference --simulated 1 --gate --json eval-study.json
       - run: pde-agent eval --da --schedule --gate --json eval-schedule.json
       - run: pde-agent eval --da --inversion --gate
       - run: pde-agent eval --da --burgers --gate

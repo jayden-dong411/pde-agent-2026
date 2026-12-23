@@ -406,8 +406,8 @@ def simulate(fixture: StudyFixture, seed: int) -> tuple[StudyPlan, Callable]:
     start = model.initial()
     size = max(float(np.max(np.abs(obs.values))), 1e-12)
     changed = start + np.pad(0.15 * size * off / max(float(np.std(off)), 1e-12), (0, start.size - off.size))
-    if np.min(start) >= 0 and np.min(obs.values) > -5 * np.max(obs.sigma()) and plan.route == "lines":
-        changed = 0.03 * size * np.logaddexp(0.0, changed / (0.03 * size))  # a smooth way to stay positive
+    if np.min(start) > -0.1 * size and np.min(obs.values) > -5 * np.max(obs.sigma()) and plan.route == "lines":
+        changed = size * (0.03 * np.logaddexp(0.0, changed / (0.03 * size)) + 0.02)  # smooth and clear of zero
     levels = np.linspace(0.0, true.t_final, 201)
 
     def truth(x, y, times):
@@ -438,6 +438,48 @@ def run_whole(fixture: StudyFixture, agent, seed: int) -> dict:
             "error": relative_l2(u, true), "reasons": report.reasons}
 
 
+def _whole_job(job: tuple) -> dict:
+    import tempfile
+
+    from .agent import PDEAgent
+
+    name, seed = job
+    fixture = next(f for f in fixtures() if f.name == name)
+    with tempfile.TemporaryDirectory() as home:
+        try:
+            row = run_whole(fixture, PDEAgent(home=home), seed)
+        except (ValueError, RuntimeError, FloatingPointError) as exc:
+            return {"name": name, "seed": seed, "state": "failed", "tol": None, "error": None, "false": False, "why": str(exc)}
+    return {**row, "false": row["state"] == "verified" and row["error"] > row["tol"], "why": ""}
+
+
+def run_whole_eval(repeats: int, seed: int = 20_264_100, workers: int | None = None, progress=None) -> list[dict]:
+    """Every fixture that can be simulated, ``repeats`` times: reference form, noisy readings that obey the equation, the
+    agent's verdict, then the hidden truth."""
+    import multiprocessing as mp
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+
+    names = []
+    for f in fixtures():
+        plan = build(f.reference, Table.read(f.csv), f.text)
+        if plan.ready and plan.route in ("lines", "planes") and not f.ask:
+            names.append(f.name)
+    threads = {name: os.environ.get(name) for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")}
+    os.environ.update(dict.fromkeys(threads, "1"))
+    rows = []
+    try:
+        with ProcessPoolExecutor(max_workers=workers or min(os.cpu_count() or 1, 8), mp_context=mp.get_context("spawn")) as pool:
+            for row in pool.map(_whole_job, [(n, seed + k) for n in names for k in range(repeats)]):
+                rows.append(row)
+                if progress:
+                    progress(row)
+    finally:
+        for name, value in threads.items():
+            os.environ.pop(name) if value is None else os.environ.update({name: value})
+    return rows
+
+
 class ReferenceBrain:
     """Stands in for a language model in tests: answers every fixture with its reference form."""
 
@@ -454,5 +496,5 @@ class ReferenceBrain:
         raise RuntimeError("no such fixture")
 
 
-__all__ = ["StudyFixture", "fixtures", "grade", "differences", "run_study_eval", "summary", "simulate", "run_whole", "ReferenceBrain",
+__all__ = ["StudyFixture", "fixtures", "grade", "differences", "run_study_eval", "summary", "simulate", "run_whole", "run_whole_eval", "ReferenceBrain",
            "FormError"]

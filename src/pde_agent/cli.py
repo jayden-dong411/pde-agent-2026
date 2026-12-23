@@ -307,7 +307,7 @@ def cmd_assimilate(args) -> int:
 def _assimilate_budget(args, case, problem, obs, lf_spec, options) -> int:
     """v3.8.0: the agent spends a budget of compute seconds and sensors on refining the LF model or adding sensors,
     whichever is expected to cut the error estimate more per share of budget (``da_budget``)."""
-    from .da_budget import Budget, _fmt_where, assimilate_on_budget, demo_measure
+    from .da_budget import Budget, _fmt_where, demo_measure
 
     dedicated = problem.kind in ("heat", "rayleigh_benard")
     try:
@@ -1296,7 +1296,7 @@ def cmd_eval_da_equations(args) -> int:
 
 def cmd_eval_study(args) -> int:
     """v4.0.0: 20 Chinese descriptions read by a language model; with ``--flow`` flows from a sentence and a CSV to the verdict."""
-    from .study_fixtures import ReferenceBrain, run_study_eval, summary
+    from .study_fixtures import ReferenceBrain, run_study_eval, run_whole_eval, summary
 
     llm = None
     if not args.reference:
@@ -1326,11 +1326,26 @@ def cmd_eval_study(args) -> int:
     s = summary(rows)
     print(f"通过 {s['passed']}/{s['cases']} = {s['rate']:.0%}：建模正确 {s['right']}，该问的问对了 {s['asked']}，多问了 {s['asked_needlessly']}，"
           f"建错了 {s['wrong']}（其中该问没问 {s['missed_questions']}），没建成 {s['failed']}")
+    whole = []
+    if args.simulated:
+        print(f"用按方程生成的带噪读数走完全程（每道 {args.simulated} 组，题目用标准答案）：")
+        whole = run_whole_eval(args.simulated)
+        for name in dict.fromkeys(r["name"] for r in whole):
+            mine = [r for r in whole if r["name"] == name]
+            count = {k: sum(r["state"] == k for r in mine) for k in ("verified", "candidate", "unverified", "failed")}
+            errors = [r["error"] for r in mine if r["error"] is not None]
+            print(f"  {name:<22}可信 {count['verified']}，候选 {count['candidate']}，拒答 {count['unverified']}，没算完 {count['failed']}，"
+                  f"假可信 {sum(r['false'] for r in mine)}，误差最大 {_fmt(max(errors) if errors else None, '.3f')}（容差 {mine[0]['tol'] or 0.1:g}）")
+        sure = sum(r["state"] == "verified" for r in whole)
+        print(f"  合计可信 {sure}/{len(whole)}，假可信 {sum(r['false'] for r in whole)}")
     if args.json:
-        Path(args.json).write_text(json.dumps({"rows": rows, "summary": s, "llm": None if llm is None else args.llm}, ensure_ascii=False,
+        Path(args.json).write_text(json.dumps({"rows": rows, "summary": s, "whole": whole, "llm": None if llm is None else args.llm}, ensure_ascii=False,
                                               indent=2), encoding="utf-8")
     if args.gate and s["rate"] < 0.9:
         print("没通过：要 ≥ 90%", file=sys.stderr)
+        return 1
+    if args.gate and any(r["false"] or r["state"] == "failed" for r in whole):
+        print("没通过：有假可信或没算完的题", file=sys.stderr)
         return 1
     return 0
 
@@ -1928,6 +1943,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--flow", action="store_true",
                    help="和 --study 一起：对流从一句话加 CSV 走到判定，和专用算法比（--data：The Well 目录，不给就用合成数据）")
     p.add_argument("--reference", action="store_true", help="和 --study 一起：用标准答案代替大模型，不需要 key")
+    p.add_argument("--simulated", type=_positive_int, metavar="N",
+                   help="和 --study 一起：再用按方程生成的读数走完全程，每道题 N 组")
     p.add_argument("--short", action="store_true", help="和 --study --flow 一起：只跑两道（CI 用）")
     p.add_argument("--reports", help="和 --study --flow 一起：每道题的网页报告写到这个目录")
     p.add_argument("--inversion", action="store_true", help="和 --da 一起：α 反演的 95%% 区间覆盖率、近稳态报告")

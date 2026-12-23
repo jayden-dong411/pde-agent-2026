@@ -39,7 +39,7 @@ def test_ids_labels_and_links_resolve(html):
         for ref in re.findall(rf'\b{attr}="([^"]+)"', body):
             assert ref in ids, (attr, ref)
     nav = re.findall(r'href="#([\w-]+)"', body)
-    assert len(nav) == 7 and set(nav) <= set(ids)  # the skip link and six sections
+    assert len(nav) == 8 and set(nav) <= set(ids)  # the skip link and seven sections (v4.0.0: study)
 
 
 def test_every_css_variable_is_defined(html):

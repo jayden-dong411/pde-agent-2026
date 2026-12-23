@@ -162,12 +162,15 @@ def test_cli_demo_on_a_budget(tmp_path, capsys):
     assert "预算：计算 不限，传感器 2 个" in out and "隐藏真值打分" in out
 
 
-def test_other_kinds_are_refused():
+def test_an_answer_without_an_error_estimate_spends_no_sensors():
+    """v4.0.0: every equation can be given a budget; Burgers has no verdict, so nothing says what a sensor would buy."""
     from pde_agent.da_exam import burgers_case
 
     case = burgers_case(seed=0)
+    done = assimilate_on_budget(case.problem, case.obs, 0.1, Budget(None, 1), lambda obs, where: pytest.fail("no sensor was due"))
+    assert done.state == "candidate" and done.spent.sensors == 0 and "误差估计" in "".join(done.reasons)
     with pytest.raises(ValueError):
-        assimilate_on_budget(case.problem, case.obs, 0.1, Budget(None, 1))
+        assimilate_on_budget(case.problem, case.obs, 0.1, Budget(None, 1), policy="sensors")
 
 
 h5py = pytest.importorskip("h5py")

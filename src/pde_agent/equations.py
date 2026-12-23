@@ -334,6 +334,8 @@ def repeats(part: sp.Expr, problem: PDEProblem) -> bool:
 def with_standing_source(problem: PDEProblem) -> PDEProblem:
     """The terms without ``u`` moved into ``source``, where the grid solvers look for them. They were dropped without a word
     before v4.0.0."""
+    if not isinstance(problem, PDEProblem):  # ordinary equations are written out whole
+        return problem
     part = standing_part(problem)
     if part == 0 or problem.has_exact():
         return problem
